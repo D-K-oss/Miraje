@@ -1,0 +1,16 @@
+{
+  "name": "Miraje — AI Workspace",
+  "short_name": "Miraje",
+  "description": "Self-hosted AI workspace for chat, research, documents, notes, tasks, calendar, gallery and memory.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#181614",
+  "theme_color": "#181614",
+  "icons": [
+    {
+      "src": "/miraje-logo.png",
+      "sizes": "160x160",
+      "type": "image/png"
+    }
+  ]
+}

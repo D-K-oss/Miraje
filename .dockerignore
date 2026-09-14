@@ -1,0 +1,13 @@
+node_modules
+.next
+.git
+.gitignore
+*.log
+db/*.db
+db/*.db-journal
+db/generated
+.DS_Store
+.env
+README.md
+docker
+tests

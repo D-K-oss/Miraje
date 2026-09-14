@@ -1,0 +1,128 @@
+// Miraje — Self-hosted AI Workspace
+// Prisma schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model ChatSession {
+  id           String    @id @default(cuid())
+  title        String    @default("New chat")
+  pinned       Boolean   @default(false)
+  persona      String    @default("assistant")
+  systemPrompt String    @default("")
+  model        String    @default("miraje-core")
+  webSearch    Boolean   @default(false)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  messages     Message[]
+}
+
+model Message {
+  id        String      @id @default(cuid())
+  sessionId String
+  session   ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  role      String
+  content   String
+  model     String      @default("")
+  createdAt DateTime    @default(now())
+}
+
+model Document {
+  id        String   @id @default(cuid())
+  title     String   @default("Untitled")
+  content   String   @default("")
+  tags      String   @default("")
+  pinned    Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Note {
+  id        String   @id @default(cuid())
+  title     String   @default("")
+  content   String   @default("")
+  color     String   @default("default")
+  pinned    Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Task {
+  id         String   @id @default(cuid())
+  title      String
+  done       Boolean  @default(false)
+  priority   String   @default("medium") // low | medium | high
+  dueDate    String   @default("")
+  list       String   @default("inbox")
+  createdAt  DateTime @default(now())
+  completedAt DateTime?
+}
+
+model Event {
+  id        String   @id @default(cuid())
+  title     String
+  date      String // YYYY-MM-DD
+  time      String   @default("")
+  color     String   @default("default")
+  location  String   @default("")
+  notes     String   @default("")
+  createdAt DateTime @default(now())
+}
+
+model Research {
+  id        String   @id @default(cuid())
+  query     String
+  status    String   @default("pending") // pending | running | done | error
+  depth     String   @default("standard") // quick | standard | deep
+  progress  String   @default("")
+  report    String   @default("")
+  sources   String   @default("[]")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model GalleryImage {
+  id        String   @id @default(cuid())
+  prompt    String
+  size      String   @default("1024x1024")
+  path      String
+  favorite  Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+model MemoryFact {
+  id        String   @id @default(cuid())
+  content   String
+  tags      String   @default("")
+  source    String   @default("manual")
+  createdAt DateTime @default(now())
+}
+
+model MailDraft {
+  id        String   @id @default(cuid())
+  to        String   @default("")
+  subject   String   @default("")
+  body      String   @default("")
+  folder    String   @default("drafts") // drafts | sent | archive
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Prompt {
+  id        String   @id @default(cuid())
+  title     String
+  content   String
+  category  String   @default("general")
+  createdAt DateTime @default(now())
+}
+
+model Setting {
+  key   String @id
+  value String @default("")
+}

@@ -1,0 +1,33 @@
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/lib/db";
+
+export const dynamic = "force-dynamic";
+
+export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const { id } = await ctx.params;
+  const session = await db.chatSession.findUnique({
+    where: { id },
+    include: { messages: { orderBy: { createdAt: "asc" } } },
+  });
+  if (!session) return NextResponse.json({ error: "Session not found" }, { status: 404 });
+  return NextResponse.json(session);
+}
+
+export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const { id } = await ctx.params;
+  const body = await req.json().catch(() => ({}));
+  const data: Record<string, unknown> = {};
+  for (const key of ["title", "persona", "systemPrompt", "model"] as const) {
+    if (typeof body[key] === "string") data[key] = body[key];
+  }
+  if (typeof body.pinned === "boolean") data.pinned = body.pinned;
+  if (typeof body.webSearch === "boolean") data.webSearch = body.webSearch;
+  const session = await db.chatSession.update({ where: { id }, data });
+  return NextResponse.json(session);
+}
+
+export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const { id } = await ctx.params;
+  await db.chatSession.delete({ where: { id } });
+  return NextResponse.json({ ok: true });
+}

@@ -1,0 +1,22 @@
+services:
+  miraje:
+    build: .
+    container_name: miraje
+    ports:
+      - "8000:8000"
+    volumes:
+      - miraje-data:/app/db
+    environment:
+      - DATABASE_URL=file:/app/db/miraje.db
+      - NODE_ENV=production
+      - PORT=8000
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/').then(r=>process.exit(0)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  miraje-data:
