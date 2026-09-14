@@ -148,7 +148,7 @@ export function Sidebar() {
               <span aria-hidden>·</span>
             ) : (
               <span>
-                Miraje <span className="text-primary">v1.0</span> · self-hosted
+                Miraje <span className="text-primary">v2.0</span> · self-hosted
               </span>
             )}
           </div>

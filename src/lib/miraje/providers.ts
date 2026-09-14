@@ -238,19 +238,10 @@ function enqueue<T>(task: () => Promise<T>): Promise<T> {
 
 async function loadLocalModel(filePath: string, contextSize: number): Promise<void> {
   if (llamaState.modelPath === filePath && llamaState.model) return;
-  const mod = (await import("node-llama-cpp")) as unknown as {
-    getLlama: (opts?: unknown) => Promise<LlamaBinding>;
-  };
+  const mod = (await import("node-llama-cpp")) as unknown as LlamaModule;
   const llama = await mod.getLlama();
   if (llamaState.model && llamaState.modelPath !== filePath) {
-    const old = llamaState.model as LlamaModelBinding;
-    try {
-      await old.dispose?.();
-    } catch {
-      /* ignore */
-    }
-    llamaState.model = null;
-    llamaState.modelPath = null;
+    await disposeLocalBinding();
   }
   const model = await llama.loadModel({ modelPath: filePath });
   llamaState.llama = llama;
@@ -259,13 +250,37 @@ async function loadLocalModel(filePath: string, contextSize: number): Promise<vo
   llamaState.contextSize = contextSize;
 }
 
+async function disposeLocalBinding(): Promise<void> {
+  const model = llamaState.model as LlamaModelBinding | null;
+  try {
+    await model?.dispose?.();
+  } catch {
+    /* ignore */
+  }
+  llamaState.model = null;
+  llamaState.modelPath = null;
+}
+
 interface LlamaModelBinding {
   dispose?: () => Promise<void>;
-  createCompletion: (opts: unknown) => Promise<{ text?: string }>;
+  createContext: (opts?: { contextSize?: number }) => Promise<LlamaContextBinding>;
+}
+interface LlamaContextBinding {
+  getSequence: () => unknown;
+  dispose?: () => Promise<void> | void;
+}
+interface LlamaChatSessionBinding {
+  setChatHistory: (history: unknown[]) => void;
+  getChatHistory: () => unknown[];
+  prompt: (text: string, opts?: Record<string, unknown>) => Promise<string>;
 }
 interface LlamaBinding {
   gpu: string | false;
   loadModel: (opts: { modelPath: string }) => Promise<LlamaModelBinding>;
+}
+interface LlamaModule {
+  getLlama: (opts?: unknown) => Promise<LlamaBinding>;
+  LlamaChatSession: new (opts: Record<string, unknown>) => LlamaChatSessionBinding;
 }
 
 export async function localComplete(
@@ -286,26 +301,37 @@ export async function localComplete(
 
   return enqueue(async () => {
     await loadLocalModel(filePath, cfg.contextSize);
+    const mod = (await import("node-llama-cpp")) as unknown as LlamaModule;
     const model = llamaState.model as LlamaModelBinding;
-    // Format the chat into a single instruction — works across template quirks.
-    const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
-    const convo = messages
-      .filter((m) => m.role !== "system")
-      .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
-      .join("\n\n");
-    const prompt =
-      (system ? `${system}\n\n` : "") +
-      convo +
-      "\n\nAssistant:";
-    const result = await model.createCompletion({
-      prompt,
-      maxTokens: cfg.maxTokens,
-      temperature: 0.7,
-      // trim trailing "Assistant:" echo if the template repeats it
-    });
-    let text = result.text ?? "";
-    text = text.replace(/^\s*Assistant:\s*/i, "").trim();
-    return text;
+    // Fresh context per request — cheap to create, immune to exhausted
+    // sequences from aborted generations. The model itself stays loaded.
+    const context = await model.createContext({ contextSize: cfg.contextSize });
+    try {
+      const session = new mod.LlamaChatSession({
+        contextSequence: context.getSequence(),
+      });
+      // Rebuild the full conversation history in llama.cpp chat format.
+      const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+      const turns = messages.filter((m) => m.role !== "system");
+      const history: unknown[] = [];
+      if (system) history.push({ system });
+      for (const t of turns.slice(0, -1)) {
+        history.push({ role: t.role, content: t.content });
+      }
+      session.setChatHistory(history);
+      const lastUser = turns.length ? turns[turns.length - 1].content : "Hello";
+      const text = await session.prompt(lastUser, {
+        maxTokens: cfg.maxTokens,
+        temperature: 0.7,
+      });
+      return String(text).trim();
+    } finally {
+      try {
+        await context.dispose?.();
+      } catch {
+        /* ignore */
+      }
+    }
   });
 }
 
@@ -335,16 +361,7 @@ export async function localRuntimeStatus(): Promise<{
 }
 
 export async function unloadLocalModel(): Promise<void> {
-  if (llamaState.model) {
-    const old = llamaState.model as LlamaModelBinding;
-    try {
-      await old.dispose?.();
-    } catch {
-      /* ignore */
-    }
-  }
-  llamaState.model = null;
-  llamaState.modelPath = null;
+  await disposeLocalBinding();
 }
 
 /* ------------------------------------------------------------------ */
@@ -363,7 +380,10 @@ export async function llmCompleteUnified(
     });
   }
   if (cfg.mode === "local") {
-    return localComplete(messages, cfg);
+    return localComplete(messages, {
+      ...cfg,
+      maxTokens: opts.maxTokens ? Math.min(opts.maxTokens, cfg.maxTokens) : cfg.maxTokens,
+    });
   }
   // builtin — z.ai engine with thinking fallback
   return llmCompleteZai(messages, { thinking: opts.thinking ?? false });
