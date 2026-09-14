@@ -9,25 +9,33 @@ import {
   ArrowDown,
   ArrowUp,
   BookOpen,
+  Check,
+  Cloud,
+  Cpu,
   Download,
   Globe,
   Info,
+  Loader2,
   MessageSquare,
   MoreHorizontal,
   PenLine,
   Pencil,
   Pin,
   PinOff,
+  Plug,
   Plus,
   Search,
   Square,
   Trash2,
+  Wrench,
+  X,
 } from "lucide-react";
 
 import { apiGet, apiSend, downloadText, relativeTime } from "@/lib/miraje/api";
 import { loadSettings, useMiraje } from "@/lib/miraje/store";
 import {
   PERSONAS,
+  type AiEngineInfo,
   type ChatMessage,
   type ChatSessionMeta,
   type PromptItem,
@@ -69,11 +77,24 @@ const MODELS: { id: string; label: string }[] = [
 ];
 
 const SUGGESTIONS = [
-  "Help me outline a project brief",
-  "Explain a hard idea from first principles",
+  "Search the web for today's top AI news",
+  "Use my skills to convert 180 lb to kg",
   "Draft a polite follow-up email",
-  "Brainstorm names for a coffee brand",
+  "Remember that I prefer concise answers",
 ];
+
+interface ToolActivity {
+  id: string;
+  name: string;
+  status: "running" | "done" | "error";
+  summary?: string;
+}
+
+function engineLabel(mode: AiEngineInfo["provider"]["mode"]): { text: string; icon: typeof Cloud } {
+  if (mode === "openai") return { text: "OpenAI-compatible", icon: Plug };
+  if (mode === "local") return { text: "Local model", icon: Cpu };
+  return { text: "Built-in engine", icon: Cloud };
+}
 
 interface SessionRow extends ChatSessionMeta {
   _count?: { messages: number };
@@ -94,6 +115,8 @@ function phaseLabel(phase: string | null): string | null {
       return "Naming the conversation…";
     case "search":
       return "Searching the web…";
+    case "agent":
+      return "Working with tools…";
     case "thinking":
       return "Thinking…";
     default:
@@ -122,6 +145,8 @@ export default function ChatView() {
   const [phase, setPhase] = useState<string | null>(null);
   const [sourcesCount, setSourcesCount] = useState(0);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [toolActivity, setToolActivity] = useState<ToolActivity[]>([]);
+  const [engineMode, setEngineMode] = useState<AiEngineInfo["provider"]["mode"]>("builtin");
 
   const [displayName, setDisplayName] = useState("");
   const [sendOnEnter, setSendOnEnter] = useState(true);
@@ -171,6 +196,7 @@ export default function ChatView() {
       setPhase(null);
       setSourcesCount(0);
       setErrorText(null);
+      setToolActivity([]);
       setAtBottom(true);
     } catch {
       toast.error("Could not open conversation");
@@ -184,6 +210,9 @@ export default function ChatView() {
     setSendOnEnter(s.sendOnEnter);
     void refreshSessions();
     if (chatSessionId) void loadSession(chatSessionId);
+    void apiGet<AiEngineInfo>("/api/ai-engine")
+      .then((info) => setEngineMode(info.provider.mode))
+      .catch(() => {});
   }, []);
 
   // react to cross-view navigation (command palette, search, …)
@@ -198,7 +227,7 @@ export default function ChatView() {
     if (!atBottom) return;
     const el = scrollRef.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
-  }, [messages, streamText, phase, atBottom]);
+  }, [messages, streamText, phase, toolActivity, atBottom]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -243,6 +272,7 @@ export default function ChatView() {
         setPhase(null);
         setSourcesCount(0);
         setErrorText(null);
+        setToolActivity([]);
         return created;
       } catch {
         toast.error("Could not start a new chat");
@@ -418,6 +448,7 @@ export default function ChatView() {
     streamRef.current = "";
     setStreamText("");
     setSourcesCount(0);
+    setToolActivity([]);
     setPhase("thinking");
     setStreaming(true);
     setAtBottom(true);
@@ -451,6 +482,24 @@ export default function ChatView() {
         }
       } else if (event === "sources") {
         if (Array.isArray(obj.results)) setSourcesCount(obj.results.length);
+      } else if (event === "tool") {
+        if (typeof obj.id === "string" && typeof obj.name === "string") {
+          const id = obj.id;
+          const name = obj.name;
+          setToolActivity((prev) => [
+            ...prev.filter((t) => t.id !== id),
+            { id, name, status: "running" },
+          ]);
+        }
+      } else if (event === "tool_result") {
+        if (typeof obj.id === "string") {
+          const id = obj.id;
+          const status = obj.ok ? "done" : "error";
+          const summary = typeof obj.summary === "string" ? obj.summary : "";
+          setToolActivity((prev) =>
+            prev.map((t) => (t.id === id ? { ...t, status: status as ToolActivity["status"], summary } : t))
+          );
+        }
       } else if (event === "delta") {
         if (typeof obj.text === "string") {
           streamRef.current += obj.text;
@@ -665,6 +714,22 @@ export default function ChatView() {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Header controls */}
         <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="flex h-8 items-center gap-1.5 rounded-lg border border-border/70 px-2.5 text-[11px] text-muted-foreground">
+                {(() => {
+                  const eng = engineLabel(engineMode);
+                  const Icon = eng.icon;
+                  return <Icon className="size-3" />;
+                })()}
+                {engineLabel(engineMode).text}
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              Active engine — change it in Settings → AI engine
+            </TooltipContent>
+          </Tooltip>
+
           <Select value={model} onValueChange={changeModel}>
             <SelectTrigger
               size="sm"
@@ -856,6 +921,35 @@ export default function ChatView() {
                       className="mt-0.5 size-6 shrink-0 rounded-full border border-border bg-card"
                     />
                     <div className="min-w-0 max-w-[85%]">
+                      {toolActivity.length > 0 && (
+                        <div className="mb-2 flex flex-wrap gap-1.5">
+                          {toolActivity.map((t) => (
+                            <span
+                              key={t.id}
+                              className={cn(
+                                "inline-flex max-w-[320px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px]",
+                                t.status === "running" && "border-border bg-secondary/60 text-muted-foreground",
+                                t.status === "done" && "border-primary/30 bg-primary/10 text-foreground",
+                                t.status === "error" && "border-destructive/30 bg-destructive/10 text-destructive"
+                              )}
+                              title={t.summary}
+                            >
+                              {t.status === "running" ? (
+                                <Loader2 className="size-3 animate-spin" />
+                              ) : t.status === "done" ? (
+                                <Check className="size-3 text-primary" />
+                              ) : (
+                                <X className="size-3" />
+                              )}
+                              <Wrench className="size-3 shrink-0" />
+                              <span className="truncate font-mono">{t.name}</span>
+                              {t.summary && t.status !== "running" && (
+                                <span className="hidden truncate opacity-70 sm:inline">· {t.summary}</span>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       {streamText ? (
                         <>
                           {sourcesCount > 0 && (

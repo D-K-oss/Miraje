@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>A self-hosted AI workspace.</strong> Chat, deep research, documents, notes, tasks, calendar, gallery, brain and mail — minimal, elegant, yours.
+  <strong>A self-hosted, agentic AI workspace.</strong> Skills, local models, any OpenAI-compatible API, web search and passive learning — minimal, elegant, yours.
 </p>
 
 ---
@@ -20,30 +20,52 @@ docker compose up -d
 
 Then open **http://localhost:8000** and enjoy.
 
-All data (SQLite database + generated images) persists in the `miraje-data` Docker volume.
+Everything persists on your machine: the SQLite database in the `miraje-data` volume, and your workspace (skills + downloaded models) in `./data/workspace`.
 
-## Features
+## Highlights
 
-- **Chat** — streaming AI chat with sessions, pinning, renaming, Markdown, personas (Assistant, Writer, Engineer, Analyst, Tutor, custom), three model profiles (Core / Reason / Swift), optional **web-grounded answers**, prompt library, export to Markdown.
-- **Deep Research** — multi-step web research: plans search angles, queries the web, reads sources and synthesizes a cited Markdown report (quick / standard / deep).
-- **Compare** — blind side-by-side answers (concise vs. thorough profile) with identity reveal and an AI synthesis.
-- **Documents** — writing-first editor with auto-save, preview, tags, pinning, export, and AI actions: continue, improve, summarize, outline, suggest title.
-- **Notes** — quick-capture wall with colors, pinning, search, AI polish, and "extract tasks" into the task manager.
-- **Tasks** — priorities, due dates, progress bar, filters, and AI goal breakdown.
-- **Calendar** — month grid with colored events, times, locations and notes.
-- **Brain** — long-term memory injected into every conversation; curate what Miraje remembers.
-- **Mail** — drafts with AI drafting, polishing and shortening (no external IMAP/SMTP required).
-- **Gallery** — AI image generation in five sizes, favorites, lightbox, download.
-- **Quality of life** — ⌘K command palette, global search across everything, focus mode, hash deep-links, light/dark/system themes, six accent colors, full backup export/import, toasts, keyboard-first composer, responsive mobile layout.
+### 🧩 Skills — a real tool system
+
+Drop files into `data/workspace/skills` and Miraje uses them:
+
+- **`.txt` / `.md`** files → instructions the AI reads and follows (frontmatter `name:` / `description:` supported).
+- **Scripts** (`.py`, `.js`, `.ts`, `.sh`, `.rb`, `.pl`) → runnable tools; the AI executes them with JSON args + stdin and reads the output. Interpreters are auto-detected.
+- **Folders** → skill packs: a `skill.md` plus any nested folders with more tools (e.g. `my-skill/tools/helper.py`).
+- The AI discovers skills on its own (`use_skill` / `run_skill`), can **create new skills** on request, and everything is manageable in the **Skills** view (enable/disable, edit, test-run with a live console).
+
+Example skills are seeded on first boot — including a Python text analyzer and a unit converter.
+
+### 📖 Cookbook — local LLMs from HuggingFace
+
+- Scans your machine (CPU, RAM, GPU via CUDA/Metal, free disk) and tells you **which models fit** ("up to ~8B params Q4", with a shortlist).
+- Searches **HuggingFace** for GGUF models with real file sizes and downloads them with live progress.
+- Runs GGUF models **embedded** via llama.cpp (CUDA/Metal/Vulkan auto-detected, CPU fallback) — or connect **Ollama / LM Studio / llama.cpp-server** in one click if they're already running.
+
+### 🔌 Any OpenAI-compatible API
+
+Point Miraje at **any** `/v1/chat/completions` endpoint — OpenAI, OpenRouter, Groq, Together, vLLM, Ollama, LM Studio… The endpoint is auto-probed for available models and testable with one click. Skills and web search keep working through the engine-agnostic tool protocol.
+
+### 🦆 Web search your way
+
+**DuckDuckGo by default** (no key needed). Switch to SearXNG, Brave, Tavily or the built-in engine in *Settings → Web search*. If an engine fails or rate-limits, Miraje falls back automatically so results never come back empty.
+
+### 🧠 Passive learning
+
+After conversations, Miraje quietly extracts durable facts into the **Brain** and — when it notices a repeated need — **writes new skills** (instructions + scripts) into `data/workspace/skills/auto/`. Fully automatic, toggleable in Settings.
+
+### Everything from v1
+
+Streaming chat with personas & profiles · Deep Research with citations · blind Compare · Documents · Notes · Tasks · Calendar · Brain memory · Mail drafts · image Gallery · ⌘K palette · global search · themes & accents · full backup/restore.
 
 ## Configuration
 
 Environment variables (set in `docker-compose.yml` or `.env`):
 
-| Variable         | Default                 | Description                        |
-| ---------------- | ----------------------- | ---------------------------------- |
-| `PORT`           | `8000`                  | HTTP port inside the container     |
-| `DATABASE_URL`   | `file:/app/db/miraje.db`| SQLite location (persistent volume) |
+| Variable         | Default                    | Description                                        |
+| ---------------- | -------------------------- | -------------------------------------------------- |
+| `PORT`           | `8000`                     | HTTP port inside the container                      |
+| `DATABASE_URL`   | `file:/app/db/miraje.db`   | SQLite location (persistent volume)                 |
+| `MIRAJE_DATA_DIR`| `/app/data/workspace`      | Skills + models root (mounted from `./data`)        |
 
 ## Development (without Docker)
 
@@ -58,7 +80,7 @@ Then open http://localhost:3000.
 
 ## Security notes
 
-Miraje is designed for self-hosting. Keep it behind your firewall or a reverse proxy with auth; do not expose raw ports publicly. All data stays in your own volume.
+Miraje is designed for self-hosting. It executes skill scripts on your machine by design (that's the point) — only add scripts you understand, and keep the instance behind your firewall or a reverse proxy with auth.
 
 ## License
 

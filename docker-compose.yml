@@ -6,8 +6,13 @@ services:
       - "8000:8000"
     volumes:
       - miraje-data:/app/db
+      # Skills, downloaded models and other workspace assets live on the host:
+      #   ./data/workspace/skills  — drop .txt/.md instructions and .py/.js/.sh tools here
+      #   ./data/workspace/models  — GGUF models downloaded from the Cookbook
+      - ./data:/app/data
     environment:
       - DATABASE_URL=file:/app/db/miraje.db
+      - MIRAJE_DATA_DIR=/app/data/workspace
       - NODE_ENV=production
       - PORT=8000
     restart: unless-stopped

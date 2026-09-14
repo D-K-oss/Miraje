@@ -6,8 +6,8 @@ node_modules
 db/*.db
 db/*.db-journal
 db/generated
+data/workspace/models
 .DS_Store
 .env
 README.md
-docker
 tests

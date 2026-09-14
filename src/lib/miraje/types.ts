@@ -11,9 +11,132 @@ export type ViewId =
   | "gallery"
   | "compare"
   | "brain"
+  | "skills"
+  | "cookbook"
   | "mail"
   | "prompts"
   | "settings";
+
+/* ---- Skills ---- */
+
+export type SkillType = "instructions" | "tool" | "folder";
+
+export interface SkillTool {
+  name: string;
+  relPath: string;
+  language: string;
+  available: boolean;
+}
+
+export interface SkillFileNode {
+  name: string;
+  type: "file" | "dir";
+  size?: number;
+  children?: SkillFileNode[];
+}
+
+export interface SkillItem {
+  id: string;
+  name: string;
+  description: string;
+  type: SkillType;
+  enabled: boolean;
+  instructions: string;
+  hasInstructions: boolean;
+  tools: SkillTool[];
+  files: SkillFileNode[];
+  usage: number;
+  source: "user" | "auto";
+  updatedAt: string;
+}
+
+export interface SkillsResponse {
+  skills: SkillItem[];
+  workspacePath: string;
+  runtime: { available: boolean; gpu: string | false; loaded: string | null; models: number };
+}
+
+export interface ScriptRunResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  runtime: string | null;
+}
+
+/* ---- Cookbook ---- */
+
+export interface HardwareInfo {
+  cpuModel: string;
+  cores: number;
+  ramGB: number;
+  ramFreeGB: number;
+  gpu: { name: string; vramGB: number } | null;
+  gpuKind: "cuda" | "vulkan" | "metal" | "none";
+  diskFreeGB: number;
+  platform: string;
+  budgetGB: number;
+  maxParams: string;
+  recommendations: Array<{ label: string; repo: string; file: string; sizeGB: number; note: string }>;
+  runtimes: { ollama: boolean; lmstudio: boolean; python: boolean };
+}
+
+export interface HfModel {
+  repo: string;
+  author: string;
+  name: string;
+  downloads: number;
+  likes: number;
+  files: Array<{ name: string; sizeGB: number }>;
+  pipelineTag?: string;
+  bestFile?: { name: string; sizeGB: number };
+}
+
+export interface LocalModel {
+  file: string;
+  sizeBytes: number;
+  sizeGB: number;
+  loaded: boolean;
+}
+
+export interface DownloadJob {
+  id: string;
+  repo: string;
+  file: string;
+  totalBytes: number;
+  loadedBytes: number;
+  speedMBs: number;
+  status: "downloading" | "done" | "error" | "cancelled";
+  error: string | null;
+  startedAt: number;
+}
+
+export interface LocalRuntimeStatus {
+  available: boolean;
+  gpu: string | false;
+  loaded: string | null;
+  error: string | null;
+}
+
+/* ---- AI engine (providers / search / learning) ---- */
+
+export interface AiEngineInfo {
+  provider: {
+    mode: "builtin" | "openai" | "local";
+    baseUrl: string;
+    model: string;
+    localFile: string;
+    contextSize: number;
+    maxTokens: number;
+    hasKey: boolean;
+    openaiModels: string[];
+  };
+  search: { engine: string; searxngUrl: string; braveKey: string; tavilyKey: string };
+  learning: boolean;
+  lastLearning: string;
+}
 
 export interface ChatSessionMeta {
   id: string;

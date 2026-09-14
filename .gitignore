@@ -5,6 +5,9 @@ build/
 db/*.db
 db/*.db-journal
 db/generated/
+data/workspace/models/*
+data/workspace/skills/auto/
+!data/workspace/.gitkeep
 *.log
 .env
 .DS_Store

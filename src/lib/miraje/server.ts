@@ -1,8 +1,12 @@
-import ZAI from "z-ai-web-dev-sdk";
 import { db } from "@/lib/db";
 import { PERSONA_MAP } from "./types";
+import { llmCompleteZai, readPageTextZai } from "./zai-engine";
+import { llmCompleteUnified } from "./providers";
+import { searchWeb, fetchPageText } from "./search";
 
 // Miraje virtual models — one backend engine, three calibrated profiles.
+// The actual engine behind them is selected in Settings (z.ai built-in,
+// any OpenAI-compatible API, or a local GGUF model from the Cookbook).
 export const MODEL_CONFIGS: Record<
   string,
   { label: string; blurb: string; thinking: boolean; maxHistory: number }
@@ -29,42 +33,20 @@ export const MODEL_CONFIGS: Record<
 
 export const DEFAULT_MODEL = "miraje-core";
 
-let zaiInstance: Awaited<ReturnType<typeof ZAI.create>> | null = null;
-
-export async function getZai() {
-  if (!zaiInstance) zaiInstance = await ZAI.create();
-  return zaiInstance;
-}
-
 export interface LlmMessage {
   role: "user" | "assistant" | "system";
   content: string;
 }
 
-/** Run a chat completion with thinking fallback. */
+/**
+ * Run a chat completion on the active engine (z.ai built-in by default).
+ * `thinking` only applies when the built-in engine is active.
+ */
 export async function llmComplete(
   messages: LlmMessage[],
   opts: { thinking?: boolean; model?: string } = {}
 ): Promise<string> {
-  const zai = await getZai();
-  const useThinking = opts.thinking ?? false;
-  try {
-    const completion = await zai.chat.completions.create({
-      messages,
-      ...(useThinking ? { thinking: { type: "enabled" as const } } : { thinking: { type: "disabled" as const } }),
-    });
-    return completion.choices[0]?.message?.content ?? "";
-  } catch (err) {
-    if (useThinking) {
-      // Retry without thinking if the backend rejects the flag
-      const completion = await zai.chat.completions.create({
-        messages,
-        thinking: { type: "disabled" as const },
-      });
-      return completion.choices[0]?.message?.content ?? "";
-    }
-    throw err;
-  }
+  return llmCompleteUnified(messages, { thinking: opts.thinking ?? false });
 }
 
 export interface WebSearchResult {
@@ -75,39 +57,17 @@ export interface WebSearchResult {
   date: string;
 }
 
+/** Search via the configured engine (DuckDuckGo by default). */
 export async function webSearch(query: string, num = 6): Promise<WebSearchResult[]> {
-  const zai = await getZai();
-  const results = (await zai.functions.invoke("web_search", { query, num })) as Array<{
-    name?: string;
-    url?: string;
-    snippet?: string;
-    host_name?: string;
-    date?: string;
-  }>;
-  return (results ?? [])
-    .filter((r) => r.url)
-    .map((r) => ({
-      title: r.name ?? r.url ?? "Untitled",
-      url: r.url ?? "",
-      snippet: (r.snippet ?? "").slice(0, 400),
-      host: r.host_name ?? "",
-      date: r.date ?? "",
-    }));
+  const { results } = await searchWeb(query, num);
+  return results;
 }
 
+/** Read a web page: try the built-in reader first, fall back to direct fetch. */
 export async function readPageText(url: string): Promise<string> {
-  const zai = await getZai();
-  try {
-    const result = (await zai.functions.invoke("page_reader", { url })) as {
-      data?: { title?: string; text?: string; html?: string };
-    };
-    const text =
-      result?.data?.text ??
-      (result?.data?.html ? result.data.html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ") : "");
-    return text.slice(0, 6000);
-  } catch {
-    return "";
-  }
+  const direct = await fetchPageText(url, 6000);
+  if (direct.length > 200) return direct;
+  return readPageTextZai(url);
 }
 
 /** Build the system prompt: persona + memories + workspace context. */

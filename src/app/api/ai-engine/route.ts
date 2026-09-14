@@ -1,0 +1,104 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getProviderSettings, saveProviderSettings, openaiListModels, openaiComplete, DEFAULT_PROVIDER } from "@/lib/miraje/providers";
+import { getSearchConfig } from "@/lib/miraje/search";
+import { learningEnabled } from "@/lib/miraje/learning";
+import { db } from "@/lib/db";
+
+export const dynamic = "force-dynamic";
+
+/** Everything the Settings + Chat views need about the AI engine. */
+export async function GET() {
+  const provider = await getProviderSettings();
+  const search = await getSearchConfig();
+  const learning = await learningEnabled();
+  let openaiModels: string[] = [];
+  if (provider.mode === "openai" && provider.baseUrl) {
+    openaiModels = await openaiListModels(provider.baseUrl, provider.apiKey);
+  }
+  const lastLearning = (await db.setting.findUnique({ where: { key: "learning.lastAction" } }))?.value ?? "";
+  return NextResponse.json({
+    provider: {
+      mode: provider.mode,
+      baseUrl: provider.baseUrl,
+      model: provider.model,
+      localFile: provider.localFile,
+      contextSize: provider.contextSize,
+      maxTokens: provider.maxTokens,
+      hasKey: Boolean(provider.apiKey),
+      openaiModels,
+    },
+    search,
+    learning,
+    lastLearning,
+  });
+}
+
+/** Save AI/search/learning settings. */
+export async function PUT(req: NextRequest) {
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== "object") return NextResponse.json({ error: "invalid body" }, { status: 400 });
+
+  if (body.provider && typeof body.provider === "object") {
+    const p = body.provider as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    if (typeof p.mode === "string" && ["builtin", "openai", "local"].includes(p.mode)) patch.mode = p.mode;
+    if (typeof p.baseUrl === "string") patch.baseUrl = p.baseUrl;
+    if (typeof p.model === "string") patch.model = p.model;
+    if (typeof p.localFile === "string") patch.localFile = p.localFile;
+    if (typeof p.contextSize === "number") patch.contextSize = p.contextSize;
+    if (typeof p.maxTokens === "number") patch.maxTokens = p.maxTokens;
+    // Only overwrite the key when a new value was actually typed (UI never sends the masked one back)
+    if (typeof p.apiKey === "string" && p.apiKey !== "••••••••") patch.apiKey = p.apiKey;
+    await saveProviderSettings(patch);
+  }
+
+  const searchKeys: Record<string, string> = {
+    engine: "search.engine",
+    searxngUrl: "search.searxngUrl",
+    braveKey: "search.braveKey",
+    tavilyKey: "search.tavilyKey",
+  };
+  if (body.search && typeof body.search === "object") {
+    for (const [k, key] of Object.entries(searchKeys)) {
+      const v = (body.search as Record<string, unknown>)[k];
+      if (typeof v === "string") {
+        await db.setting.upsert({ where: { key }, update: { value: v }, create: { key, value: v } });
+      }
+    }
+  }
+
+  if (typeof body.learning === "boolean") {
+    await db.setting.upsert({
+      where: { key: "learning.enabled" },
+      update: { value: String(body.learning) },
+      create: { key: "learning.enabled", value: String(body.learning) },
+    });
+  }
+
+  return NextResponse.json({ ok: true });
+}
+
+/** Quick connectivity test for an OpenAI-compatible endpoint. */
+export async function POST(req: NextRequest) {
+  const body = await req.json().catch(() => null);
+  const baseUrl = (body?.baseUrl as string | undefined)?.trim();
+  if (!baseUrl) return NextResponse.json({ error: "baseUrl is required" }, { status: 400 });
+  const apiKey = typeof body?.apiKey === "string" && body.apiKey !== "••••••••" ? body.apiKey : (await getProviderSettings()).apiKey;
+  const model = (body?.model as string | undefined)?.trim() || "gpt-4o-mini";
+
+  const [models, ping] = await Promise.all([
+    openaiListModels(baseUrl, apiKey),
+    openaiComplete(
+      [{ role: "user", content: "Reply with the single word: ok" }],
+      { ...DEFAULT_PROVIDER, baseUrl, apiKey, model },
+      { maxTokens: 12, temperature: 0, timeoutMs: 30000 }
+    ).catch((err: unknown) => ({ error: err instanceof Error ? err.message : "failed" }) as unknown as string),
+  ]);
+
+  const ok = typeof ping === "string";
+  return NextResponse.json({
+    ok,
+    models,
+    message: ok ? `Connected — "${model}" replied: "${ping.trim().slice(0, 60)}"` : String((ping as { error?: string }).error ?? "Connection failed"),
+  });
+}

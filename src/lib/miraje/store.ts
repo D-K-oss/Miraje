@@ -5,7 +5,7 @@ import type { ViewId } from "./types";
 
 const VALID_VIEWS: ViewId[] = [
   "home", "chat", "research", "documents", "notes", "tasks", "calendar",
-  "gallery", "compare", "brain", "mail", "prompts", "settings",
+  "gallery", "compare", "brain", "skills", "cookbook", "mail", "prompts", "settings",
 ];
 
 export function viewFromHash(): ViewId {
