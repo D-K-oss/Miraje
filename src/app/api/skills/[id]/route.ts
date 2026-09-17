@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import fs from "node:fs";
 import path from "node:path";
 import { scanSkills } from "@/lib/miraje/skills";
-import { skillsDir } from "@/lib/miraje/workspace";
+import { skillBaseDir, skillsDir } from "@/lib/miraje/workspace";
 import { runScript, mutateSkillState } from "@/lib/miraje/skills";
 
 export const dynamic = "force-dynamic";
@@ -36,7 +36,7 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
     }
   };
   const fileContents: Record<string, string> = {};
-  readTree(skillsDir() + "/" + skill.id, skill.files, fileContents);
+  readTree(path.join(skillBaseDir(skill.id).base, skill.id), skill.files, fileContents);
 
   return NextResponse.json({ skill, fileContents });
 }
@@ -56,13 +56,14 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
   }
 
   if (typeof body.instructions === "string") {
-    const dir = path.join(skillsDir(), id);
+    const dir = path.join(skillBaseDir(id).base, id);
     if (!fs.existsSync(dir)) return NextResponse.json({ error: "Skill folder not found" }, { status: 404 });
-    const docPath = ["skill.md", "skill.txt"]
-      .map((n) => path.join(dir, n))
-      .find((p) => fs.existsSync(p));
-    if (!docPath) return NextResponse.json({ error: "This skill has no editable skill.md / skill.txt" }, { status: 400 });
-    fs.writeFileSync(docPath, body.instructions, "utf-8");
+    // Case-insensitive doc lookup — Hermes packs conventionally use SKILL.md.
+    const docName = fs.existsSync(dir) && fs.statSync(dir).isDirectory()
+      ? fs.readdirSync(dir).find((n) => /^skill\.(md|txt)$/i.test(n))
+      : undefined;
+    if (!docName) return NextResponse.json({ error: "This skill has no editable skill.md / skill.txt" }, { status: 400 });
+    fs.writeFileSync(path.join(dir, docName), body.instructions, "utf-8");
     return NextResponse.json({ ok: true });
   }
 
@@ -72,9 +73,10 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
 export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id: rawId } = await ctx.params;
   const id = decodeURIComponent(rawId);
-  const dir = path.join(skillsDir(), id);
+  const containment = skillBaseDir(id);
+  const dir = path.join(containment.base, id);
   const resolved = path.resolve(dir);
-  if (!resolved.startsWith(path.resolve(skillsDir()))) {
+  if (!resolved.startsWith(path.resolve(containment.root))) {
     return NextResponse.json({ error: "Invalid path" }, { status: 400 });
   }
   if (!fs.existsSync(resolved)) return NextResponse.json({ error: "Skill not found" }, { status: 404 });

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getProviderSettings, saveProviderSettings, openaiListModels, openaiComplete, DEFAULT_PROVIDER } from "@/lib/miraje/providers";
 import { getSearchConfig } from "@/lib/miraje/search";
 import { learningEnabled } from "@/lib/miraje/learning";
+import { getAgentEffort, setAgentEffort } from "@/lib/miraje/agent-config";
 import { db } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
@@ -11,6 +12,7 @@ export async function GET() {
   const provider = await getProviderSettings();
   const search = await getSearchConfig();
   const learning = await learningEnabled();
+  const effort = await getAgentEffort();
   let openaiModels: string[] = [];
   if (provider.mode === "openai" && provider.baseUrl) {
     openaiModels = await openaiListModels(provider.baseUrl, provider.apiKey);
@@ -30,6 +32,7 @@ export async function GET() {
     search,
     learning,
     lastLearning,
+    agent: { maxRounds: effort.value, label: effort.label },
   });
 }
 
@@ -57,6 +60,9 @@ export async function PUT(req: NextRequest) {
     searxngUrl: "search.searxngUrl",
     braveKey: "search.braveKey",
     tavilyKey: "search.tavilyKey",
+    mcpUrl: "search.mcpUrl",
+    mcpToken: "search.mcpToken",
+    mcpTool: "search.mcpTool",
   };
   if (body.search && typeof body.search === "object") {
     for (const [k, key] of Object.entries(searchKeys)) {
@@ -73,6 +79,14 @@ export async function PUT(req: NextRequest) {
       update: { value: String(body.learning) },
       create: { key: "learning.enabled", value: String(body.learning) },
     });
+  }
+
+  if (body.agent && typeof body.agent === "object" && typeof (body.agent as Record<string, unknown>).maxRounds === "string") {
+    try {
+      await setAgentEffort((body.agent as Record<string, unknown>).maxRounds);
+    } catch (err) {
+      return NextResponse.json({ error: err instanceof Error ? err.message : "invalid effort" }, { status: 400 });
+    }
   }
 
   return NextResponse.json({ ok: true });

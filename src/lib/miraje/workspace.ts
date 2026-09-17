@@ -21,6 +21,38 @@ export function modelsDir(): string {
   return path.join(dataDir(), "models");
 }
 
+/** Files the agent downloads from the web (download_file tool) land here. */
+export function downloadsDir(): string {
+  return path.join(dataDir(), "downloads");
+}
+
+/** Files the user attaches in chat / uploads to Documents land here. */
+export function uploadsDir(): string {
+  return path.join(dataDir(), "uploads");
+}
+
+/**
+ * Physical directories that back a skill id (a relative path).
+ * Normal skills resolve against skillsDir(); a Hermes pack may also live
+ * directly in the workspace root (data/workspace/Hermes_skills), in which
+ * case its ids resolve against dataDir(). `root` is the tightest
+ * containment directory — API guards use it so ids can never escape the
+ * pack they belong to.
+ */
+export function skillBaseDir(id: string): { base: string; root: string } {
+  // Normalise separators, strip leading traversal — ids are untrusted input.
+  const norm = path.posix
+    .normalize(id.replace(/\\/g, "/"))
+    .replace(/^\/+/, "")
+    .replace(/^(?:\.\.\/)+/g, "");
+  if (/^hermes[_-]?skills?(\/|$)/i.test(norm)) {
+    if (fs.existsSync(path.join(skillsDir(), norm))) return { base: skillsDir(), root: skillsDir() };
+    const packRoot = path.join(dataDir(), norm.split("/")[0]);
+    if (fs.existsSync(path.join(dataDir(), norm))) return { base: dataDir(), root: packRoot };
+  }
+  return { base: skillsDir(), root: skillsDir() };
+}
+
 export function ensureDir(dir: string) {
   fs.mkdirSync(dir, { recursive: true });
 }
@@ -170,11 +202,16 @@ print(json.dumps({"input": {"value": v, "unit": u1}, "output": {"value": round(r
   }
 }
 
-/** Idempotent workspace bootstrap — call from routes that need the disk. */
+/** Idempotent workspace bootstrap — call from routes that need the disk.
+ *  NOTE: a top-level "Hermes_skills" folder (imported by the skills scanner
+ *  with the "hermes" tag) is user-provided only — it is intentionally NEVER
+ *  created or seeded here. */
 export function ensureWorkspace() {
   try {
     ensureDir(skillsDir());
     ensureDir(modelsDir());
+    ensureDir(downloadsDir());
+    ensureDir(uploadsDir());
     seedSkills();
   } catch {
     /* disk may be read-only in odd sandboxes; routes degrade gracefully */

@@ -84,6 +84,8 @@ export interface MirajeSettings {
   compactSidebar: boolean;
   showFooter: boolean;
   reduceMotion: boolean;
+  fontScale: number; // 1 = default; scales the whole UI via html font-size
+  showTimestamps: boolean;
 }
 
 export const DEFAULT_SETTINGS: MirajeSettings = {
@@ -95,6 +97,8 @@ export const DEFAULT_SETTINGS: MirajeSettings = {
   compactSidebar: false,
   showFooter: true,
   reduceMotion: false,
+  fontScale: 1,
+  showTimestamps: false,
 };
 
 export function loadSettings(): MirajeSettings {

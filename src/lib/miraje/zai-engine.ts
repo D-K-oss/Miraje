@@ -15,19 +15,27 @@ export async function llmCompleteZai(
 ): Promise<string> {
   const zai = await getZai();
   const useThinking = opts.thinking ?? false;
+  const extract = (c: Awaited<ReturnType<typeof zai.chat.completions.create>>): string =>
+    c.choices[0]?.message?.content ?? "";
   try {
     const completion = await zai.chat.completions.create({
       messages,
       ...(useThinking ? { thinking: { type: "enabled" as const } } : { thinking: { type: "disabled" as const } }),
     });
-    return completion.choices[0]?.message?.content ?? "";
+    const content = extract(completion);
+    // Throw (instead of returning "") so callers with retry logic can recover
+    // from transient empty generations.
+    if (!content.trim()) throw new Error("Provider returned an empty completion.");
+    return content;
   } catch (err) {
-    if (useThinking) {
+    if (useThinking && !(err instanceof Error && err.message.includes("empty completion"))) {
       const completion = await zai.chat.completions.create({
         messages,
         thinking: { type: "disabled" as const },
       });
-      return completion.choices[0]?.message?.content ?? "";
+      const content = extract(completion);
+      if (!content.trim()) throw new Error("Provider returned an empty completion.");
+      return content;
     }
     throw err;
   }

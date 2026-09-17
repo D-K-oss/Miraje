@@ -18,6 +18,7 @@ model ChatSession {
   systemPrompt String    @default("")
   model        String    @default("miraje-core")
   webSearch    Boolean   @default(false)
+  deepSearch   Boolean   @default(false)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
   messages     Message[]
@@ -30,7 +31,22 @@ model Message {
   role      String
   content   String
   model     String      @default("")
+  sources   String      @default("[]")
   createdAt DateTime    @default(now())
+  attachments Attachment[]
+}
+
+model Attachment {
+  id        String   @id @default(cuid())
+  messageId String?
+  message   Message? @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  name      String
+  mime      String   @default("")
+  kind      String   @default("document") // image | document
+  size      Int      @default(0)
+  path      String   @default("")
+  text      String   @default("") // extracted text / VLM description
+  createdAt DateTime @default(now())
 }
 
 model Document {

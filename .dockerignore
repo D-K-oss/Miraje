@@ -1,13 +1,12 @@
-node_modules
+# Keep the build context lean and free of host runtime state:
+# - node_modules / .next: rebuilt inside the container (frozen lockfile)
+# - data / db: runtime state, bind-mounted by docker-compose (never bake it)
+# - logs / .DS_Store: local noise
+# NOTE: .git is deliberately NOT ignored — the runner ships it so the
+# in-container software updater can `git fetch` + `git reset --hard`.
 .next
-.git
-.gitignore
+node_modules
+data
+db
 *.log
-db/*.db
-db/*.db-journal
-db/generated
-data/workspace/models
 .DS_Store
-.env
-README.md
-tests

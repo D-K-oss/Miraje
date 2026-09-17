@@ -7,7 +7,16 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
   const { id } = await ctx.params;
   const session = await db.chatSession.findUnique({
     where: { id },
-    include: { messages: { orderBy: { createdAt: "asc" } } },
+    include: {
+      messages: {
+        orderBy: { createdAt: "asc" },
+        include: {
+          attachments: {
+            select: { id: true, name: true, mime: true, kind: true, size: true },
+          },
+        },
+      },
+    },
   });
   if (!session) return NextResponse.json({ error: "Session not found" }, { status: 404 });
   return NextResponse.json(session);
@@ -22,6 +31,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
   }
   if (typeof body.pinned === "boolean") data.pinned = body.pinned;
   if (typeof body.webSearch === "boolean") data.webSearch = body.webSearch;
+  if (typeof body.deepSearch === "boolean") data.deepSearch = body.deepSearch;
   const session = await db.chatSession.update({ where: { id }, data });
   return NextResponse.json(session);
 }

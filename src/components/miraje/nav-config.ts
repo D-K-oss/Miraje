@@ -3,7 +3,6 @@
 import {
   Home,
   MessageSquare,
-  Telescope,
   FileText,
   StickyNote,
   CheckSquare,
@@ -31,7 +30,6 @@ export interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { id: "home", label: "Home", icon: Home, group: "workspace", hint: "Overview & quick actions" },
   { id: "chat", label: "Chat", icon: MessageSquare, group: "workspace", hint: "Talk to Miraje" },
-  { id: "research", label: "Deep Research", icon: Telescope, group: "ai", hint: "Multi-step web research" },
   { id: "compare", label: "Compare", icon: Scale, group: "ai", hint: "Blind side-by-side answers" },
   { id: "brain", label: "Brain", icon: Brain, group: "ai", hint: "What Miraje remembers" },
   { id: "skills", label: "Skills", icon: Wrench, group: "ai", hint: "Tools & instructions Miraje can use" },

@@ -379,8 +379,8 @@ export default function ResearchView() {
       <div className="flex-1 overflow-y-auto">
         <div className="mx-auto max-w-2xl px-5 pb-16 pt-14">
           <div className="flex flex-col items-center text-center anim-fade-up">
-            <div className="rounded-t-full border border-border bg-card p-3 shadow-xs">
-              <img src="/miraje-logo.png" alt="Miraje logo" className="size-12 rounded-t-full object-cover" />
+            <div className="size-14 overflow-hidden rounded-[13px] border border-border bg-card shadow-xs">
+              <img src="/miraje-logo.png" alt="Miraje logo" className="size-full object-cover" />
             </div>
             <h1 className="mt-5 text-xl font-medium tracking-tight">Deep Research</h1>
             <p className="mt-1.5 text-sm text-muted-foreground">

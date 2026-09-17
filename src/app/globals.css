@@ -290,7 +290,17 @@
   animation: miraje-pulse-soft 1.6s ease-in-out infinite;
 }
 
-/* Arch motif — echoes the Miraje logo */
-.arch-frame {
-  border-radius: 999px 999px 18px 18px;
+/* Logo tile — echoes the Miraje mark (square with soft angles) */
+.logo-tile {
+  border-radius: 18%;
+}
+
+/* Accessibility — user preference from Settings → Appearance */
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }

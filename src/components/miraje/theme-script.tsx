@@ -22,6 +22,10 @@ export function ThemeProviderScript() {
           document.documentElement.style.setProperty("--primary", prefs.accent);
           document.documentElement.style.setProperty("--ring", prefs.accent);
         }
+        const scale = typeof prefs.fontScale === "number" && prefs.fontScale >= 0.8 && prefs.fontScale <= 1.4
+          ? prefs.fontScale : 1;
+        document.documentElement.style.fontSize = scale === 1 ? "" : `${Math.round(scale * 100)}%`;
+        document.documentElement.classList.toggle("reduce-motion", Boolean(prefs.reduceMotion));
       } catch {
         document.documentElement.classList.add("dark");
       }
@@ -39,7 +43,7 @@ export function ThemeProviderScript() {
   return (
     <script
       dangerouslySetInnerHTML={{
-        __html: `(function(){try{var r=localStorage.getItem('miraje-settings');var p=r?JSON.parse(r):{};var m=p.theme||'dark';var d=m==='dark'||(m==='system'&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);if(p.accent){document.documentElement.style.setProperty('--primary',p.accent);document.documentElement.style.setProperty('--ring',p.accent);}}catch(e){document.documentElement.classList.add('dark');}})();`,
+        __html: `(function(){try{var r=localStorage.getItem('miraje-settings');var p=r?JSON.parse(r):{};var m=p.theme||'dark';var d=m==='dark'||(m==='system'&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);if(p.accent){document.documentElement.style.setProperty('--primary',p.accent);document.documentElement.style.setProperty('--ring',p.accent);}var s=(typeof p.fontScale==='number'&&p.fontScale>=0.8&&p.fontScale<=1.4)?p.fontScale:1;document.documentElement.style.fontSize=s===1?'':Math.round(s*100)+'%';document.documentElement.classList.toggle('reduce-motion',!!p.reduceMotion);}catch(e){document.documentElement.classList.add('dark');}})();`,
       }}
     />
   );

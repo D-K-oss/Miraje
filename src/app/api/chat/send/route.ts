@@ -9,8 +9,13 @@ import {
 } from "@/lib/miraje/server";
 import { llmCompleteUnified, getProviderSettings } from "@/lib/miraje/providers";
 import { searchWeb } from "@/lib/miraje/search";
+import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
+import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
 import { learnFromExchange, learningEnabled } from "@/lib/miraje/learning";
+import { getAgentEffort, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
+import { buildAutoSkillContext } from "@/lib/miraje/skills";
+import { KNOWN_FILE_EXT_RE } from "@/lib/miraje/download";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -21,7 +26,50 @@ function sse(event: string, data: unknown): Uint8Array {
   return encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-const MAX_TOOL_ROUNDS = 5;
+/* Transient provider hiccups are worth a retry; real errors are not. */
+const TRANSIENT_PROVIDER_RE =
+  /empty completion|fetch failed|terminated|premature|network|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|timeout|aborted|overloaded|temporarily|too many requests|rate limit|429\b/i;
+
+/** Retry transient provider failures so one blip doesn't kill the whole task. */
+async function completeResilient(
+  messages: LlmMessage[],
+  opts: { thinking?: boolean }
+): Promise<string> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await llmCompleteUnified(messages, opts);
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt >= 3 || !TRANSIENT_PROVIDER_RE.test(msg)) throw err;
+      // Honor a provider-stated cooldown ("7 seconds between messages").
+      const cd = msg.match(/(\d+(?:\.\d+)?)\s*seconds?/i);
+      const waitMs = cd ? Math.min(30_000, Math.ceil(parseFloat(cd[1]) * 1000) + 500) : 1200 * attempt;
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+  throw lastErr;
+}
+
+const STUCK_NUDGE =
+  `You have now had SEVERAL tool results that were errors or useless. Do NOT keep repeating the same failing call. ` +
+  `Follow the escalation ladder: (1) change ONE thing and retry; (2) web_search to research how this is normally done (API? direct link pattern? required headers?); ` +
+  `(3) if no built-in tool can do it, create_skill with a complete runnable python/node script that does the job, then run_skill it; ` +
+  `(4) repair crashing scripts with read_skill_file / write_skill_file. Only report failure if the task is genuinely impossible — and then say exactly why.`;
+
+/* Detects capitulation while the task clearly asked for an action and budget
+   remains — the loop then injects a correction and forces the agent to use
+   the tools it actually has (this is the #1 cause of "it just gives up"). */
+const GIVE_UP_RE =
+  /\b(cannot|can't|can not|unable to|not able to|i am unable|there is no way|you would need to|you'll need to|please download (it |the file )?(manually|yourself)|i don't have (the ability|access|file)|no (file )?system access)\b/i;
+const ACTION_TASK_RE =
+  /\b(download|save|fetch|get .*(file|video|image|model|archive|pdf)|grab|store|run|execute|create|write|make|build|install)\b/i;
+
+function looksLikeGiveUp(reply: string, userTask: string): boolean {
+  if (!reply || reply.length > 4000) return false; // real answers are rarely a short refusal
+  return GIVE_UP_RE.test(reply) && ACTION_TASK_RE.test(userTask);
+}
 
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
@@ -29,9 +77,12 @@ export async function POST(req: NextRequest) {
   const content = (body?.content as string | undefined)?.trim();
   const regenerate = Boolean(body?.regenerate);
   const toolsEnabled = body?.tools !== false;
+  const attachmentIds = Array.isArray(body?.attachmentIds)
+    ? (body.attachmentIds as unknown[]).filter((x): x is string => typeof x === "string").slice(0, 8)
+    : [];
 
-  if (!sessionId || (!regenerate && !content)) {
-    return new Response(JSON.stringify({ error: "sessionId and content are required" }), {
+  if (!sessionId || (!regenerate && !content && !attachmentIds.length)) {
+    return new Response(JSON.stringify({ error: "sessionId and content (or attachments) are required" }), {
       status: 400,
       headers: { "Content-Type": "application/json" },
     });
@@ -51,10 +102,26 @@ export async function POST(req: NextRequest) {
   let userMessage: { id: string } | null = null;
   if (!regenerate) {
     const created = await db.message.create({
-      data: { sessionId, role: "user", content: content!, model: "" },
+      data: { sessionId, role: "user", content: content ?? "", model: "" },
     });
     userMessage = { id: created.id };
+    if (attachmentIds.length) {
+      // Claim only unlinked attachments (prevents cross-session hijacking).
+      await db.attachment.updateMany({
+        where: { id: { in: attachmentIds }, messageId: null },
+        data: { messageId: created.id },
+      });
+    }
   }
+
+  // Attachments travel with the anchor user message (created above, or the
+  // last user message when regenerating).
+  const anchorUserMessageId = regenerate
+    ? session.messages.filter((m) => m.role === "user").slice(-1)[0]?.id ?? null
+    : userMessage?.id ?? null;
+  const attRows = anchorUserMessageId
+    ? await db.attachment.findMany({ where: { messageId: anchorUserMessageId }, orderBy: { createdAt: "asc" } })
+    : [];
 
   const profile = MODEL_CONFIGS[session.model] ? session.model : DEFAULT_MODEL;
   const cfg = MODEL_CONFIGS[profile];
@@ -70,18 +137,29 @@ export async function POST(req: NextRequest) {
         }
       };
 
-      const typewriter = async (text: string) => {
+      const typewriter = async (text: string): Promise<number> => {
         const chunkSize = 28;
+        let streamed = 0;
         for (let i = 0; i < text.length; i += chunkSize) {
-          push("delta", { text: text.slice(i, i + chunkSize) });
+          if (isChatStopRequested(sessionId)) break; // user pressed Stop mid-stream
+          const chunk = text.slice(i, i + chunkSize);
+          push("delta", { text: chunk });
+          streamed += chunk.length;
           await new Promise((r) => setTimeout(r, 7));
         }
+        return streamed;
       };
 
       let finalAnswer = "";
       let usedTools = 0;
-      const collectedSources: WebSearchResult[] = [];
-      const finalUserContent = content ?? session.messages.filter((m) => m.role === "user").slice(-1)[0]?.content ?? "";
+      type SourceRef = WebSearchResult & { kind?: "web" | "doc" | "attachment"; ref?: string };
+      const collectedSources: SourceRef[] = [];
+      const attachmentNames = attRows.map((a) => a.name).join(", ");
+      const finalUserContent =
+        content ??
+        (attachmentNames
+          ? `Files sent by the user: ${attachmentNames}`
+          : session.messages.filter((m) => m.role === "user").slice(-1)[0]?.content ?? "");
 
       try {
         // Title generation for new sessions (best effort).
@@ -110,8 +188,47 @@ export async function POST(req: NextRequest) {
         }
 
         // Pre-search grounding when the session has web search enabled.
+        // Deep Search mode supersedes it with a multi-angle sweep.
         let searchContext = "";
-        if (session.webSearch && finalUserContent) {
+        if (session.deepSearch && finalUserContent) {
+          push("status", { phase: "search" });
+          try {
+            const angles = [
+              finalUserContent,
+              `${finalUserContent} — background, key facts and data`,
+              `${finalUserContent} — analysis, criticism and differing views`,
+            ];
+            const seenUrls = new Set<string>();
+            const deepResults: WebSearchResult[] = [];
+            for (const angle of angles) {
+              if (deepResults.length >= 12) break;
+              try {
+                const { results } = await searchWeb(angle, 5);
+                for (const r of results) {
+                  if (seenUrls.has(r.url)) continue;
+                  seenUrls.add(r.url);
+                  deepResults.push(r);
+                  if (deepResults.length >= 12) break;
+                }
+              } catch {
+                /* one angle failing is fine */
+              }
+            }
+            if (deepResults.length) {
+              searchContext =
+                `Deep Search — multi-angle web results for the user's question (cite each as [n] when used):\n` +
+                deepResults.map((r, i) => `[${i + 1}] ${r.title} (${r.host})\n${r.snippet}`).join("\n\n");
+              deepResults.forEach((r, i) =>
+                collectedSources.push({ ...r, kind: "web", ref: String(i + 1) })
+              );
+              push("sources", {
+                results: deepResults.map((r, i) => ({ ...r, kind: "web", ref: String(i + 1) })),
+              });
+            }
+          } catch {
+            push("status", { phase: "search-failed" });
+          }
+        } else if (session.webSearch && finalUserContent) {
           push("status", { phase: "search" });
           try {
             const { results, engine } = await searchWeb(finalUserContent, 6);
@@ -121,11 +238,97 @@ export async function POST(req: NextRequest) {
                 results
                   .map((r, i) => `[${i + 1}] ${r.title} (${r.host})\n${r.snippet}`)
                   .join("\n\n");
-              collectedSources.push(...results);
-              push("sources", { results });
+              results.forEach((r, i) => collectedSources.push({ ...r, kind: "web", ref: String(i + 1) }));
+              push("sources", { results: results.map((r, i) => ({ ...r, kind: "web", ref: String(i + 1) })) });
             }
           } catch {
             push("status", { phase: "search-failed" });
+          }
+        }
+
+        // Document retrieval (RAG): best excerpts from the user's Documents
+        // library and past attachments, always on when the library matches.
+        let docContext = "";
+        if (finalUserContent) {
+          try {
+            const chunks = await retrieveDocs(finalUserContent, { limit: 4 });
+            if (chunks.length) {
+              docContext = formatDocContext(chunks);
+              push("sources", {
+                results: chunks.map((c) => ({
+                  title: c.title,
+                  url: "",
+                  snippet: c.text.slice(0, 180),
+                  host: "",
+                  date: "",
+                  kind: "doc" as const,
+                  ref: c.ref,
+                })),
+              });
+              for (const c of chunks) {
+                collectedSources.push({
+                  title: c.title,
+                  url: "",
+                  snippet: c.text.slice(0, 180),
+                  host: "",
+                  date: "",
+                  kind: "doc",
+                  ref: c.ref,
+                });
+              }
+            }
+          } catch {
+            /* retrieval optional */
+          }
+        }
+
+        // Files attached to this very message: full text (or vision
+        // description) goes into the prompt with [An] citation labels.
+        let attachmentContext = "";
+        if (attRows.length) {
+          const parts: string[] = [];
+          let budget = 50_000;
+          for (let i = 0; i < attRows.length; i++) {
+            const a = attRows[i];
+            const ref = `A${i + 1}`;
+            let body = (a.text ?? "").trim();
+            if (!body && a.kind === "image" && a.path) {
+              body = await describeImage(a.path, a.mime).catch(() => "");
+              if (body) void db.attachment.update({ where: { id: a.id }, data: { text: body } });
+            }
+            collectedSources.push({
+              title: a.name,
+              url: a.kind === "image" ? `/api/attachments/${a.id}/file` : "",
+              snippet: body.slice(0, 180) || "(no readable text)",
+              host: "",
+              date: "",
+              kind: "attachment",
+              ref,
+            });
+            const capped = body.slice(0, Math.min(10_000, Math.max(0, budget)));
+            budget -= capped.length;
+            parts.push(
+              capped
+                ? `[${ref}] ${a.name} (${a.kind}):
+${capped}`
+                : `[${ref}] ${a.name} (${a.kind}) — saved to the workspace, but no readable text could be extracted from it.`
+            );
+          }
+          attachmentContext =
+            "Files the user attached to this message (cite inline as [A1], [A2], … when you use them):\n\n" +
+            parts.join("\n\n");
+        }
+
+        // Smart skill surfacing: read every workspace skill, score it against
+        // the user's request and hand the best match(es) to the model with
+        // full instructions — so the RIGHT skill is used, not a guessed one.
+        let skillContext = "";
+        if (toolsEnabled && finalUserContent) {
+          push("status", { phase: "skills" });
+          try {
+            skillContext = await buildAutoSkillContext(finalUserContent);
+          } catch {
+            /* skills dir unavailable — continue without auto-surfacing */
           }
         }
 
@@ -138,7 +341,10 @@ export async function POST(req: NextRequest) {
         if (regenerate) {
           while (history.length && history[history.length - 1].role === "assistant") history.pop();
         } else {
-          history.push({ role: "user", content: content! });
+          history.push({
+            role: "user",
+            content: content || "(the user sent only file attachments — they are listed in the attached-file context above)",
+          });
         }
 
         const [system, toolsPrompt] = await Promise.all([
@@ -149,19 +355,146 @@ export async function POST(req: NextRequest) {
         const llmMessages: LlmMessage[] = [
           { role: "system", content: system },
           ...(searchContext ? [{ role: "system" as const, content: searchContext }] : []),
+          ...(docContext ? [{ role: "system" as const, content: docContext }] : []),
+          ...(attachmentContext ? [{ role: "system" as const, content: attachmentContext }] : []),
+          ...(session.deepSearch
+            ? [
+                {
+                  role: "system" as const,
+                  content:
+                    "DEEP SEARCH MODE: investigate this question thoroughly before answering. Use web_search and read_page to go deeper on the most promising leads, cross-check at least two independent sources, and read pages when snippets are not enough. Then write a structured answer: a short synthesis up front, key findings, and caveats. Cite every factual claim inline as [n] (web), [D1] (documents) or [A1] (attachments). Depth beats speed.",
+                },
+              ]
+            : []),
+          ...(skillContext ? [{ role: "system" as const, content: skillContext }] : []),
           { role: "system" as const, content: toolsPrompt },
           ...history.slice(-cfg.maxHistory),
         ];
 
         /* ------------------------- agent loop ------------------------- */
-        for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-          const reply = await llmCompleteUnified(llmMessages, {
-            thinking: cfg.thinking && provider.mode === "builtin",
-          });
+        // Effort setting: how many tool rounds the agent may spend on this
+        // task. "infinite" keeps going until the model is done or the user
+        // presses Stop (HARD_ROUND_CAP is the absolute safety ceiling).
+        const effort = await getAgentEffort();
+        // Deep Search earns a larger tool budget so the agent can actually
+        // investigate instead of answering from the pre-search alone.
+        const deepMinRounds = session.deepSearch ? 12 : 0;
+        const roundLimit = Math.min(
+          effort.maxRounds === null ? HARD_ROUND_CAP : Math.max(effort.maxRounds, deepMinRounds),
+          HARD_ROUND_CAP
+        );
+        let roundsUsed = 0;
+        let stoppedByUser = false;
+        let consecutiveFailures = 0; // tool rounds that errored/were useless
+        let providerFailures = 0; // empty/failed model calls mid-loop
+        let budgetExhausted = false;
+        let giveUpRetries = 0; // capitulation corrections injected
+        let rescueAttempted = false; // server-side auto-rescue (URL in user msg)
+
+        for (;;) {
+          if (isChatStopRequested(sessionId)) {
+            stoppedByUser = true;
+            break;
+          }
+          let reply: string;
+          try {
+            reply = await completeResilient(llmMessages, {
+              thinking: cfg.thinking && provider.mode === "builtin",
+            });
+          } catch (err) {
+            providerFailures++;
+            if (providerFailures <= 2) {
+              // Keep the task alive: tell the model the call failed and let it continue.
+              llmMessages.push({
+                role: "user",
+                content:
+                  `The provider failed to answer (${err instanceof Error ? err.message.slice(0, 200) : "unknown error"}). ` +
+                  `If you already have enough information, write your final answer NOW from what you have; otherwise try a simpler approach.`,
+              });
+              push("status", { phase: "thinking" });
+              continue;
+            }
+            throw err;
+          }
 
           const { calls, clean } = extractToolCalls(reply);
 
-          if (!calls.length || round === MAX_TOOL_ROUNDS || !toolsEnabled) {
+          // Round budget exhausted but the model still wants tools → force a
+          // wrap-up answer instead of silently dropping the tool call.
+          if (calls.length && toolsEnabled && roundsUsed >= roundLimit) {
+            llmMessages.push({ role: "assistant", content: reply });
+            llmMessages.push({
+              role: "user",
+              content:
+                `You have reached the tool-round limit (${roundLimit}) for this task. Stop calling tools and write your final answer now: ` +
+                `report what was completed, and clearly list anything that remains unfinished. No tool blocks.`,
+            });
+            push("status", { phase: "thinking" });
+            const wrapUp = await completeResilient(llmMessages, {
+              thinking: cfg.thinking && provider.mode === "builtin",
+            });
+            finalAnswer = extractToolCalls(wrapUp).clean || wrapUp;
+            budgetExhausted = true;
+            break;
+          }
+
+          if (!calls.length || !toolsEnabled) {
+            // Give-up guard: the model refuses while the user asked for an
+            // action and rounds remain → correct it and continue the loop.
+            if (
+              roundsUsed < roundLimit &&
+              !stoppedByUser &&
+              giveUpRetries < 3 &&
+              looksLikeGiveUp(clean || reply, finalUserContent)
+            ) {
+              giveUpRetries++;
+              llmMessages.push({ role: "assistant", content: reply });
+
+              // Deterministic rescue (once per task): when the user's message
+              // contains a URL, Miraje runs the right tool ITSELF and hands
+              // the model the result — a weak/refusing model can no longer
+              // lose the golden "download this" path.
+              if (!rescueAttempted) {
+                rescueAttempted = true;
+                const urls = (finalUserContent.match(/https?:\/\/[^\s<>"')\]]+/g) ?? []).filter(
+                  (u) => !/\.(png|jpe?g|gif|svg|ico|css|js|mjs|map)(\?|$)/i.test(u)
+                );
+                if (urls.length) {
+                  const url = urls[0];
+                  const toolName = KNOWN_FILE_EXT_RE.test(url.split("?")[0]) ? "download_file" : "webfetch";
+                  push("tool", { id: "auto", name: `${toolName} (auto-rescue)`, args: { url } });
+                  let outcome: ToolOutcome;
+                  try {
+                    outcome = await runToolCall({ name: toolName, args: { url }, raw: "" });
+                  } catch (err) {
+                    outcome = { ok: false, summary: "rescue crashed", payload: `Auto-rescue failed: ${err instanceof Error ? err.message : err}` };
+                  }
+                  roundsUsed++;
+                  usedTools = roundsUsed;
+                  consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
+                  push("tool_result", { id: "auto", ok: outcome.ok, summary: outcome.summary, source: toolName });
+                  llmMessages.push({
+                    role: "user",
+                    content:
+                      `AUTO-RESCUE: Miraje executed ${toolName} on ${url} for you (ok=${outcome.ok}). Result:\n${outcome.payload.slice(0, 6000)}\n\n` +
+                      `Answer the user in Markdown based on this result — no tool block unless another call is truly necessary.`,
+                  });
+                  push("status", { phase: "thinking" });
+                  continue;
+                }
+              }
+
+              llmMessages.push({
+                role: "user",
+                content:
+                  `Do not give up and do not ask the user to do it manually — you have the tools to do this yourself. ` +
+                  `To save a file: download_file {"url": "...", "referer": "..."} writes into the workspace Downloads folder. ` +
+                  `To analyze a page for the real file link: webfetch {"url": "..."}. To run code: create_skill + run_skill or run a workspace skill. ` +
+                  `Use the right tool NOW and complete the user's request.`,
+              });
+              push("status", { phase: "thinking" });
+              continue;
+            }
             finalAnswer = clean || reply;
             break;
           }
@@ -174,7 +507,7 @@ export async function POST(req: NextRequest) {
             await typewriter(clean.trim() + "\n\n");
           }
 
-          push("tool", { id: `${round}`, name: call.name, args: call.args });
+          push("tool", { id: `${roundsUsed}`, name: call.name, args: call.args });
           llmMessages.push({ role: "assistant", content: reply });
 
           let outcome: ToolOutcome;
@@ -187,13 +520,20 @@ export async function POST(req: NextRequest) {
               payload: `Tool failed: ${err instanceof Error ? err.message : String(err)}`,
             };
           }
-          usedTools++;
+          roundsUsed++;
+          usedTools = roundsUsed;
+          consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
           if (outcome.sources?.length) {
-            collectedSources.push(...outcome.sources.filter((s) => !collectedSources.some((c) => c.url === s.url)).slice(0, 6));
+            collectedSources.push(
+              ...outcome.sources
+                .filter((s) => s.url && !collectedSources.some((c) => c.url === s.url))
+                .slice(0, 6)
+                .map((s) => ({ ...s, kind: "web" as const }))
+            );
             push("sources", { results: outcome.sources });
           }
           push("tool_result", {
-            id: `${round}`,
+            id: `${roundsUsed - 1}`,
             ok: outcome.ok,
             summary: outcome.summary,
             source: call.name,
@@ -203,19 +543,41 @@ export async function POST(req: NextRequest) {
             role: "user",
             content:
               `TOOL RESULT for ${call.name} (ok=${outcome.ok}):\n${outcome.payload.slice(0, 9000)}\n\n` +
-              `Continue. If you now have everything needed, write your final answer in Markdown — no tool block unless another call is truly necessary.`,
+              `Continue. If you now have everything needed, write your final answer in Markdown — no tool block unless another call is truly necessary. ` +
+              `If the result is an error, fix the cause and retry rather than giving up (rounds used: ${roundsUsed}/${effort.value === "infinite" ? "∞" : roundLimit}).` +
+              (consecutiveFailures >= 2 ? `\n\n${STUCK_NUDGE}` : ""),
           });
           push("status", { phase: "thinking" });
+        }
+
+        if (isChatStopRequested(sessionId)) stoppedByUser = true;
+        if (stoppedByUser && !finalAnswer.trim()) {
+          finalAnswer = "*(Stopped by user before completion.)*";
+        } else if (stoppedByUser) {
+          finalAnswer += "\n\n*(Stopped by user — the task may be incomplete.)*";
         }
 
         if (!finalAnswer) finalAnswer = "I could not produce a final answer — please try again.";
 
         const saved = await db.message.create({
-          data: { sessionId, role: "assistant", content: finalAnswer, model: profile },
+          data: {
+            sessionId,
+            role: "assistant",
+            content: finalAnswer,
+            model: profile,
+            sources: JSON.stringify(collectedSources.slice(0, 40)),
+          },
         });
 
         push("status", { phase: "streaming" });
-        await typewriter(finalAnswer);
+        const streamedChars = await typewriter(finalAnswer);
+
+        // Stop pressed mid-stream → persist exactly what the user saw.
+        if (streamedChars < finalAnswer.length) {
+          const persisted = finalAnswer.slice(0, streamedChars) + "\n\n*(Stopped by user.)*";
+          await db.message.update({ where: { id: saved.id }, data: { content: persisted } });
+          finalAnswer = persisted;
+        }
 
         await db.chatSession.update({ where: { id: sessionId }, data: { updatedAt: new Date() } });
         push("done", {
@@ -224,15 +586,20 @@ export async function POST(req: NextRequest) {
           content: finalAnswer,
           model: profile,
           toolsUsed: usedTools,
+          sources: collectedSources.slice(0, 40),
         });
 
-        // Passive learning (fire-and-forget, never blocks the response)
+        // Passive learning (fire-and-forget, never blocks the response).
+        // Failed/stuck tasks are exactly when Miraje should learn a new skill,
+        // so the verdict prompt gets an explicit failure hint.
         if (!regenerate && finalUserContent) {
-          void learnFromExchange(finalUserContent, finalAnswer).catch(() => {});
+          const taskFailed = stoppedByUser || budgetExhausted;
+          void learnFromExchange(finalUserContent, finalAnswer, { failed: taskFailed }).catch(() => {});
         }
       } catch (err) {
         push("error", { message: err instanceof Error ? err.message : "Generation failed" });
       } finally {
+        clearChatStop(sessionId);
         try {
           controller.close();
         } catch {

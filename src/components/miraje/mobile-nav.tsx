@@ -21,7 +21,7 @@ export function MobileNav() {
       <SheetContent side="left" className="p-0 w-64 bg-sidebar" aria-describedby={undefined}>
         <SheetTitle className="sr-only">Navigation</SheetTitle>
         <div className="flex items-center gap-3 px-4 h-14 border-b border-sidebar-border">
-          <span className="relative block w-8 h-8 rounded-lg border border-border bg-card overflow-hidden">
+          <span className="relative block w-8 h-8 rounded-[7px] border border-border bg-card overflow-hidden">
             <img src="/miraje-logo.png" alt="Miraje logo" className="object-cover w-full h-full" />
           </span>
           <span className="font-semibold tracking-tight">Miraje</span>

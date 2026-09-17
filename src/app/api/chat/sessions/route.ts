@@ -20,6 +20,7 @@ export async function POST(req: NextRequest) {
       systemPrompt: body.systemPrompt ?? "",
       model: body.model ?? "miraje-core",
       webSearch: Boolean(body.webSearch),
+      deepSearch: Boolean(body.deepSearch),
     },
   });
   return NextResponse.json(session, { status: 201 });

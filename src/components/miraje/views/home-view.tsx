@@ -110,8 +110,8 @@ export function HomeView() {
       <div className="max-w-5xl mx-auto p-6 md:p-10 space-y-8">
         {/* Hero */}
         <section className="flex flex-col md:flex-row md:items-center gap-6 anim-fade-up">
-          <div className="arch-frame inline-flex items-center justify-center border border-border bg-card p-5 w-fit">
-            <Image src="/miraje-logo.png" alt="Miraje logo" width={64} height={64} className="rounded-xl" priority />
+          <div className="logo-tile size-20 overflow-hidden border border-border bg-card shadow-xs">
+            <Image src="/miraje-logo.png" alt="Miraje logo" width={80} height={80} className="size-full object-cover" priority />
           </div>
           <div className="flex-1">
             <h1 className="text-2xl md:text-3xl font-semibold tracking-tight">

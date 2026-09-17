@@ -1,16 +1,18 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { loadSettings, saveSettings, DEFAULT_SETTINGS, useMiraje, type MirajeSettings } from "@/lib/miraje/store";
-import { apiGet, apiSend, downloadText } from "@/lib/miraje/api";
-import type { AiEngineInfo, LocalModel } from "@/lib/miraje/types";
+import { apiGet, apiSend, downloadText, relativeTime } from "@/lib/miraje/api";
+import type { AiEngineInfo, LocalModel, PersonaDef, PersonasResponse } from "@/lib/miraje/types";
 import { Card, CardContent } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -44,6 +46,14 @@ import {
   BrainCircuit,
   Loader2,
   ChevronRight,
+  RefreshCw,
+  CheckCircle2,
+  Copy,
+  AlertTriangle,
+  Pencil,
+  Plus,
+  Users,
+  Gauge,
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -63,7 +73,50 @@ const SEARCH_ENGINES = [
   { id: "searxng", label: "SearXNG (self-hosted instance)" },
   { id: "brave", label: "Brave Search API" },
   { id: "tavily", label: "Tavily API" },
+  { id: "mcp", label: "MCP server" },
 ];
+
+/* Miraje /api/search/test — search engine connectivity probe. */
+interface SearchTestResult {
+  ok: boolean;
+  engine: string;
+  fellBack: boolean;
+  count: number;
+  titles: string[];
+  error?: string;
+}
+
+/* Miraje updater — mirrors the /api/updater response (GET/POST). */
+interface UpdaterCommit {
+  sha: string;
+  date: string;
+  message: string;
+}
+interface UpdateCheck {
+  upToDate: boolean;
+  canSelfUpdate: boolean;
+  local: UpdaterCommit | null;
+  remote: UpdaterCommit | null;
+  newCommits: UpdaterCommit[];
+  checkedAt: string;
+  error?: string;
+}
+interface UpdateJob {
+  running: boolean;
+  logs: string[];
+  done: boolean;
+  success: boolean;
+  error: string | null;
+  targetSha: string | null;
+  willRestart: boolean;
+  startedAt: number | null;
+}
+interface UpdaterPayload {
+  check: UpdateCheck;
+  job: UpdateJob;
+}
+
+const MANUAL_UPDATE_CMD = "cd Miraje && git pull && docker compose up -d --build";
 
 export function SettingsView() {
   const { setView } = useMiraje();
@@ -79,6 +132,26 @@ export function SettingsView() {
   const [openaiModel, setOpenaiModel] = useState("");
   const [discovered, setDiscovered] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
+  const [searchTesting, setSearchTesting] = useState(false);
+  const [searchTest, setSearchTest] = useState<SearchTestResult | null>(null);
+
+  // ---- Personas ----
+  const [personas, setPersonas] = useState<PersonaDef[]>([]);
+  const [defaultPersonaId, setDefaultPersonaId] = useState("assistant");
+  const [personaFormOpen, setPersonaFormOpen] = useState(false);
+  const [editingPersona, setEditingPersona] = useState<PersonaDef | null>(null);
+  const [personaName, setPersonaName] = useState("");
+  const [personaEmoji, setPersonaEmoji] = useState("");
+  const [personaSystem, setPersonaSystem] = useState("");
+  const [personaBusy, setPersonaBusy] = useState(false);
+
+  // ---- Software updates ----
+  const [updater, setUpdater] = useState<UpdaterPayload | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [jobDismissed, setJobDismissed] = useState(false);
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const reloadTimer = useRef<number | null>(null);
+  const handledJobAt = useRef<number | null>(null);
 
   useEffect(() => {
     setSettings(loadSettings());
@@ -94,7 +167,155 @@ export function SettingsView() {
     void apiGet<{ models: LocalModel[] }>("api/cookbook/models")
       .then((d) => setLocalModels(d.models ?? []))
       .catch(() => {});
+    void fetchPersonas();
   }, []);
+
+  const fetchPersonas = async () => {
+    try {
+      const data = await apiGet<PersonasResponse>("api/personas");
+      setPersonas(data.personas ?? []);
+      setDefaultPersonaId(data.default || "assistant");
+    } catch {
+      toast.error("Could not load personas");
+    }
+  };
+
+  const openPersonaForm = (p?: PersonaDef) => {
+    setEditingPersona(p ?? null);
+    setPersonaName(p?.name ?? "");
+    setPersonaEmoji(p?.emoji ?? "");
+    setPersonaSystem(p?.system ?? "");
+    setPersonaFormOpen(true);
+  };
+
+  const closePersonaForm = () => {
+    setPersonaFormOpen(false);
+    setEditingPersona(null);
+    setPersonaName("");
+    setPersonaEmoji("");
+    setPersonaSystem("");
+  };
+
+  const savePersona = async () => {
+    if (!personaName.trim()) {
+      toast.error("Give the persona a name");
+      return;
+    }
+    setPersonaBusy(true);
+    try {
+      const body = { name: personaName.trim(), emoji: personaEmoji.trim(), system: personaSystem };
+      if (editingPersona) {
+        await apiSend(`api/personas/${editingPersona.id}`, "PATCH", body);
+        toast.success(`Persona “${body.name}” updated`);
+      } else {
+        await apiSend("api/personas", "POST", body);
+        toast.success(`Persona “${body.name}” created`);
+      }
+      closePersonaForm();
+      await fetchPersonas();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save the persona");
+    } finally {
+      setPersonaBusy(false);
+    }
+  };
+
+  const deletePersona = async (p: PersonaDef) => {
+    try {
+      await apiSend(`api/personas/${p.id}`, "DELETE");
+      toast.success(`Persona “${p.name}” deleted`);
+      await fetchPersonas();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not delete the persona");
+    }
+  };
+
+  const changeDefaultPersona = async (id: string) => {
+    setDefaultPersonaId(id);
+    try {
+      await apiSend("api/personas", "PUT", { default: id });
+      const p = personas.find((x) => x.id === id);
+      toast.success(`New chats start as “${p?.name ?? id}”`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save the default persona");
+      void fetchPersonas();
+    }
+  };
+
+  // ---- Software updates: initial check, 1s polling while a job runs ----
+  const fetchUpdater = async () => {
+    try {
+      setUpdater(await apiGet<UpdaterPayload>("api/updater"));
+    } catch {
+      /* keep the last known state (e.g. server restarting after an update) */
+    }
+  };
+
+  useEffect(() => {
+    void fetchUpdater();
+  }, []);
+
+  const jobRunning = updater?.job.running ?? false;
+
+  useEffect(() => {
+    if (!jobRunning) return;
+    setJobDismissed(false);
+    const t = window.setInterval(() => void fetchUpdater(), 1000);
+    return () => window.clearInterval(t);
+  }, [jobRunning]);
+
+  // Auto-scroll the progress console as new lines arrive.
+  useEffect(() => {
+    const box = logBoxRef.current;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [updater?.job.logs.length]);
+
+  // A finished job: success → auto-reload shortly (prod restarts the container,
+  // dev picks up the new sources); failure → error text + Check again below.
+  useEffect(() => {
+    const j = updater?.job;
+    if (!j?.done || j.running) return;
+    if (handledJobAt.current === (j.startedAt ?? -1)) return;
+    handledJobAt.current = j.startedAt ?? -1;
+    if (j.success && !reloadTimer.current) {
+      reloadTimer.current = window.setTimeout(() => window.location.reload(), 6000);
+    }
+  }, [updater?.job]);
+
+  useEffect(() => {
+    return () => {
+      if (reloadTimer.current) window.clearTimeout(reloadTimer.current);
+    };
+  }, []);
+
+  const checkNow = async () => {
+    setChecking(true);
+    if (updater?.job.done) setJobDismissed(true);
+    await fetchUpdater();
+    setChecking(false);
+  };
+
+  const startUpdate = async () => {
+    const remote = updater?.check.remote;
+    if (!remote) return;
+    try {
+      await apiSend("api/updater", "POST", { action: "update", sha: remote.sha });
+      setJobDismissed(false);
+      await fetchUpdater();
+      toast.success("Update started");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not start the update");
+    }
+  };
+
+  const copyManualCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(MANUAL_UPDATE_CMD);
+      toast.success("Update command copied");
+    } catch {
+      toast.error("Copy failed — select the command manually");
+    }
+  };
 
   const update = (patch: Partial<MirajeSettings>) => {
     const next = { ...settings, ...patch };
@@ -183,6 +404,51 @@ export function SettingsView() {
       await apiSend("api/ai-engine", "PUT", { search: patch });
     } catch {
       toast.error("Could not save search settings");
+    }
+  };
+
+  const testSearch = async () => {
+    setSearchTesting(true);
+    setSearchTest(null);
+    try {
+      const mcp = engine?.search.engine === "mcp";
+      const res = await apiSend<SearchTestResult>("api/search/test", "POST", {
+        q: "openai news",
+        engine: engine?.search.engine,
+        ...(mcp ? { mcpUrl: engine.search.mcpUrl, mcpToken: engine.search.mcpToken, mcpTool: engine.search.mcpTool } : {}),
+      });
+      setSearchTest(res);
+    } catch (err) {
+      setSearchTest({
+        ok: false,
+        engine: "",
+        fellBack: false,
+        count: 0,
+        titles: [],
+        error: err instanceof Error ? err.message : "Search test failed",
+      });
+    } finally {
+      setSearchTesting(false);
+    }
+  };
+
+  const setEffort = async (value: string) => {
+    if (!engine) return;
+    const prev = engine.agent?.maxRounds ?? "10";
+    setEngine({ ...engine, agent: { ...(engine.agent ?? { label: "" }), maxRounds: value } });
+    try {
+      await apiSend("api/ai-engine", "PUT", { agent: { maxRounds: value } });
+      const labels: Record<string, string> = {
+        "5": "Quick — up to 5 tool rounds",
+        "10": "Standard — up to 10 tool rounds",
+        "25": "Thorough — up to 25 tool rounds",
+        "60": "Relentless — up to 60 tool rounds",
+        infinite: "Infinite — works until the task is 100% done or you press Stop",
+      };
+      toast.success(`Task effort: ${labels[value] ?? value}`);
+    } catch {
+      setEngine({ ...engine, agent: { ...(engine.agent ?? { label: "" }), maxRounds: prev } });
+      toast.error("Could not save the effort setting");
     }
   };
 
@@ -451,10 +717,258 @@ export function SettingsView() {
                 />
               </div>
             )}
+            {engine?.search.engine === "mcp" && (
+              <>
+                <div className="space-y-2">
+                  <Label htmlFor="mcpUrl" className="text-xs text-muted-foreground">MCP server URL</Label>
+                  <Input
+                    id="mcpUrl"
+                    placeholder="https://your-host/mcp — Streamable HTTP endpoint"
+                    value={engine.search.mcpUrl}
+                    onChange={(e) => setEngine({ ...engine, search: { ...engine.search, mcpUrl: e.target.value } })}
+                    onBlur={(e) => void saveSearch({ mcpUrl: e.target.value })}
+                  />
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="mcpToken" className="text-xs text-muted-foreground">MCP auth token (optional)</Label>
+                    <Input
+                      id="mcpToken"
+                      type="password"
+                      placeholder="Bearer token (optional)"
+                      value={engine.search.mcpToken}
+                      onChange={(e) => setEngine({ ...engine, search: { ...engine.search, mcpToken: e.target.value } })}
+                      onBlur={(e) => void saveSearch({ mcpToken: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="mcpTool" className="text-xs text-muted-foreground">MCP tool name (optional)</Label>
+                    <Input
+                      id="mcpTool"
+                      placeholder="auto-detect (tools/list)"
+                      value={engine.search.mcpTool}
+                      onChange={(e) => setEngine({ ...engine, search: { ...engine.search, mcpTool: e.target.value } })}
+                      onBlur={(e) => void saveSearch({ mcpTool: e.target.value })}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+            <div className="flex flex-wrap items-start gap-3">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9 shrink-0 gap-2 rounded-lg"
+                onClick={() => void testSearch()}
+                disabled={searchTesting}
+              >
+                {searchTesting ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
+                Test search
+              </Button>
+              {searchTest && !searchTesting ? (
+                searchTest.ok ? (
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                      ✓ {searchTest.count} result{searchTest.count === 1 ? "" : "s"} via {searchTest.engine}
+                      {searchTest.fellBack ? " (fell back)" : ""}
+                    </p>
+                    {searchTest.titles.slice(0, 3).map((t, i) => (
+                      <p key={i} className="truncate text-xs text-muted-foreground">· {t}</p>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="min-w-0 flex-1 text-xs text-destructive">
+                    ✗ {searchTest.error || "No results — check the engine settings above"}
+                  </p>
+                )
+              ) : null}
+            </div>
             <p className="text-xs text-muted-foreground">
               If the chosen engine returns nothing (network blocks, rate limits), Miraje automatically falls back to
               the built-in search so results never come back empty.
             </p>
+          </CardContent>
+        </Card>
+
+        {/* Personas */}
+        <Card className="rounded-xl">
+          <CardContent className="p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Users className="size-4 text-primary" />
+              <h2 className="text-sm font-semibold">Personas</h2>
+              <span className="text-xs text-muted-foreground">
+                personalities for new chats — the default applies when you start a conversation
+              </span>
+            </div>
+
+            <div className="grid gap-1.5 sm:grid-cols-2" role="list" aria-label="Available personas">
+              {personas.map((p) => {
+                const isDefault = p.id === defaultPersonaId;
+                return (
+                  <div
+                    key={p.id}
+                    role="listitem"
+                    className={cn(
+                      "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-1.5",
+                      isDefault ? "border-emerald-500/40 bg-emerald-500/5" : "border-border"
+                    )}
+                  >
+                    <span className="shrink-0 text-sm" aria-hidden>{p.emoji}</span>
+                    <span className="min-w-0 flex-1 truncate text-sm" title={p.name}>{p.name}</span>
+                    {isDefault && (
+                      <span className="flex shrink-0 items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                        <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />
+                        Default
+                      </span>
+                    )}
+                    {p.builtin ? (
+                      <Badge variant="outline" className="shrink-0 text-[10px] text-muted-foreground">Built-in</Badge>
+                    ) : (
+                      <Badge className="shrink-0 border border-primary/30 bg-primary/15 text-[10px] text-primary">Custom</Badge>
+                    )}
+                    {!p.builtin && (
+                      <span className="flex shrink-0 items-center gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={`Edit ${p.name}`}
+                          className="size-7 rounded-lg text-muted-foreground hover:text-foreground"
+                          onClick={() => openPersonaForm(p)}
+                        >
+                          <Pencil className="size-3" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={`Delete ${p.name}`}
+                          className="size-7 rounded-lg text-muted-foreground hover:text-destructive"
+                          onClick={() => void deletePersona(p)}
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+              {!personas.length && <p className="text-sm text-muted-foreground">Loading personas…</p>}
+            </div>
+
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <Label htmlFor="defaultPersona" className="text-xs text-muted-foreground">Default for new chats</Label>
+                <Select value={defaultPersonaId} onValueChange={(v) => void changeDefaultPersona(v)}>
+                  <SelectTrigger id="defaultPersona" className="h-9" aria-label="Default persona for new chats">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-64">
+                    {personas.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        <span className="mr-1.5">{p.emoji}</span>
+                        {p.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              {!personaFormOpen && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-9 shrink-0 gap-2 rounded-lg"
+                  onClick={() => openPersonaForm()}
+                >
+                  <Plus className="size-3.5" /> Add persona
+                </Button>
+              )}
+            </div>
+
+            {personaFormOpen && (
+              <div className="space-y-3 rounded-lg border border-border p-4" aria-label={editingPersona ? "Edit persona" : "New persona"}>
+                <div className="grid gap-3 sm:grid-cols-[1fr_5rem]">
+                  <div className="space-y-2">
+                    <Label htmlFor="personaName" className="text-xs text-muted-foreground">Name</Label>
+                    <Input
+                      id="personaName"
+                      placeholder="e.g. Linux Wizard"
+                      value={personaName}
+                      onChange={(e) => setPersonaName(e.target.value.slice(0, 60))}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="personaEmoji" className="text-xs text-muted-foreground">Emoji</Label>
+                    <Input
+                      id="personaEmoji"
+                      placeholder="✧"
+                      value={personaEmoji}
+                      onChange={(e) => setPersonaEmoji(Array.from(e.target.value)[0] ?? "")}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="personaSystem" className="text-xs text-muted-foreground">System prompt</Label>
+                  <Textarea
+                    id="personaSystem"
+                    placeholder="How should this persona behave?"
+                    value={personaSystem}
+                    onChange={(e) => setPersonaSystem(e.target.value)}
+                    className="min-h-24 resize-none text-xs"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    className="gap-2 rounded-lg"
+                    onClick={() => void savePersona()}
+                    disabled={personaBusy || !personaName.trim()}
+                  >
+                    {personaBusy && <Loader2 className="size-3.5 animate-spin" />}
+                    {editingPersona ? "Save changes" : "Create persona"}
+                  </Button>
+                  <Button size="sm" variant="outline" className="rounded-lg" onClick={closePersonaForm} disabled={personaBusy}>
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <p className="text-xs text-muted-foreground">
+              Custom personas are saved in your workspace and appear in the chat composer next to the built-ins.
+            </p>
+          </CardContent>
+        </Card>
+
+        {/* Agent effort */}
+        <Card className="rounded-xl">
+          <CardContent className="p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Gauge className="size-4 text-primary" />
+              <h2 className="text-sm font-semibold">Task effort</h2>
+            </div>
+            <div className="space-y-2">
+              <Label className="text-xs text-muted-foreground">How hard should Miraje work on each task?</Label>
+              <Select
+                value={engine?.agent?.maxRounds ?? "10"}
+                onValueChange={(v) => void setEffort(v)}
+              >
+                <SelectTrigger className="h-9 w-full max-w-sm rounded-lg" aria-label="Task effort">
+                  <SelectValue placeholder="Standard" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="5">Quick — up to 5 tool rounds</SelectItem>
+                  <SelectItem value="10">Standard — up to 10 tool rounds</SelectItem>
+                  <SelectItem value="25">Thorough — up to 25 tool rounds</SelectItem>
+                  <SelectItem value="60">Relentless — up to 60 tool rounds</SelectItem>
+                  <SelectItem value="infinite">Infinite — until 100% done or you press Stop</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Controls how many tool steps (searches, skill runs, file fixes, downloads) the agent may spend on one
+                request before it must wrap up. <span className="font-medium">Infinite</span> keeps working — reading
+                skills, repairing broken scripts, retrying failures — until the task is fully complete or you press
+                Stop in the chat.
+              </p>
+            </div>
           </CardContent>
         </Card>
 
@@ -490,6 +1004,135 @@ export function SettingsView() {
                 Open Brain <ChevronRight className="size-3.5" />
               </Button>
             </div>
+          </CardContent>
+        </Card>
+
+        {/* Software updates */}
+        <Card className="rounded-xl">
+          <CardContent className="p-6 space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <RefreshCw className="size-4 text-primary" />
+              <h2 className="text-sm font-semibold">Software Updates</h2>
+              <Badge variant="outline" className="ml-auto font-mono text-[10px]" title="Currently running commit">
+                {updater?.check.local?.sha ? updater.check.local.sha.slice(0, 7) : "unknown"}
+              </Badge>
+            </div>
+
+            {!updater ? (
+              <p className="text-sm text-muted-foreground">Last checked: never</p>
+            ) : (
+              <>
+                {updater.check.error ? (
+                  <p className="flex items-start gap-2 text-sm text-destructive">
+                    <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+                    <span>{updater.check.error}</span>
+                  </p>
+                ) : updater.check.upToDate ? (
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
+                    <CheckCircle2 className="size-4 text-emerald-500 shrink-0" />
+                    <span>You&apos;re up to date</span>
+                    {updater.check.remote && (
+                      <span className="font-mono text-xs text-muted-foreground">
+                        ({updater.check.remote.sha.slice(0, 7)} · {updater.check.remote.date ? relativeTime(updater.check.remote.date) : "latest"})
+                      </span>
+                    )}
+                  </div>
+                ) : updater.check.remote ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge className="border border-amber-500/30 bg-amber-500/15 text-amber-600 dark:text-amber-400">Update available</Badge>
+                      <span className="text-sm text-muted-foreground">
+                        {updater.check.newCommits.length} new {updater.check.newCommits.length === 1 ? "commit" : "commits"}
+                      </span>
+                    </div>
+                    <ul className="space-y-1.5">
+                      {updater.check.newCommits.slice(0, 5).map((c) => (
+                        <li key={c.sha} className="flex items-baseline gap-2 text-xs min-w-0">
+                          <span className="font-mono text-primary shrink-0">{c.sha.slice(0, 7)}</span>
+                          <span className="text-muted-foreground shrink-0">{c.date ? relativeTime(c.date) : ""}</span>
+                          <span className="min-w-0 flex-1 truncate" title={c.message}>{c.message}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    {updater.check.newCommits.length > 5 && (
+                      <p className="text-xs text-muted-foreground">+ {updater.check.newCommits.length - 5} more…</p>
+                    )}
+                  </div>
+                ) : null}
+
+                {/* Self-update unavailable (e.g. no git in this installation) — show the manual path */}
+                {!updater.check.canSelfUpdate && !updater.check.upToDate && !updater.check.error && (
+                  <div className="space-y-2 rounded-lg border border-border p-3">
+                    <p className="text-xs text-muted-foreground">
+                      Self-update isn&apos;t available in this installation (git repo or tooling missing). Update manually:
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <pre className="min-w-0 flex-1 overflow-x-auto rounded-lg bg-secondary px-2.5 py-2 text-xs">{MANUAL_UPDATE_CMD}</pre>
+                      <Button size="sm" variant="outline" className="h-9 shrink-0 gap-2 rounded-lg" onClick={() => void copyManualCommand()}>
+                        <Copy className="size-3.5" /> Copy
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Running job: live progress console */}
+                {jobRunning && (
+                  <div
+                    ref={logBoxRef}
+                    aria-label="Update progress log"
+                    aria-live="polite"
+                    className="max-h-64 overflow-y-auto whitespace-pre-wrap rounded-lg bg-muted p-3 font-mono text-xs leading-relaxed"
+                  >
+                    {updater.job.logs.map((l, i) => (
+                      <div key={i} className="break-words">{l || "\u00A0"}</div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Finished job result */}
+                {!jobRunning && updater.job.done && updater.job.startedAt !== null && !jobDismissed && (
+                  updater.job.success ? (
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <CheckCircle2 className="size-4 shrink-0 text-emerald-500" />
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        {updater.job.willRestart ? "Updated — restarting…" : "Update applied — restart your dev server"}
+                      </span>
+                      <Button size="sm" variant="outline" className="h-9 rounded-lg" onClick={() => window.location.reload()}>
+                        Reload now
+                      </Button>
+                    </div>
+                  ) : updater.job.error ? (
+                    <p className="flex items-start gap-2 text-sm text-destructive">
+                      <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+                      <span>Update failed: {updater.job.error}</span>
+                    </p>
+                  ) : null
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-9 gap-2 rounded-lg"
+                    onClick={() => void checkNow()}
+                    disabled={checking || jobRunning}
+                  >
+                    {checking ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+                    {updater ? "Check again" : "Check for updates"}
+                  </Button>
+                  {updater.check.canSelfUpdate && !updater.check.upToDate && !updater.check.error && updater.check.remote && (
+                    <Button size="sm" className="h-9 gap-2 rounded-lg" onClick={() => void startUpdate()} disabled={checking || jobRunning}>
+                      {jobRunning ? <Loader2 className="size-3.5 animate-spin" /> : <Download className="size-3.5" />}
+                      {jobRunning ? `Updating to ${updater.job.targetSha?.slice(0, 7) ?? "…"}…` : "Update now"}
+                    </Button>
+                  )}
+                </div>
+
+                <p className="text-xs text-muted-foreground">
+                  Last checked: {relativeTime(updater.check.checkedAt)} · source: github.com/Dark4331/Miraje
+                </p>
+              </>
+            )}
           </CardContent>
         </Card>
 
@@ -557,6 +1200,41 @@ export function SettingsView() {
 
             <Separator />
 
+            <div className="space-y-2">
+              <Label className="text-xs text-muted-foreground">Interface font size</Label>
+              <div className="flex gap-2" role="radiogroup" aria-label="Interface font size">
+                {([
+                  { id: 0.9, label: "Small" },
+                  { id: 1, label: "Default" },
+                  { id: 1.1, label: "Large" },
+                  { id: 1.25, label: "Larger" },
+                ]).map((opt) => {
+                  const active = hydrated && Math.abs((settings.fontScale ?? 1) - opt.id) < 0.01;
+                  return (
+                    <button
+                      key={opt.label}
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => update({ fontScale: opt.id })}
+                      className={cn(
+                        "flex items-center gap-1.5 rounded-lg border px-3.5 h-9 text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring outline-none",
+                        active
+                          ? "border-primary/50 bg-primary/10 text-foreground"
+                          : "border-border text-muted-foreground hover:bg-accent/60"
+                      )}
+                    >
+                      <span className={opt.id === 0.9 ? "text-xs" : opt.id === 1.1 ? "text-base" : opt.id === 1.25 ? "text-lg" : "text-sm"}>
+                        Aa
+                      </span>
+                      {opt.label}
+                      {active && <Check className="size-3 text-primary" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-muted-foreground">Scales the whole interface — text, buttons and spacing.</p>
+            </div>
+
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="displayName" className="text-xs text-muted-foreground">Your name (for greetings)</Label>
@@ -586,6 +1264,39 @@ export function SettingsView() {
                     checked={settings.showFooter}
                     onCheckedChange={(v) => update({ showFooter: v })}
                     aria-label="Show status footer"
+                  />
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label className="text-xs text-muted-foreground">Chat</Label>
+                <div className="flex items-center justify-between rounded-lg border border-border px-3 h-9">
+                  <span className="text-sm">Show message timestamps</span>
+                  <Switch
+                    checked={settings.showTimestamps}
+                    onCheckedChange={(v) => update({ showTimestamps: v })}
+                    aria-label="Show message timestamps"
+                  />
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label className="text-xs text-muted-foreground">Sidebar</Label>
+                <div className="flex items-center justify-between rounded-lg border border-border px-3 h-9">
+                  <span className="text-sm">Start compact (icon-only)</span>
+                  <Switch
+                    checked={settings.compactSidebar}
+                    onCheckedChange={(v) => update({ compactSidebar: v })}
+                    aria-label="Start compact sidebar"
+                  />
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label className="text-xs text-muted-foreground">Motion</Label>
+                <div className="flex items-center justify-between rounded-lg border border-border px-3 h-9">
+                  <span className="text-sm">Reduce motion</span>
+                  <Switch
+                    checked={settings.reduceMotion}
+                    onCheckedChange={(v) => update({ reduceMotion: v })}
+                    aria-label="Reduce motion"
                   />
                 </div>
               </div>
@@ -655,8 +1366,8 @@ docker compose up -d</pre>
         <Card className="rounded-xl">
           <CardContent className="p-6">
             <div className="flex items-center gap-4">
-              <div className="arch-frame border border-border bg-card p-2.5">
-                <Image src="/miraje-logo.png" alt="Miraje logo" width={40} height={40} className="rounded-lg" />
+              <div className="logo-tile size-14 overflow-hidden border border-border bg-card shadow-xs">
+                <Image src="/miraje-logo.png" alt="Miraje logo" width={56} height={56} className="size-full object-cover" />
               </div>
               <div>
                 <div className="font-semibold">Miraje <span className="text-primary">v2.0</span></div>

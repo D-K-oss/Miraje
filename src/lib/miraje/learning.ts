@@ -98,29 +98,45 @@ async function persistVerdict(verdict: LearningVerdict): Promise<string[]> {
 
 /**
  * Review one exchange in the background. Never throws.
+ * When `failed` is true (user stopped it / the agent hit its round budget
+ * still wanting tools), the pass is told to propose a skill that WOULD have
+ * accomplished the request — so next time the agent succeeds instead of
+ * giving up. This is how passive learning turns failures into capability.
  */
-export async function learnFromExchange(userMsg: string, assistantMsg: string): Promise<void> {
+export async function learnFromExchange(
+  userMsg: string,
+  assistantMsg: string,
+  opts: { failed?: boolean } = {}
+): Promise<void> {
   try {
     if (!(await learningEnabled())) return;
     if (userMsg.length < 12) return;
 
+    const failed = opts.failed === true;
+    const system = failed
+      ?
+        "You are the memory/learning module of Miraje, a self-hosted AI workspace. " +
+        "IMPORTANT: the assistant FAILED this task (it got stuck, ran out of tool rounds, or was stopped). " +
+        "Your job is to make the NEXT attempt succeed. Reply with ONLY a JSON object (no markdown fences) of shape:\n" +
+        '{"facts": [], "skill": {"name": "Short Name", "description": "one line", "instructions": "how to use it, including the exact approach that failed last time and what to do instead", "files": [{"name": "tool.py", "content": "<full working script>"}]}}\n' +
+        "Design the skill to do the task end-to-end with a complete, runnable python or node script (correct file extension, no placeholders, no TODOs, handles the failure mode seen here — e.g. proper User-Agent/Referer headers for scraping, retries, output to stdout). " +
+        "If the failure shows the user's durable preference/constraint instead, you may return one fact. Reply {} only if truly nothing is learnable. JSON only."
+      :
+        "You are the memory/learning module of Miraje, a self-hosted AI workspace. " +
+        "Analyze the exchange and reply with ONLY a JSON object (no markdown fences) of shape:\n" +
+        '{"facts": [{"content": "durable fact about the user or their preferences", "tags": "comma,separated"}], "skill": null}\n' +
+        "or, when the exchange shows a concrete REPEATABLE need that a small tool or written procedure could serve (calculations, conversions, formatting, scraping, downloading files from sites, workflows, text processing...):\n" +
+        '{"facts": [], "skill": {"name": "Short Name", "description": "one line", "instructions": "how to use it", "files": [{"name": "tool.py", "content": "<full working script>"}]}}\n' +
+        "Rules: facts must be durable and useful later (name, preferences, projects, constraints) — NOT conversation details; " +
+        "max 1 fact; omit facts entirely if none; skill files must be complete runnable scripts (python or node) with correct extensions, no placeholders; " +
+        "if the script needs no code, use instructions only. Reply {} if nothing is worth keeping. JSON only.";
+
     const verdictText = await llmCompleteUnified(
       [
-        {
-          role: "system",
-          content:
-            "You are the memory/learning module of Miraje, a self-hosted AI workspace. " +
-            "Analyze the exchange and reply with ONLY a JSON object (no markdown fences) of shape:\n" +
-            '{"facts": [{"content": "durable fact about the user or their preferences", "tags": "comma,separated"}], "skill": null}\n' +
-            "or, when the exchange shows a concrete REPEATABLE need that a small tool or written procedure could serve (calculations, conversions, formatting, scraping, workflows, text processing...):\n" +
-            '{"facts": [], "skill": {"name": "Short Name", "description": "one line", "instructions": "how to use it", "files": [{"name": "tool.py", "content": "<full working script>"}]}}\n' +
-            "Rules: facts must be durable and useful later (name, preferences, projects, constraints) — NOT conversation details; " +
-            "max 1 fact; omit facts entirely if none; skill files must be complete runnable scripts (python or node) with correct extensions; " +
-            "if the script needs no code, use instructions only. Reply {} if nothing is worth keeping. JSON only.",
-        },
-        { role: "user", content: `User: ${userMsg.slice(0, 2000)}\n\nAssistant: ${assistantMsg.slice(0, 2000)}` },
+        { role: "system", content: system },
+        { role: "user", content: `User: ${userMsg.slice(0, 2000)}\n\nAssistant: ${assistantMsg.slice(0, 3000)}` },
       ],
-      { thinking: false, maxTokens: 900 }
+      { thinking: false, maxTokens: failed ? 1400 : 900 }
     );
 
     const cleaned = verdictText.replace(/```json|```/g, "").trim();

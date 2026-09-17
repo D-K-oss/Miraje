@@ -3,36 +3,55 @@
 # builder: bun (fast installs, lockfile-exact)
 # runtime: node 20 (Debian bookworm, same glibc platform as builder
 #          so Prisma engines generated during install work as-is)
-#          + python3 so .py skills run inside the container
+#          + python3 → .py skills
+#          + bun     → .ts skills (copied from the builder image)
 # ============================================================
 
 FROM oven/bun:1 AS builder
 WORKDIR /app
 
 COPY package.json bun.lock ./
-# --unsafe-perm not needed; trust the native-binding postinstall explicitly
-RUN bun install --frozen-lockfile && bun pm trust node-llama-cpp || true
+# Trust node-llama-cpp's postinstall explicitly. Parenthesised so a
+# failing `trust` can never mask a failing `install`.
+RUN bun install --frozen-lockfile \
+ && (bun pm trust node-llama-cpp || true)
 
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
+# Classic (non-standalone) build: the container boots with the standard
+# `next start` server on the full node_modules, keeping native deps
+# (Prisma engines, node-llama-cpp bindings, sharp) resolvable at runtime.
+ENV NEXT_OUTPUT=classic
 # Placeholder at build time; the real value is injected at runtime.
 ENV DATABASE_URL=file:/app/db/miraje.db
 
-RUN bunx prisma generate && bun run build
+# `bunx next build` — NOT `bun run build`, whose `cp` steps assume
+# standalone output that we deliberately don't use inside Docker.
+RUN bunx prisma generate && bunx next build
 
 # ------------------------------------------------------------
 FROM node:20-bookworm-slim AS runner
 WORKDIR /app
 
-# python3 → lets Miraje execute .py skills; ca-certificates → HF downloads
+# python3         → lets Miraje execute .py skills
+# openssl         → libssl.so.3 for the Prisma query engine on bookworm-slim
+# ca-certificates → TLS for HuggingFace model downloads + the GitHub API
+# git             → the in-container software updater (git fetch / reset --hard)
+# yt-dlp          → video downloads for the agent's download_file tool
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 ca-certificates \
+    && apt-get install -y --no-install-recommends python3 openssl ca-certificates git yt-dlp \
     && rm -rf /var/lib/apt/lists/*
+
+# bun binary from the builder stage — the Skills system probes for `bun`
+# to run .ts skills (src/lib/miraje/skills.ts). Copied, not downloaded.
+COPY --from=builder /usr/local/bin/bun /usr/local/bin/bun
+RUN ln -sf /usr/local/bin/bun /usr/local/bin/bunx
 
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     PORT=8000 \
     HOSTNAME=0.0.0.0 \
+    NEXT_OUTPUT=classic \
     DATABASE_URL=file:/app/db/miraje.db \
     MIRAJE_DATA_DIR=/app/data/workspace
 
@@ -45,6 +64,23 @@ COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/next.config.ts ./next.config.ts
 
+# ---------------------------------------------------------------
+# App source + git metadata — used by the in-container software
+# updater (Settings → Software Updates): it runs `git fetch origin
+# main` + `git reset --hard <sha>` against this working tree, then
+# rebuilds in place (bun install, prisma generate, next build).
+#   src / tsconfig.json / postcss.config.mjs / bun.lock → rebuild inputs
+#   .git                                                → upstream history
+# User data is NEVER touched by an update: data/ and db/ are
+# gitignored and volume-mounted (see VOLUME below), and the updater
+# only ever resets tracked files — it never runs `git clean`.
+# ---------------------------------------------------------------
+COPY --from=builder /app/.git ./.git
+COPY --from=builder /app/src ./src
+COPY --from=builder /app/tsconfig.json ./tsconfig.json
+COPY --from=builder /app/postcss.config.mjs ./postcss.config.mjs
+COPY --from=builder /app/bun.lock ./bun.lock
+
 # Workspace folders (mounted as ./data on the host by docker-compose).
 RUN mkdir -p /app/data/workspace/skills /app/data/workspace/models /app/db
 
@@ -52,4 +88,8 @@ EXPOSE 8000
 VOLUME ["/app/db", "/app/data"]
 
 # Create/sync tables on first boot, then serve on 0.0.0.0:8000.
-CMD ["sh", "-c", "bunx prisma db push --skip-generate --accept-data-loss && exec node node_modules/next/dist/bin/next start -p 8000 -H 0.0.0.0"]
+# The boot path is deliberately bun-free: invoke the local Prisma CLI
+# directly with node (node_modules/prisma/build/index.js is what
+# node_modules/.bin/prisma points to — no bunx, no npx, no network
+# access needed at boot; bun is present for skills + the updater).
+CMD ["sh", "-c", "node node_modules/prisma/build/index.js db push --skip-generate --accept-data-loss && exec node node_modules/next/dist/bin/next start -p 8000 -H 0.0.0.0"]

@@ -75,13 +75,226 @@ export async function saveProviderSettings(patch: Partial<ProviderSettings>): Pr
 /* OpenAI-compatible client                                            */
 /* ------------------------------------------------------------------ */
 
+interface OpenAIMessage {
+  content?: string | null;
+  reasoning_content?: string | null;
+}
 interface OpenAIChoice {
-  message?: { content?: string | null };
+  message?: OpenAIMessage;
   text?: string;
+  finish_reason?: string | null;
 }
 interface OpenAIResponse {
   choices?: OpenAIChoice[];
   error?: { message?: string } | string;
+}
+
+/* ---- Rate-limit resilient request layer --------------------------- */
+/* Providers like LiteRouter's free tier enforce a hard cooldown between
+   messages ("7 seconds between messages"). Every outbound call to the
+   endpoint is funneled through openaiFetch(), which:
+   1. queues per baseUrl on a promise-chain tail (one instance survives
+      dev-server hot reloads via globalThis, like the llama runtime cache),
+   2. spaces request STARTS by an adaptive minIntervalMs (initially 0),
+   3. detects 429s / rate-limit payloads, parses the cooldown (Retry-After
+      header, then "Ns" in the body, then a 7s default), widens the spacing
+      and retries the same request — up to 4 total attempts,
+   4. only after all attempts are spent throws a friendly error that the
+      existing chat error surface displays.                                */
+
+interface OpenaiRateState {
+  minIntervalMs: number; // adaptive spacing between request starts
+  lastStartAt: number; // timestamp of the last request start on the wire
+  tail: Promise<void>; // tail of the per-endpoint request queue
+}
+
+// Survives dev-server hot reloads.
+const gRate = globalThis as unknown as { __mirajeOpenaiRate?: Map<string, OpenaiRateState> };
+const rateStates: Map<string, OpenaiRateState> = (gRate.__mirajeOpenaiRate ??= new Map());
+
+const MAX_ATTEMPTS = 4;
+const DEFAULT_COOLDOWN_S = 7;
+const RATE_LIMIT_RE = /rate limit|too many requests|seconds between messages/i;
+const COOLDOWN_RE = /(\d+(?:\.\d+)?)\s*seconds/i;
+
+function rateStateFor(baseUrl: string): OpenaiRateState {
+  const key = baseUrl.replace(/\/+$/, "").toLowerCase();
+  let st = rateStates.get(key);
+  if (!st) {
+    st = { minIntervalMs: 0, lastStartAt: 0, tail: Promise.resolve() };
+    rateStates.set(key, st);
+  }
+  return st;
+}
+
+function endpointHost(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).host || baseUrl;
+  } catch {
+    return baseUrl;
+  }
+}
+
+function abortError(): Error {
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+/** Cancellable sleep — rejects with AbortError as soon as the signal fires. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort);
+  });
+}
+
+/** Per-endpoint queue: once the previous task settles, the next one runs. */
+function enqueueOn<T>(st: OpenaiRateState, task: () => Promise<T>): Promise<T> {
+  const next = st.tail.then(task);
+  st.tail = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+/** Per-request timeout signal, optionally combined with a caller signal. */
+function requestSignal(timeoutMs: number, external?: AbortSignal): AbortSignal {
+  const controller = new AbortController();
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (timeout.aborted) controller.abort();
+  else timeout.addEventListener("abort", () => controller.abort(), { once: true });
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+  return controller.signal;
+}
+
+async function readBody(res: Response): Promise<string> {
+  try {
+    return await res.text();
+  } catch {
+    return "";
+  }
+}
+
+/** Rebuild a response whose body was consumed while probing for rate limits. */
+function rebuildResponse(res: Response, bodyText: string): Response {
+  const headers = new Headers(res.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  headers.delete("transfer-encoding");
+  return new Response(bodyText, { status: res.status, statusText: res.statusText, headers });
+}
+
+/** Retry-After header (seconds) first, then "Ns" in the body, else default. */
+function cooldownSeconds(res: Response, bodyText: string): number {
+  const retryAfter = res.headers.get("retry-after");
+  if (retryAfter) {
+    const n = Number.parseFloat(retryAfter);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  const m = COOLDOWN_RE.exec(bodyText);
+  if (m) {
+    const n = Number.parseFloat(m[1]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return DEFAULT_COOLDOWN_S;
+}
+
+interface OpenaiFetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Single funnel for every OpenAI-compatible HTTP call (chat completions,
+ * model listing, test pings): serializes requests per baseUrl, spaces
+ * request starts by the adaptive interval, and transparently retries
+ * rate-limited attempts before surfacing a friendly error.
+ */
+async function openaiFetch(
+  baseUrl: string,
+  path: string,
+  init: OpenaiFetchInit,
+  apiKey: string
+): Promise<Response> {
+  const url = baseUrl.replace(/\/+$/, "") + path;
+  const headers: Record<string, string> = { ...(init.headers ?? {}) };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const signal = requestSignal(init.timeoutMs ?? 180000, init.signal);
+  const st = rateStateFor(baseUrl);
+
+  return enqueueOn(st, async () => {
+    // Hold the slot until this request's start respects the learned spacing.
+    const waitMs = Math.max(0, st.lastStartAt + st.minIntervalMs - Date.now());
+    if (waitMs > 0) await sleep(waitMs, signal);
+    st.lastStartAt = Date.now();
+
+    let attempt = 0;
+    while (true) {
+      attempt++;
+      const res = await fetch(url, {
+        method: init.method ?? "GET",
+        headers,
+        body: init.body,
+        signal,
+      });
+      // Response bodies are one-shot: read once, decide, rebuild for callers.
+      const bodyText = await readBody(res);
+
+      let limited = res.status === 429 || RATE_LIMIT_RE.test(res.statusText);
+      if (!limited && !res.ok) limited = RATE_LIMIT_RE.test(bodyText);
+      if (!limited && res.ok) {
+        // Some gateways answer 200 with an error payload — only trust it when
+        // the JSON is error-shaped (a normal completion may discuss limits).
+        try {
+          const parsed = JSON.parse(bodyText) as OpenAIResponse;
+          const msg = typeof parsed.error === "string" ? parsed.error : parsed.error?.message;
+          limited = Boolean(msg && RATE_LIMIT_RE.test(msg));
+        } catch {
+          /* regular completion body */
+        }
+      }
+
+      if (!limited) return rebuildResponse(res, bodyText);
+
+      const seconds = cooldownSeconds(res, bodyText);
+      st.minIntervalMs = Math.round(seconds * 1000) + 250;
+
+      if (attempt >= MAX_ATTEMPTS) {
+        throw new Error(
+          `Provider cooldown: ${endpointHost(baseUrl)} enforces ~${Math.ceil(seconds)}s between requests. ` +
+            `Miraje retried ${MAX_ATTEMPTS - 1} times automatically — please try again in a few seconds, ` +
+            `or reduce Miraje's request frequency (disable passive learning) or upgrade your provider tier.`
+        );
+      }
+      // Keep it quiet: a single warn per retry, never console.error.
+      console.warn(
+        `[miraje] ${endpointHost(baseUrl)} is rate limiting — retry ${attempt}/${MAX_ATTEMPTS - 1} in ~${seconds}s`
+      );
+      await sleep(seconds * 1000 + Math.round(Math.random() * 250), signal);
+      st.lastStartAt = Date.now(); // the retry counts as a fresh request start
+    }
+  });
 }
 
 export async function openaiComplete(
@@ -90,48 +303,84 @@ export async function openaiComplete(
   opts: { maxTokens?: number; temperature?: number; timeoutMs?: number } = {}
 ): Promise<string> {
   if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
-  const url = cfg.baseUrl.replace(/\/+$/, "") + "/chat/completions";
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model: cfg.model || "default",
-      messages,
-      stream: false,
-      max_tokens: opts.maxTokens ?? cfg.maxTokens,
-      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-    }),
-    signal: AbortSignal.timeout(opts.timeoutMs ?? 180000),
-  });
-  const text = await res.text();
-  let data: OpenAIResponse;
-  try {
-    data = JSON.parse(text) as OpenAIResponse;
-  } catch {
-    throw new Error(`Provider returned non-JSON response (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  let maxTokens = Math.min(opts.maxTokens ?? cfg.maxTokens, 8192);
+  let lastFinish = "";
+
+  // Empty completions happen for real reasons: the model put everything into
+  // reasoning_content, hit the token ceiling before answering (finish=length),
+  // or the endpoint hiccuped. Handle each instead of surfacing a raw error.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const res = await openaiFetch(
+      cfg.baseUrl,
+      "/chat/completions",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: cfg.model || "default",
+          messages,
+          stream: false,
+          max_tokens: maxTokens,
+          ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+        }),
+        timeoutMs: opts.timeoutMs ?? 180000,
+      },
+      cfg.apiKey
+    );
+    const text = await res.text();
+    let data: OpenAIResponse;
+    try {
+      data = JSON.parse(text) as OpenAIResponse;
+    } catch {
+      throw new Error(`Provider returned non-JSON response (HTTP ${res.status}): ${text.slice(0, 200)}`);
+    }
+    if (!res.ok || data.error) {
+      const msg = typeof data.error === "string" ? data.error : data.error?.message;
+      throw new Error(msg || `Provider request failed (HTTP ${res.status})`);
+    }
+
+    const choice = data.choices?.[0];
+    lastFinish = choice?.finish_reason ?? "";
+    const content = choice?.message?.content ?? choice?.text ?? "";
+    if (content && content.trim()) return content;
+
+    // 1) Reasoning models (deepseek-r1 style) sometimes answer only in
+    //    reasoning_content — that text is still the model's reply.
+    const reasoning = choice?.message?.reasoning_content ?? "";
+    if (reasoning && reasoning.trim()) return reasoning.trim();
+
+    // 2) finish=length → the answer was cut off before any content; double
+    //    the budget and try again.
+    if (lastFinish === "length" && attempt < 3) {
+      maxTokens = Math.min(maxTokens * 2, 8192);
+      continue;
+    }
+
+    // 3) Transient empty — plain retry (the rate-limit queue spaces it out).
+    if (attempt < 3) {
+      await new Promise((r) => setTimeout(r, 600 * attempt));
+      continue;
+    }
   }
-  if (!res.ok || data.error) {
-    const msg = typeof data.error === "string" ? data.error : data.error?.message;
-    throw new Error(msg || `Provider request failed (HTTP ${res.status})`);
-  }
-  const content = data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? "";
-  if (!content) throw new Error("Provider returned an empty completion.");
-  return content;
+
+  throw new Error(
+    `Provider returned an empty completion${lastFinish ? ` (finish_reason: ${lastFinish})` : ""}. ` +
+      `Miraje retried with a larger token budget — the model may be overloaded or refusing. ` +
+      `Try again, pick another model, or raise "Max tokens" in Settings → Provider.`
+  );
 }
 
 /** List models exposed by an OpenAI-compatible endpoint (best effort). */
 export async function openaiListModels(baseUrl: string, apiKey: string): Promise<string[]> {
   if (!baseUrl) return [];
   try {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    const res = await fetch(baseUrl.replace(/\/+$/, "") + "/models", {
-      headers,
-      signal: AbortSignal.timeout(8000),
-    });
+    const res = await openaiFetch(
+      baseUrl,
+      "/models",
+      { headers: { Accept: "application/json" }, timeoutMs: 8000 },
+      apiKey
+    );
     if (!res.ok) return [];
     const data = (await res.json()) as { data?: Array<{ id?: string }> };
     return (data.data ?? []).map((m) => m.id ?? "").filter(Boolean).slice(0, 60);

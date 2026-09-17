@@ -1,0 +1,10 @@
+Skill: Email Polisher
+Description: Rewrite rough emails into clear, professional messages.
+
+Instructions:
+1. Ask yourself who the recipient is and what they must do after reading.
+2. Open with the key point in one sentence.
+3. Keep paragraphs to 2-3 lines; use bullets for lists of items.
+4. Close with a concrete call to action.
+5. Match a warm but concise tone; drop filler words like "just", "really", "very".
+6. Always show the final email in a quoted block, then one line of notes about what changed.

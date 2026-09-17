@@ -15,6 +15,9 @@ services:
       - MIRAJE_DATA_DIR=/app/data/workspace
       - NODE_ENV=production
       - PORT=8000
+      # Optional per-file download cap in MB (0 = no cap, only free disk space).
+      # Set MIRAJE_MAX_DOWNLOAD_MB in your .env file to override.
+      - MIRAJE_MAX_DOWNLOAD_MB=${MIRAJE_MAX_DOWNLOAD_MB:-0}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/').then(r=>process.exit(0)).catch(()=>process.exit(1))"]

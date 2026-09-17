@@ -2,13 +2,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { db } from "@/lib/db";
-import { skillsDir, ensureWorkspace } from "./workspace";
+import { skillsDir, dataDir, ensureWorkspace } from "./workspace";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
 /* ------------------------------------------------------------------ */
 
 export type SkillType = "instructions" | "tool" | "folder";
+
+/** Where a skill came from: "user" (dropped/created by the user), "auto"
+ *  (learned by the AI) or "hermes" (imported from a Hermes_skills folder). */
+export type SkillSource = "user" | "auto" | "hermes";
 
 export interface SkillTool {
   name: string; // file name e.g. "count.py"
@@ -36,7 +40,7 @@ export interface Skill {
   tools: SkillTool[];
   files: SkillFileNode[];
   usage: number;
-  source: "user" | "auto";
+  source: SkillSource;
   updatedAt: string;
 }
 
@@ -202,6 +206,289 @@ function listNode(node: SkillFileNode, depth: number, out: string[]): void {
 }
 
 /* ------------------------------------------------------------------ */
+/* Shared scan helpers (used by the workspace walk AND the Hermes      */
+/* compatibility scan so both produce identical skill shapes)          */
+/* ------------------------------------------------------------------ */
+
+/** Standalone script file at a scan root → tool skill. */
+function buildScriptFileSkill(
+  fileName: string,
+  dir: string,
+  id: string,
+  runtimes: Record<string, string | null>,
+  state: SkillState,
+  source: SkillSource
+): Skill {
+  let desc = "";
+  try {
+    desc = summarizeScript(fs.readFileSync(path.join(dir, fileName), "utf-8"));
+  } catch {
+    /* ignore */
+  }
+  const lang = languageOf(fileName);
+  const full = path.join(dir, fileName);
+  let updatedAt = new Date().toISOString();
+  try {
+    updatedAt = fs.statSync(full).mtime.toISOString();
+  } catch {
+    /* keep now */
+  }
+  return {
+    id,
+    name: fileName.replace(/\.[^.]+$/, ""),
+    description: desc,
+    type: "tool",
+    enabled: !state.disabled[id],
+    instructions: "",
+    hasInstructions: false,
+    tools: [
+      {
+        name: fileName,
+        path: full,
+        relPath: fileName,
+        language: lang,
+        available: lang === "other" ? false : Boolean(runtimes[lang]),
+      },
+    ],
+    files: [{ name: fileName, type: "file" }],
+    usage: state.usage[id] ?? 0,
+    source,
+    updatedAt,
+  };
+}
+
+/** Standalone .md/.txt file at a scan root → instruction skill. */
+function buildDocFileSkill(
+  fileName: string,
+  dir: string,
+  id: string,
+  state: SkillState,
+  source: SkillSource
+): Skill | null {
+  try {
+    const full = path.join(dir, fileName);
+    const raw = fs.readFileSync(full, "utf-8");
+    const { meta, body } = parseFrontmatter(raw);
+    return {
+      id,
+      name: meta.name ?? fileName.replace(/\.[^.]+$/, ""),
+      description: meta.description ?? summarizeBody(body),
+      type: "instructions",
+      enabled: !state.disabled[id],
+      instructions: body.trim(),
+      hasInstructions: true,
+      tools: [],
+      files: [{ name: fileName, type: "file", size: raw.length }],
+      usage: state.usage[id] ?? 0,
+      source,
+      updatedAt: fs.statSync(full).mtime.toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Collect runnable scripts anywhere inside a skill folder (max depth 3).
+ *  Sub-folders that carry their own skill doc are separate skills — skipped. */
+function collectSkillTools(
+  dir: string,
+  runtimes: Record<string, string | null>,
+  maxDepth = 3
+): SkillTool[] {
+  const tools: SkillTool[] = [];
+  const walkTools = (d: string, rel: string, depth: number) => {
+    let items: fs.Dirent[];
+    try {
+      items = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (item.name.startsWith(".") || item.name === "__pycache__" || item.name === "node_modules") continue;
+      const full = path.join(d, item.name);
+      if (item.isDirectory() && depth > 0) {
+        let inner: fs.Dirent[] = [];
+        try {
+          inner = fs.readdirSync(full, { withFileTypes: true });
+        } catch {
+          /* ignore */
+        }
+        if (inner.some((f) => f.isFile() && SKILL_DOC_NAMES.has(f.name.toLowerCase()))) continue;
+        walkTools(full, rel ? `${rel}/${item.name}` : item.name, depth - 1);
+      } else if (item.isFile() && SCRIPT_EXT.has(path.extname(item.name).toLowerCase())) {
+        const lang = languageOf(item.name);
+        tools.push({
+          name: item.name,
+          path: full,
+          relPath: rel ? `${rel}/${item.name}` : item.name,
+          language: lang,
+          available: lang === "other" ? false : Boolean(runtimes[lang]),
+        });
+      }
+    }
+  };
+  walkTools(dir, "", maxDepth);
+  return tools;
+}
+
+/* ------------------------------------------------------------------ */
+/* Hermes_skills compatibility                                         */
+/* ------------------------------------------------------------------ */
+/* A user-provided top-level folder named like "Hermes_skills" or
+ * "hermes-skills" inside the workspace skills root is scanned as a Hermes
+ * skill pack: every DIRECT child becomes a skill tagged source "hermes".
+ * Miraje never creates or seeds this folder — it only reads it.          */
+
+const HERMES_DIR_RE = /^hermes[_-]?skills?$/i;
+
+interface HermesManifest {
+  name?: string;
+  description?: string;
+  instructions?: string;
+}
+
+function findHermesDir(root: string): string | null {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const hit = entries.find((e) => e.isDirectory() && HERMES_DIR_RE.test(e.name));
+  return hit ? path.join(root, hit.name) : null;
+}
+
+/** Defensively parse optional skill.json / manifest.json fields — never
+ *  crashes, whatever shape the JSON has. */
+function readHermesManifest(dir: string): HermesManifest {
+  for (const file of ["skill.json", "manifest.json"]) {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(path.join(dir, file), "utf-8"));
+      if (!parsed || typeof parsed !== "object") continue;
+      const obj = parsed as Record<string, unknown>;
+      const out: HermesManifest = {};
+      if (typeof obj.name === "string" && obj.name.trim()) out.name = obj.name.trim();
+      if (typeof obj.description === "string" && obj.description.trim()) out.description = obj.description.trim();
+      if (typeof obj.instructions === "string" && obj.instructions.trim()) out.instructions = obj.instructions;
+      if (Object.keys(out).length > 0) return out;
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return {};
+}
+
+type BuildSkillFn = (
+  dir: string,
+  relBase: string,
+  docName: string | null,
+  scripts: fs.Dirent[],
+  runtimes: Record<string, string | null>,
+  state: SkillState,
+  opts?: { source?: SkillSource; manifest?: HermesManifest }
+) => void;
+
+function scanHermesSkills(
+  root: string,
+  runtimes: Record<string, string | null>,
+  state: SkillState,
+  skills: Skill[],
+  buildSkill: BuildSkillFn
+): void {
+  // The Hermes pack may be dropped either inside the skills root
+  // (data/workspace/skills/Hermes_skills) or directly in the workspace
+  // root (data/workspace/Hermes_skills) — both are recognised.
+  const hermesDir = findHermesDir(root) ?? findHermesDir(dataDir());
+  if (!hermesDir) return;
+  const base = path.basename(hermesDir);
+
+  let children: fs.Dirent[];
+  try {
+    children = fs.readdirSync(hermesDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  children.sort((a, b) => a.name.localeCompare(b.name));
+
+  // Folders deeper inside a Hermes child that carry their own skill doc are
+  // separate skills (collectSkillTools skips them as tool containers).
+  const scanDocFolders = (dir: string, relBase: string, depth: number) => {
+    if (depth < 0) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "__pycache__") continue;
+      const sub = path.join(dir, entry.name);
+      const rel = `${relBase}/${entry.name}`;
+      let inner: fs.Dirent[];
+      try {
+        inner = fs.readdirSync(sub, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const doc = inner.find((e) => e.isFile() && SKILL_DOC_NAMES.has(e.name.toLowerCase()));
+      if (doc) {
+        buildSkill(
+          sub,
+          rel,
+          doc.name,
+          inner.filter((e) => e.isFile() && SCRIPT_EXT.has(path.extname(e.name).toLowerCase())),
+          runtimes,
+          state,
+          { source: "hermes" }
+        );
+      } else {
+        scanDocFolders(sub, rel, depth - 1);
+      }
+    }
+  };
+
+  for (const child of children) {
+    if (child.name.startsWith(".") || child.name === "node_modules" || child.name === "__pycache__") continue;
+    const relBase = `${base}/${child.name}`;
+    const full = path.join(hermesDir, child.name);
+
+    if (child.isDirectory()) {
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(full, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const doc = entries.find((e) => e.isFile() && SKILL_DOC_NAMES.has(e.name.toLowerCase()));
+      const directScripts = entries.filter((e) => e.isFile() && SCRIPT_EXT.has(path.extname(e.name).toLowerCase()));
+      const manifest = readHermesManifest(full);
+      const buildIt =
+        Boolean(doc) ||
+        directScripts.length > 0 ||
+        Object.keys(manifest).length > 0 ||
+        collectSkillTools(full, runtimes).length > 0;
+      if (buildIt) {
+        buildSkill(full, relBase, doc?.name ?? null, directScripts, runtimes, state, {
+          source: "hermes",
+          manifest: Object.keys(manifest).length > 0 ? manifest : undefined,
+        });
+      }
+      // Deeper skill docs stay separate skills either way.
+      scanDocFolders(full, relBase, 2);
+    } else if (child.isFile()) {
+      const ext = path.extname(child.name).toLowerCase();
+      if (SCRIPT_EXT.has(ext)) {
+        skills.push(buildScriptFileSkill(child.name, hermesDir, relBase, runtimes, state, "hermes"));
+      } else if (DOC_EXT.has(ext)) {
+        const skill = buildDocFileSkill(child.name, hermesDir, relBase, state, "hermes");
+        if (skill) skills.push(skill);
+      }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Scanner                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -236,60 +523,13 @@ export async function scanSkills(): Promise<Skill[]> {
       // every loose .txt/.md is a standalone instruction skill. The root
       // itself is never one big skill.
       for (const script of scripts) {
-        const id = script.name;
-        let desc = "";
-        try {
-          desc = summarizeScript(fs.readFileSync(path.join(dir, script.name), "utf-8"));
-        } catch {
-          /* ignore */
-        }
-        const lang = languageOf(script.name);
-        skills.push({
-          id,
-          name: script.name.replace(/\.[^.]+$/, ""),
-          description: desc,
-          type: "tool",
-          enabled: !state.disabled[id],
-          instructions: "",
-          hasInstructions: false,
-          tools: [
-            {
-              name: script.name,
-              path: path.join(dir, script.name),
-              relPath: script.name,
-              language: lang,
-              available: lang === "other" ? false : Boolean(runtimes[lang]),
-            },
-          ],
-          files: [{ name: script.name, type: "file" }],
-          usage: state.usage[id] ?? 0,
-          source: state.auto[id] ? "auto" : "user",
-          updatedAt: fs.statSync(path.join(dir, script.name)).mtime.toISOString(),
-        });
+        skills.push(
+          buildScriptFileSkill(script.name, dir, script.name, runtimes, state, state.auto[script.name] ? "auto" : "user")
+        );
       }
       for (const doc of looseDocs) {
-        try {
-          const full = path.join(dir, doc.name);
-          const raw = fs.readFileSync(full, "utf-8");
-          const { meta, body } = parseFrontmatter(raw);
-          const id = doc.name;
-          skills.push({
-            id,
-            name: meta.name ?? doc.name.replace(/\.[^.]+$/, ""),
-            description: meta.description ?? summarizeBody(body),
-            type: "instructions",
-            enabled: !state.disabled[id],
-            instructions: body.trim(),
-            hasInstructions: true,
-            tools: [],
-            files: [{ name: doc.name, type: "file", size: raw.length }],
-            usage: state.usage[id] ?? 0,
-            source: state.auto[id] ? "auto" : "user",
-            updatedAt: fs.statSync(full).mtime.toISOString(),
-          });
-        } catch {
-          /* skip unreadable */
-        }
+        const skill = buildDocFileSkill(doc.name, dir, doc.name, state, state.auto[doc.name] ? "auto" : "user");
+        if (skill) skills.push(skill);
       }
     } else if (docFile || scripts.length) {
       // A folder with a skill doc (or direct scripts) is a skill; its nested
@@ -302,17 +542,21 @@ export async function scanSkills(): Promise<Skill[]> {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "__pycache__") continue;
+      // A top-level Hermes_skills folder is handled by scanHermesSkills below
+      // (only at the skills root — nested folders keep the regular rules).
+      if (relBase === "" && HERMES_DIR_RE.test(entry.name)) continue;
       walk(path.join(dir, entry.name), relBase ? `${relBase}/${entry.name}` : entry.name, depth - 1);
     }
   };
 
-  const buildSkill = (
-    dir: string,
-    relBase: string,
-    docName: string | null,
-    scripts: fs.Dirent[],
-    runtimes: Record<string, string | null>,
-    state: SkillState
+  const buildSkill: BuildSkillFn = (
+    dir,
+    relBase,
+    docName,
+    scripts,
+    runtimes,
+    state,
+    opts
   ) => {
     try {
       let instructions = "";
@@ -325,50 +569,40 @@ export async function scanSkills(): Promise<Skill[]> {
         instructions = parsed.body.trim();
         hasInstructions = instructions.length > 0;
       }
+      const manifest = opts?.manifest;
+      if (!docName && manifest?.instructions) {
+        instructions = manifest.instructions;
+        hasInstructions = true;
+      }
 
       // Collect runnable scripts anywhere inside this folder (max depth 3).
       // Sub-folders that carry their own skill doc are separate skills — skip them.
-      const tools: SkillTool[] = [];
-      const collectTools = (d: string, rel: string, depth: number) => {
-        let items: fs.Dirent[];
-        try {
-          items = fs.readdirSync(d, { withFileTypes: true });
-        } catch {
-          return;
-        }
-        for (const item of items) {
-          if (item.name.startsWith(".") || item.name === "__pycache__" || item.name === "node_modules") continue;
-          const full = path.join(d, item.name);
-          if (item.isDirectory() && depth > 0) {
-            let inner: fs.Dirent[] = [];
-            try {
-              inner = fs.readdirSync(full, { withFileTypes: true });
-            } catch {
-              /* ignore */
-            }
-            if (inner.some((f) => f.isFile() && SKILL_DOC_NAMES.has(f.name.toLowerCase()))) continue;
-            collectTools(full, rel ? `${rel}/${item.name}` : item.name, depth - 1);
-          } else if (item.isFile() && SCRIPT_EXT.has(path.extname(item.name).toLowerCase())) {
-            const lang = languageOf(item.name);
-            tools.push({
-              name: item.name,
-              path: full,
-              relPath: rel ? `${rel}/${item.name}` : item.name,
-              language: lang,
-              available: lang === "other" ? false : Boolean(runtimes[lang]),
-            });
-          }
-        }
-      };
-      collectTools(dir, "", 3);
+      const tools = collectSkillTools(dir, runtimes);
 
       const files = buildTree(dir);
 
+      const explicitName = meta.name ?? manifest?.name;
+      const name =
+        explicitName ??
+        (docName ? docName.replace(/^skill\./i, "").replace(/\.[^.]+$/, "") || path.basename(dir) : path.basename(dir));
+
+      // Hermes folder skills without any doc get synthesized instructions so
+      // the AI can still discover and run their tools via use_skill/run_skill.
+      if (opts?.source === "hermes" && !docName && !hasInstructions) {
+        const lines = [`Hermes skill: ${name}.`];
+        for (const tool of tools) {
+          lines.push(`Tool \`${tool.relPath}\` (${tool.language}) — run it with use_skill / run_skill.`);
+        }
+        instructions = lines.join("\n");
+        hasInstructions = true;
+      }
+
       const skill: Skill = {
         id: relBase || path.basename(dir),
-        name: meta.name ?? (docName ? docName.replace(/^skill\./i, "").replace(/\.[^.]+$/, "") || path.basename(dir) : path.basename(dir)),
+        name,
         description:
           meta.description ??
+          manifest?.description ??
           (hasInstructions ? summarizeBody(instructions) : scripts.length ? summarizeScript(fs.readFileSync(path.join(dir, scripts[0].name), "utf-8")) : ""),
         type: tools.length ? (docName ? "folder" : "tool") : "instructions",
         enabled: !state.disabled[relBase],
@@ -377,10 +611,12 @@ export async function scanSkills(): Promise<Skill[]> {
         tools,
         files,
         usage: state.usage[relBase] ?? 0,
-        source: state.auto[relBase] ? "auto" : "user",
+        source: opts?.source ?? (state.auto[relBase] ? "auto" : "user"),
         updatedAt: fs.statSync(dir).mtime.toISOString(),
       };
-      if (skill.type === "tool" && !skill.name.includes(".")) skill.name = path.basename(dir);
+      // Rename doc-less tool folders to their folder name unless an explicit
+      // name came from frontmatter or a Hermes manifest.
+      if (skill.type === "tool" && !skill.name.includes(".") && !explicitName) skill.name = path.basename(dir);
       skills.push(skill);
     } catch {
       /* skip broken skill folder */
@@ -414,7 +650,156 @@ export async function scanSkills(): Promise<Skill[]> {
   };
 
   walk(root, "", 2);
+  // Hermes compatibility: a top-level Hermes_skills folder is imported with
+  // the "hermes" tag; all regular user/auto skills are unaffected.
+  scanHermesSkills(root, runtimes, state, skills, buildSkill);
   return skills;
+}
+
+/* ------------------------------------------------------------------ */
+/* Smart skill matching                                                */
+/* ------------------------------------------------------------------ */
+/* Scores workspace skills against a natural-language task so the agent
+ * can pick the RIGHT skill automatically instead of guessing ids from a
+ * flat catalog list. */
+
+const MATCH_STOPWORDS = new Set([
+  "the", "and", "for", "with", "this", "that", "from", "into", "have", "has",
+  "was", "were", "are", "you", "your", "our", "out", "who", "what", "when",
+  "where", "which", "how", "why", "can", "could", "would", "should", "will",
+  "just", "like", "make", "made", "want", "need", "please", "using", "use",
+  "get", "got", "put", "set", "run", "does", "did", "doing", "them", "they",
+  "its", "it's", "his", "her", "him", "she", "all", "any", "not", "but",
+  "about", "than", "then", "now", "here", "there", "some", "more", "very",
+]);
+
+function tokenizeForMatch(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .map((t) => t.replace(/^-+|-+$/g, ""))
+    .filter((t) => t.length > 2 && !MATCH_STOPWORDS.has(t));
+}
+
+/** Stem-lite: "converting" ≈ "convert", "analysis" ≈ "analyze". */
+function tokenStems(t: string): string[] {
+  const out = [t];
+  for (const suffix of ["ing", "ies", "ers", "er", "ed", "es", "s", "ion", "ions", "ysis"]) {
+    if (t.length > suffix.length + 2 && t.endsWith(suffix)) {
+      out.push(t.slice(0, -suffix.length));
+      break;
+    }
+  }
+  return out;
+}
+
+function stemsOverlap(a: Set<string>, b: Set<string>): boolean {
+  for (const x of a) for (const y of b) if (x === y || x.startsWith(y) || y.startsWith(x)) return true;
+  return false;
+}
+
+export interface SkillMatch {
+  skill: Skill;
+  score: number;
+  reasons: string[];
+}
+
+/** Rank enabled skills against a task description (best first). */
+export function matchSkills(query: string, skills: Skill[], limit = 5): SkillMatch[] {
+  const tokens = tokenizeForMatch(query);
+  if (!tokens.length) return [];
+  const qLower = query.toLowerCase();
+  const qStems = tokens.map((t) => new Set(tokenStems(t)));
+
+  const matches: SkillMatch[] = [];
+  for (const skill of skills) {
+    if (!skill.enabled) continue;
+
+    const nameTokens = new Set(tokenizeForMatch(skill.name));
+    const descTokens = new Set(tokenizeForMatch(skill.description));
+    const toolTokens = new Set(skill.tools.flatMap((t) => tokenizeForMatch(t.name)));
+    const instrTokens = tokenizeForMatch(skill.instructions.slice(0, 4000));
+    const instrSet = new Set(instrTokens);
+
+    let score = 0;
+    const reasons: string[] = [];
+    const seenReasons = new Set<string>();
+    const pushReason = (r: string) => {
+      if (!seenReasons.has(r)) {
+        seenReasons.add(r);
+        reasons.push(r);
+      }
+    };
+
+    // Whole skill name appearing verbatim in the request is the strongest signal.
+    if (skill.name && skill.name.length > 3 && qLower.includes(skill.name.toLowerCase())) {
+      score += 12;
+      pushReason(`request mentions "${skill.name}"`);
+    }
+
+    tokens.forEach((tok, i) => {
+      const stems = qStems[i];
+      if (nameTokens.has(tok) || stemsOverlap(stems, nameTokens)) {
+        score += 6;
+        pushReason(`name matches "${tok}"`);
+      }
+      if (descTokens.has(tok) || stemsOverlap(stems, descTokens)) {
+        score += 2;
+        pushReason(`description matches "${tok}"`);
+      }
+      if (toolTokens.has(tok) || stemsOverlap(stems, toolTokens)) {
+        score += 4;
+        pushReason(`tool name matches "${tok}"`);
+      }
+      if (instrSet.has(tok)) score += 1;
+    });
+
+    // Prefer skills that have actually been used before (tiny nudge, breaks ties).
+    score += Math.min(skill.usage, 5) * 0.2;
+
+    if (score >= 8) matches.push({ skill, score, reasons: reasons.slice(0, 3) });
+  }
+
+  return matches.sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+/**
+ * Build the "auto-selected skills" block injected into the chat system prompt:
+ * reads the best-matching skill(s) for the user's request and hands their
+ * full instructions to the model, so the right skill is used without the
+ * model having to guess from ids.
+ */
+export async function buildAutoSkillContext(
+  query: string,
+  opts: { maxSkills?: number; maxChars?: number } = {}
+): Promise<string> {
+  const maxSkills = opts.maxSkills ?? 2;
+  const maxChars = opts.maxChars ?? 5500;
+  const skills = await scanSkills();
+  if (!skills.length) return "";
+  const matches = matchSkills(query, skills, maxSkills);
+  if (!matches.length) return "";
+
+  const blocks = matches.map((m) => {
+    const s = m.skill;
+    const head = `## ${s.name} (id: ${s.id}) — ${s.description || "workspace skill"}`;
+    const toolLines = s.tools.length
+      ? s.tools
+          .filter((t) => t.available)
+          .map((t) => `- ${t.name} (${t.language}) → run_skill {"id": "${s.id}", "tool": "${t.name}"}`)
+          .join("\n")
+      : "";
+    const instr = (s.instructions || "").slice(0, 2400);
+    return [head, instr, toolLines].filter(Boolean).join("\n");
+  });
+
+  const text =
+    `The following workspace skill(s) were automatically matched to this request (${matches
+      .map((m) => m.skill.id)
+      .join(", ")}). Follow their instructions and use their tools via use_skill / run_skill instead of solving the task by hand:\n\n` +
+    blocks.join("\n\n");
+  return text.slice(0, maxChars);
 }
 
 /** Build the compact catalog injected into the system prompt. */
@@ -433,6 +818,10 @@ export async function buildSkillCatalog(): Promise<{ skills: Skill[]; text: stri
   });
   const text =
     `Workspace skills available (full instructions via use_skill, scripts via run_skill):\n` +
+    `Decision rules: (1) If any skill below matches the user's request, USE it instead of doing the task by hand. ` +
+    `(2) Not sure which one fits? Call find_skill {"query": "<the task>"} — it ranks the closest matches. ` +
+    `(3) If a skill's script crashes or misbehaves, do NOT create a new skill: read_skill_file to inspect it, write_skill_file to fix it, then run_skill again. ` +
+    `(4) Only create_skill when no existing skill is close AND the need is genuinely reusable.\n` +
     lines.join("\n");
   return { skills, text };
 }

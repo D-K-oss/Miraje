@@ -55,7 +55,7 @@ After conversations, Miraje quietly extracts durable facts into the **Brain** an
 
 ### Everything from v1
 
-Streaming chat with personas & profiles · Deep Research with citations · blind Compare · Documents · Notes · Tasks · Calendar · Brain memory · Mail drafts · image Gallery · ⌘K palette · global search · themes & accents · full backup/restore.
+Streaming chat with personas & profiles · Web & Deep Search modes with [n]/[D1]/[A1] citations · file attachments (images + documents, vision-described & text-extracted) · Documents library upload the AI can cite · blind Compare · Notes · Tasks · Calendar · Brain memory · Mail drafts · image Gallery · ⌘K palette · global search · themes, accents, font scale & density · full backup/restore.
 
 ## Configuration
 
@@ -66,6 +66,7 @@ Environment variables (set in `docker-compose.yml` or `.env`):
 | `PORT`           | `8000`                     | HTTP port inside the container                      |
 | `DATABASE_URL`   | `file:/app/db/miraje.db`   | SQLite location (persistent volume)                 |
 | `MIRAJE_DATA_DIR`| `/app/data/workspace`      | Skills + models root (mounted from `./data`)        |
+| `MIRAJE_MAX_DOWNLOAD_MB` | `0` (no cap)       | Optional per-file download cap in MB; `0`/unset = unlimited, free disk space is the only limit |
 
 ## Development (without Docker)
 

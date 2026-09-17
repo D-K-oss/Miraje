@@ -1,5 +1,7 @@
 // Miraje — shared types
 
+import type { SkillSource } from "./skills";
+
 export type ViewId =
   | "home"
   | "chat"
@@ -46,7 +48,7 @@ export interface SkillItem {
   tools: SkillTool[];
   files: SkillFileNode[];
   usage: number;
-  source: "user" | "auto";
+  source: SkillSource;
   updatedAt: string;
 }
 
@@ -133,9 +135,21 @@ export interface AiEngineInfo {
     hasKey: boolean;
     openaiModels: string[];
   };
-  search: { engine: string; searxngUrl: string; braveKey: string; tavilyKey: string };
+  search: {
+    engine: string;
+    searxngUrl: string;
+    braveKey: string;
+    tavilyKey: string;
+    mcpUrl: string;
+    mcpToken: string;
+    mcpTool: string;
+  };
   learning: boolean;
   lastLearning: string;
+  agent: {
+    maxRounds: string; // "5" | "10" | "25" | "60" | "infinite"
+    label: string;
+  };
 }
 
 export interface ChatSessionMeta {
@@ -146,8 +160,28 @@ export interface ChatSessionMeta {
   systemPrompt: string;
   model: string;
   webSearch: boolean;
+  deepSearch: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AttachmentMeta {
+  id: string;
+  name: string;
+  mime: string;
+  kind: "image" | "document";
+  size: number;
+}
+
+/** A citation shown under an assistant message. `url` empty → non-web source. */
+export interface SourceRef {
+  title: string;
+  url: string;
+  snippet: string;
+  host: string;
+  date: string;
+  kind?: "web" | "doc" | "attachment";
+  ref?: string;
 }
 
 export interface ChatMessage {
@@ -156,6 +190,8 @@ export interface ChatMessage {
   role: "user" | "assistant" | "system";
   content: string;
   model: string;
+  sources?: string; // JSON string of SourceRef[] (assistant messages)
+  attachments?: AttachmentMeta[]; // user messages
   createdAt: string;
 }
 
@@ -322,3 +358,18 @@ export const PERSONAS: { id: string; name: string; emoji: string; system: string
 ];
 
 export const PERSONA_MAP = Object.fromEntries(PERSONAS.map((p) => [p.id, p]));
+
+/** A chat persona: built-ins come from PERSONAS, customs live in the Setting table. */
+export interface PersonaDef {
+  id: string;
+  name: string;
+  emoji: string;
+  system: string;
+  builtin?: boolean;
+}
+
+/** GET /api/personas response shape. */
+export interface PersonasResponse {
+  personas: PersonaDef[];
+  default: string;
+}

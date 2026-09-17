@@ -1,9 +1,10 @@
 "use client";
 
 import Image from "next/image";
+import { useEffect } from "react";
 import { PanelLeftClose, PanelLeftOpen, Command } from "lucide-react";
 import { NAV_ITEMS, GROUP_LABELS, type NavItem } from "./nav-config";
-import { useMiraje } from "@/lib/miraje/store";
+import { loadSettings, useMiraje } from "@/lib/miraje/store";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -11,8 +12,13 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 const GROUP_ORDER: NavItem["group"][] = ["workspace", "ai", "life", "system"];
 
 export function Sidebar() {
-  const { view, setView, sidebarOpen, toggleSidebar, setPaletteOpen, focusMode } = useMiraje();
+  const { view, setView, sidebarOpen, toggleSidebar, setSidebar, setPaletteOpen, focusMode } = useMiraje();
   const collapsed = !sidebarOpen || focusMode;
+
+  // Compact sidebar preference: start icon-only until the user expands it.
+  useEffect(() => {
+    if (loadSettings().compactSidebar) setSidebar(false);
+  }, [setSidebar]);
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -30,7 +36,7 @@ export function Sidebar() {
             className="flex items-center gap-3 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-label="Miraje home"
           >
-            <span className="relative block w-9 h-9 rounded-xl border border-border bg-card overflow-hidden shrink-0">
+            <span className="relative block w-9 h-9 rounded-[8px] border border-border bg-card overflow-hidden shrink-0">
               <Image src="/miraje-logo.png" alt="Miraje logo" fill sizes="36px" className="object-cover" priority />
             </span>
             {!collapsed && (

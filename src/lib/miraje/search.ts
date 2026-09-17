@@ -14,16 +14,23 @@ export interface WebSearchResult {
 /* ------------------------------------------------------------------ */
 
 export interface SearchConfig {
-  engine: string; // duckduckgo | searxng | brave | tavily | builtin
+  engine: string; // duckduckgo | searxng | brave | tavily | mcp | builtin
   searxngUrl: string;
   braveKey: string;
   tavilyKey: string;
+  mcpUrl: string;
+  mcpToken: string;
+  mcpTool: string;
 }
 
 export async function getSearchConfig(): Promise<SearchConfig> {
   try {
     const rows = await db.setting.findMany({
-      where: { key: { in: ["search.engine", "search.searxngUrl", "search.braveKey", "search.tavilyKey"] } },
+      where: {
+        key: {
+          in: ["search.engine", "search.searxngUrl", "search.braveKey", "search.tavilyKey", "search.mcpUrl", "search.mcpToken", "search.mcpTool"],
+        },
+      },
     });
     const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
     return {
@@ -31,9 +38,12 @@ export async function getSearchConfig(): Promise<SearchConfig> {
       searxngUrl: map["search.searxngUrl"] || "",
       braveKey: map["search.braveKey"] || "",
       tavilyKey: map["search.tavilyKey"] || "",
+      mcpUrl: map["search.mcpUrl"] || "",
+      mcpToken: map["search.mcpToken"] || "",
+      mcpTool: map["search.mcpTool"] || "",
     };
   } catch {
-    return { engine: "duckduckgo", searxngUrl: "", braveKey: "", tavilyKey: "" };
+    return { engine: "duckduckgo", searxngUrl: "", braveKey: "", tavilyKey: "", mcpUrl: "", mcpToken: "", mcpTool: "" };
   }
 }
 
@@ -52,6 +62,14 @@ function hostOf(url: string): string {
 /* DuckDuckGo (default — no API key needed)                            */
 /* ------------------------------------------------------------------ */
 
+// Realistic desktop UAs — rotated per attempt so a blocked fingerprint on one
+// endpoint does not poison the next try.
+const DDG_UAS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+];
+
 function decodeEntities(s: string): string {
   return s
     .replace(/&amp;/g, "&")
@@ -68,22 +86,25 @@ function stripTags(s: string): string {
 }
 
 async function duckduckgo(query: string, num: number): Promise<WebSearchResult[]> {
-  // Endpoint 1: the lite HTML endpoint via POST form.
+  // Tried in order: html (POST form) → lite (POST form) → duckduckgo.com (GET).
+  // 403/429/anomaly/captcha responses count as failures and move to the next try.
   const endpoints: Array<{ url: string; form: boolean }> = [
+    { url: "https://html.duckduckgo.com/html/", form: true },
     { url: "https://lite.duckduckgo.com/lite/", form: true },
-    { url: "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query), form: false },
+    { url: "https://duckduckgo.com/html/?q=" + encodeURIComponent(query), form: false },
   ];
 
-  for (const ep of endpoints) {
+  for (let i = 0; i < endpoints.length; i++) {
+    const ep = endpoints[i];
     try {
       const res = await fetch(ep.url, {
         method: ep.form ? "POST" : "GET",
         headers: {
-          "User-Agent": UA,
+          "User-Agent": DDG_UAS[i % DDG_UAS.length],
           Accept: "text/html,application/xhtml+xml",
           "Accept-Language": "en-US,en;q=0.9",
           ...(ep.form
-            ? { "Content-Type": "application/x-www-form-urlencoded", Origin: "https://lite.duckduckgo.com", Referer: "https://lite.duckduckgo.com/" }
+            ? { "Content-Type": "application/x-www-form-urlencoded", Origin: new URL(ep.url).origin, Referer: new URL(ep.url).origin + "/" }
             : {}),
         },
         body: ep.form ? new URLSearchParams({ q: query }).toString() : undefined,
@@ -91,39 +112,55 @@ async function duckduckgo(query: string, num: number): Promise<WebSearchResult[]
       });
       if (!res.ok) continue;
       const html = await res.text();
-      if (/anomaly|challenge|captcha/i.test(html.slice(0, 3000)) && !html.includes("result-link")) continue;
+      if (/anomaly|challenge|captcha/i.test(html.slice(0, 3000)) && !/result-link|result__a/.test(html)) continue;
+
+      // Anchors: class-before-href or href-before-class; covers the lite
+      // (`result-link`) and the html endpoint (`result__a`) layouts.
+      const linkRe = /<a[^>]*class=["']?(?:result-link|result__a)["']?[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/g;
+      const linkReRev = /<a[^>]*href=["'](https?:\/\/[^"']+)["'][^>]*class=["']?(?:result-link|result__a)["']?[^>]*>([\s\S]*?)<\/a>/g;
+      const snippetRe = /class=["']?result-snippet["']?[^>]*>([\s\S]*?)<\/td>/g; // lite layout: <td>
+      const snippetReHtml = /class=["']?result__snippet["']?[^>]*>([\s\S]*?)<\/a>/g; // html layout: <a>
+
+      const collectLinks = (re: RegExp): Array<{ href: string; title: string; at: number }> => {
+        const out: Array<{ href: string; title: string; at: number }> = [];
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(html)) && out.length < num * 3) {
+          let href = decodeEntities(m[1]);
+          // DDG wraps urls: //duckduckgo.com/l/?uddg=<encoded>&rut=...
+          const uddg = href.match(/[?&]uddg=([^&]+)/);
+          if (uddg) href = decodeURIComponent(uddg[1]);
+          if (href.startsWith("//")) href = "https:" + href;
+          const title = stripTags(m[2]);
+          if (title && href.startsWith("http")) out.push({ href, title, at: m.index });
+        }
+        return out;
+      };
+      let links = collectLinks(linkRe);
+      if (!links.length) links = collectLinks(linkReRev);
+
+      const snippets: Array<{ text: string; at: number }> = [];
+      let m: RegExpExecArray | null;
+      while ((m = snippetRe.exec(html))) snippets.push({ text: stripTags(m[1]), at: m.index });
+      while ((m = snippetReHtml.exec(html))) snippets.push({ text: stripTags(m[1]), at: m.index });
+      snippets.sort((a, b) => a.at - b.at);
 
       const results: WebSearchResult[] = [];
-      // lite layout: <a rel="nofollow" href="URL" class='result-link'>TITLE</a> ... <td class='result-snippet'>SNIP</td>
-      const linkRe = /<a[^>]*class=["']?result-link["']?[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/g;
-      const plainRe = /<a[^>]*href=["'](https?:\/\/[^"']+)["'][^>]*class=["']?result-link["']?[^>]*>([\s\S]*?)<\/a>/g;
-      const snippetRe = /class=["']?result-snippet["']?[^>]*>([\s\S]*?)<\/td>/g;
-
-      const links: Array<{ href: string; title: string }> = [];
-      let m: RegExpExecArray | null;
-      const re = html.match(/result-link/g) ? linkRe : plainRe;
-      while ((m = re.exec(html)) && links.length < num * 2) {
-        let href = decodeEntities(m[1]);
-        // DDG wraps urls: //duckduckgo.com/l/?uddg=<encoded>&rut=...
-        const uddg = href.match(/[?&]uddg=([^&]+)/);
-        if (uddg) href = decodeURIComponent(uddg[1]);
-        if (href.startsWith("//")) href = "https:" + href;
-        const title = stripTags(m[2]);
-        if (title && href.startsWith("http")) links.push({ href, title });
-      }
-
-      const snippets: string[] = [];
-      while ((m = snippetRe.exec(html))) snippets.push(stripTags(m[1]));
-
-      links.slice(0, num).forEach((l, i) => {
+      // Pair each link with the NEXT snippet appearing after it in the document
+      // (both layouts render the snippet below its link; index pairing breaks
+      // when a result has no snippet).
+      let s = 0;
+      for (const l of links.slice(0, num)) {
+        while (s < snippets.length && snippets[s].at < l.at) s++;
+        const snippet = s < snippets.length ? snippets[s].text : "";
+        if (s < snippets.length) s++;
         results.push({
           title: l.title,
           url: l.href,
-          snippet: (snippets[i] ?? "").slice(0, 400),
+          snippet: snippet.slice(0, 400),
           host: hostOf(l.href),
           date: "",
         });
-      });
+      }
       if (results.length) return results;
     } catch {
       /* try next endpoint */
@@ -143,7 +180,7 @@ async function searxng(query: string, num: number, baseUrl: string): Promise<Web
     headers: { "User-Agent": UA, Accept: "application/json" },
     signal: AbortSignal.timeout(10000),
   });
-  if (!res.ok) return [];
+  if (!res.ok) throw new Error(`SearXNG HTTP ${res.status}`);
   const data = (await res.json()) as { results?: Array<{ title?: string; url?: string; content?: string }> };
   return (data.results ?? [])
     .filter((r) => r.url)
@@ -166,7 +203,7 @@ async function brave(query: string, num: number, key: string): Promise<WebSearch
       signal: AbortSignal.timeout(10000),
     }
   );
-  if (!res.ok) return [];
+  if (!res.ok) throw new Error(`Brave HTTP ${res.status}`);
   const data = (await res.json()) as { web?: { results?: Array<{ title?: string; url?: string; description?: string; age?: string }> } };
   return (data.web?.results ?? [])
     .filter((r) => r.url)
@@ -188,7 +225,7 @@ async function tavily(query: string, num: number, key: string): Promise<WebSearc
     body: JSON.stringify({ api_key: key, query, max_results: num }),
     signal: AbortSignal.timeout(12000),
   });
-  if (!res.ok) return [];
+  if (!res.ok) throw new Error(`Tavily HTTP ${res.status}`);
   const data = (await res.json()) as { results?: Array<{ title?: string; url?: string; content?: string }> };
   return (data.results ?? [])
     .filter((r) => r.url)
@@ -200,6 +237,205 @@ async function tavily(query: string, num: number, key: string): Promise<WebSearc
       host: hostOf(r.url ?? ""),
       date: "",
     }));
+}
+
+/* ------------------------------------------------------------------ */
+/* MCP server (Model Context Protocol over Streamable HTTP)            */
+/* Hand-rolled JSON-RPC 2.0 client — no SDK dependency.                */
+/* ------------------------------------------------------------------ */
+
+interface McpToolInfo {
+  name: string;
+  description?: string;
+}
+
+interface McpCacheEntry {
+  tools: McpToolInfo[];
+  sessionId: string;
+  at: number;
+}
+
+const MCP_TOOLS_TTL = 5 * 60 * 1000;
+
+// tools/list result per mcpUrl on globalThis (survives dev hot reloads) so the
+// initialize → initialized → tools/list dance runs at most once per 5 minutes.
+function mcpToolsCache(): Map<string, McpCacheEntry> {
+  const g = globalThis as typeof globalThis & { __mirajeMcpTools?: Map<string, McpCacheEntry> };
+  if (!g.__mirajeMcpTools) g.__mirajeMcpTools = new Map();
+  return g.__mirajeMcpTools;
+}
+
+/** Parse a JSON-RPC reply: plain JSON body, or the last `data:` line of an SSE stream. */
+async function readRpcMessage(res: Response): Promise<Record<string, unknown> | null> {
+  try {
+    const type = res.headers.get("content-type") ?? "";
+    if (type.includes("text/event-stream")) {
+      const text = await res.text();
+      const dataLines = text.split("\n").filter((l) => l.startsWith("data:"));
+      for (let i = dataLines.length - 1; i >= 0; i--) {
+        try {
+          const parsed = JSON.parse(dataLines[i].slice(5).trim()) as unknown;
+          if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+        } catch {
+          /* try the next data line upwards */
+        }
+      }
+      return null;
+    }
+    const parsed = (await res.json()) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function pickMcpTool(tools: McpToolInfo[], preferred: string): string {
+  if (preferred && tools.some((t) => t.name === preferred)) return preferred;
+  const match = tools.find((t) => /search|web|query|fetch/i.test(`${t.name} ${t.description ?? ""}`));
+  return (match ?? tools[0])?.name ?? "";
+}
+
+async function mcpSearch(query: string, num: number, cfg: SearchConfig): Promise<WebSearchResult[]> {
+  if (!cfg.mcpUrl) return [];
+  try {
+    const baseHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    };
+    if (cfg.mcpToken) {
+      // Auto-prefix Bearer unless the token already carries its own scheme.
+      baseHeaders.Authorization = /\s/.test(cfg.mcpToken) ? cfg.mcpToken : `Bearer ${cfg.mcpToken}`;
+    }
+    const post = (payload: unknown, sessionId: string): Promise<Response> =>
+      fetch(cfg.mcpUrl, {
+        method: "POST",
+        headers: sessionId ? { ...baseHeaders, "mcp-session-id": sessionId } : baseHeaders,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(20000),
+      });
+
+    const cache = mcpToolsCache();
+    const cached = cache.get(cfg.mcpUrl);
+    const cacheWarm = Boolean(cached && Date.now() - cached.at < MCP_TOOLS_TTL);
+    let tools = cacheWarm && cached ? cached.tools : [];
+    let sessionId = cacheWarm && cached ? cached.sessionId : "";
+
+    // initialize → notifications/initialized → tools/list (capture session id).
+    const handshake = async (): Promise<{ tools: McpToolInfo[]; sessionId: string }> => {
+      const initRes = await post(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "Miraje", version: "1.0.0" },
+          },
+        },
+        ""
+      );
+      if (!initRes.ok && initRes.status !== 202) throw new Error(`MCP initialize HTTP ${initRes.status}`);
+      const initSession = initRes.headers.get("mcp-session-id") ?? "";
+      await readRpcMessage(initRes);
+      try {
+        // Notification — reply body/status are irrelevant by spec.
+        await post({ jsonrpc: "2.0", method: "notifications/initialized" }, initSession);
+      } catch {
+        /* fire-and-forget */
+      }
+      const listRes = await post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, initSession);
+      const listMsg = await readRpcMessage(listRes);
+      if (listMsg?.error) throw new Error(`MCP tools/list error`);
+      const listResult = listMsg?.result as { tools?: unknown } | undefined;
+      const listTools = Array.isArray(listResult?.tools) ? (listResult.tools as McpToolInfo[]) : [];
+      return { tools: listTools, sessionId: initSession };
+    };
+
+    if (!cacheWarm) {
+      const h = await handshake();
+      tools = h.tools;
+      sessionId = h.sessionId;
+      cache.set(cfg.mcpUrl, { tools, sessionId, at: Date.now() });
+    }
+
+    let tool = pickMcpTool(tools, cfg.mcpTool);
+    if (!tool) return [];
+
+    const callTool = (name: string, args: Record<string, string>): Promise<Response> =>
+      post({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } }, sessionId);
+
+    let callRes = await callTool(tool, { query });
+
+    // Cached session went stale → re-initialize once and retry the call.
+    if (callRes.status === 404) {
+      cache.delete(cfg.mcpUrl);
+      const h = await handshake();
+      tools = h.tools;
+      sessionId = h.sessionId;
+      cache.set(cfg.mcpUrl, { tools, sessionId, at: Date.now() });
+      tool = pickMcpTool(tools, cfg.mcpTool) || tool;
+      callRes = await callTool(tool, { query });
+    }
+
+    let callMsg = await readRpcMessage(callRes);
+    // Schema complaints ("Invalid arguments", missing required fields) → retry
+    // once with both common query spellings.
+    if (callMsg?.error) {
+      const errText = JSON.stringify(callMsg.error);
+      if (/invalid arguments|required/i.test(errText)) {
+        callRes = await callTool(tool, { query, q: query });
+        callMsg = await readRpcMessage(callRes);
+      }
+    }
+    if (!callMsg || callMsg.error) return [];
+    const result = callMsg.result as { isError?: boolean; content?: unknown } | undefined;
+    if (!result || result.isError) return [];
+    const content = Array.isArray(result.content) ? (result.content as Array<{ type?: string; text?: string }>) : [];
+    const text = content
+      .filter((c) => c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text)
+      .join("\n")
+      .trim();
+    if (!text) return [];
+
+    // Structured payloads first (array of results, or an object with a results
+    // array); plain text falls back to a single wrapped result.
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      const rows = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { results?: unknown }).results)
+          ? ((parsed as { results: unknown[] }).results as unknown[])
+          : null;
+      if (rows) {
+        const mapped = rows
+          .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === "object")
+          .map((r) => {
+            const url = typeof r.url === "string" ? r.url : typeof r.link === "string" ? r.link : typeof r.href === "string" ? r.href : "";
+            const title = typeof r.title === "string" && r.title ? r.title : typeof r.name === "string" ? r.name : url;
+            if (!url && !title) return null;
+            const rawSnippet =
+              typeof r.snippet === "string" ? r.snippet : typeof r.content === "string" ? r.content : typeof r.description === "string" ? r.description : "";
+            return {
+              title: title || "Untitled",
+              url,
+              snippet: rawSnippet.slice(0, 400),
+              host: hostOf(url),
+              date: typeof r.date === "string" ? r.date : "",
+            } satisfies WebSearchResult;
+          })
+          .filter((r): r is WebSearchResult => Boolean(r))
+          .slice(0, num);
+        if (mapped.length) return mapped;
+      }
+    } catch {
+      /* not JSON → raw text below */
+    }
+    return [{ title: `MCP result (${tool})`, url: "", snippet: text.slice(0, 4000), host: "mcp", date: "" }];
+  } catch {
+    return []; // searchWeb already falls back
+  }
 }
 
 async function builtinSearch(query: string, num: number): Promise<WebSearchResult[]> {
@@ -229,11 +465,13 @@ async function builtinSearch(query: string, num: number): Promise<WebSearchResul
 export async function searchWeb(
   query: string,
   num = 6,
-  overrideEngine?: string
-): Promise<{ results: WebSearchResult[]; engine: string; fellBack: boolean }> {
-  const cfg = await getSearchConfig();
+  overrideEngine?: string,
+  overrideCfg?: Partial<SearchConfig>
+): Promise<{ results: WebSearchResult[]; engine: string; fellBack: boolean; error?: string }> {
+  const cfg = { ...(await getSearchConfig()), ...overrideCfg };
   const engine = overrideEngine || cfg.engine;
   let results: WebSearchResult[] = [];
+  let firstError = "";
   try {
     switch (engine) {
       case "duckduckgo":
@@ -248,32 +486,42 @@ export async function searchWeb(
       case "tavily":
         results = await tavily(query, num, cfg.tavilyKey);
         break;
+      case "mcp":
+        results = await mcpSearch(query, num, cfg);
+        break;
       case "builtin":
         results = await builtinSearch(query, num);
         break;
       default:
         results = await duckduckgo(query, num);
     }
-  } catch {
+  } catch (err) {
+    firstError = err instanceof Error ? err.message : String(err);
     results = [];
   }
   if (results.length === 0 && engine !== "builtin") {
     // Guaranteed fallback so search never comes back empty-handed.
     try {
       results = await builtinSearch(query, num);
-      if (results.length) return { results, engine: "builtin", fellBack: true };
-    } catch {
-      /* nothing else to try */
+      if (results.length) {
+        return { results, engine: "builtin", fellBack: true, ...(firstError ? { error: firstError } : {}) };
+      }
+    } catch (err) {
+      if (!firstError) firstError = err instanceof Error ? err.message : String(err);
     }
   }
-  return { results, engine, fellBack: false };
+  return { results, engine, fellBack: false, ...(firstError ? { error: firstError } : {}) };
 }
 
 /** Fetch a page and return readable text (direct, engine-agnostic). */
 export async function fetchPageText(url: string, max = 6000): Promise<string> {
   try {
     const res = await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "text/html,*/*" },
+      headers: {
+        "User-Agent": UA,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
       signal: AbortSignal.timeout(15000),
       redirect: "follow",
     });

@@ -56,7 +56,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
-type SkillFilter = "all" | "instructions" | "tools" | "learned";
+type SkillFilter = "all" | "instructions" | "tools" | "learned" | "hermes";
 type ToolLanguage = "none" | "python" | "node" | "shell";
 
 const CONTENT_CAP = 20000;
@@ -72,7 +72,11 @@ const FILTER_OPTIONS: { value: SkillFilter; label: string }[] = [
   { value: "instructions", label: "Instructions" },
   { value: "tools", label: "Tools" },
   { value: "learned", label: "AI-learned" },
+  { value: "hermes", label: "Hermes" },
 ];
+
+/** Doc files that the server can actually PATCH instructions into. */
+const EDITABLE_DOC_NAMES = new Set(["skill.md", "skill.txt"]);
 
 /** Human name of the interpreter a tool language needs. */
 function runtimeName(language: string): string {
@@ -114,6 +118,15 @@ function LearnedBadge() {
     <Badge className="gap-1 border-emerald-500/30 bg-emerald-500/10 px-1.5 font-normal text-emerald-600 dark:text-emerald-400">
       <Sparkles className="size-3" aria-hidden />
       learned
+    </Badge>
+  );
+}
+
+function HermesBadge() {
+  return (
+    <Badge className="gap-1 border-violet-500/30 bg-violet-500/10 px-1.5 font-normal text-violet-600 dark:text-violet-400">
+      <Bot className="size-3" aria-hidden />
+      hermes
     </Badge>
   );
 }
@@ -253,6 +266,7 @@ function SkillRow({
       <span className="flex items-center gap-2">
         <span className="min-w-0 flex-1 truncate text-sm font-medium">{skill.name}</span>
         {skill.source === "auto" && <LearnedBadge />}
+        {skill.source === "hermes" && <HermesBadge />}
       </span>
       {skill.description && (
         <span className="mt-0.5 line-clamp-1 block text-xs text-muted-foreground">
@@ -550,6 +564,7 @@ export default function SkillsView() {
       if (filter === "instructions" && s.type !== "instructions") return false;
       if (filter === "tools" && s.type !== "tool" && s.tools.length === 0) return false;
       if (filter === "learned" && s.source !== "auto") return false;
+      if (filter === "hermes" && s.source !== "hermes") return false;
       if (!q) return true;
       return (
         s.name.toLowerCase().includes(q) ||
@@ -560,8 +575,16 @@ export default function SkillsView() {
   }, [skills, filter, search]);
 
   const skill = detail?.skill ?? null;
+  // The server can only PATCH instructions into a skill.md / skill.txt inside
+  // a skill folder — synthesized Hermes instructions and loose files are
+  // shown read-only.
   const canEditInstructions = Boolean(
-    skill && skill.hasInstructions && !isLooseFile(skill.id)
+    skill &&
+      skill.hasInstructions &&
+      !isLooseFile(skill.id) &&
+      skill.files.some(
+        (f) => f.type === "file" && EDITABLE_DOC_NAMES.has(f.name.toLowerCase())
+      )
   );
 
   /* ---------------- render ---------------- */
@@ -677,6 +700,10 @@ export default function SkillsView() {
                   <p className="text-xs text-muted-foreground/80">
                     Add files to the workspace folder or create one here.
                   </p>
+                  <p className="text-xs text-muted-foreground/80">
+                    Drop a “Hermes_skills” folder into the workspace (data/workspace or
+                    data/workspace/skills) to import Hermes skills automatically.
+                  </p>
                   <Button variant="outline" size="sm" className="mt-1" onClick={() => setCreateOpen(true)}>
                     <Plus className="size-3.5" aria-hidden />
                     New skill
@@ -746,6 +773,7 @@ export default function SkillsView() {
                       <h2 className="text-lg font-semibold tracking-tight">{skill.name}</h2>
                       <TypeBadge type={skill.type} />
                       {skill.source === "auto" && <LearnedBadge />}
+                      {skill.source === "hermes" && <HermesBadge />}
                     </div>
                     {skill.description && (
                       <p className="mt-1 text-sm text-muted-foreground">{skill.description}</p>

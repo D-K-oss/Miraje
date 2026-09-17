@@ -18,6 +18,7 @@ import {
   TextQuote,
   Trash2,
   Type,
+  Upload,
   Wand2,
   X,
 } from "lucide-react";
@@ -85,10 +86,12 @@ export default function DocumentsView() {
   const [rewrite, setRewrite] = useState<string | null>(null);
   const [aiPreview, setAiPreview] = useState<AiPreview | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [uploadingDoc, setUploadingDoc] = useState(false);
 
   const docsRef = useRef<DocumentItem[]>(docs);
   const draftRef = useRef<DocDraft | null>(draft);
   const titleRef = useRef<HTMLInputElement | null>(null);
+  const docFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     docsRef.current = docs;
@@ -222,6 +225,46 @@ export default function DocumentsView() {
     }
   }
 
+  const pickUpload = () => docFileInputRef.current?.click();
+
+  async function uploadFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (!files.length || uploadingDoc) return;
+    setUploadingDoc(true);
+    try {
+      const fd = new FormData();
+      for (const f of files) fd.append("files", f);
+      const res = await fetch("/api/documents/upload", { method: "POST", body: fd });
+      const data = (await res.json().catch(() => null)) as {
+        documents?: Array<{ id: string; title: string; note: string }>;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.documents) throw new Error(data?.error ?? `Upload failed (${res.status})`);
+      const fresh = await apiGet<DocumentItem[]>("/api/documents");
+      setDocs(fresh);
+      const first = data.documents[0];
+      const created = first ? fresh.find((d) => d.id === first.id) : undefined;
+      if (created) {
+        setDraft(toDraft(created));
+        setPreview(false);
+        setRewrite(null);
+      }
+      const noText = data.documents.filter((d) => d.note);
+      if (noText.length) {
+        toast(
+          `Uploaded ${data.documents.length} file${data.documents.length > 1 ? "s" : ""}. ${noText.length} had no extractable text (${noText.map((d) => d.title).join(", ")}).`
+        );
+      } else {
+        toast.success(`Uploaded ${data.documents.length} file${data.documents.length > 1 ? "s" : ""} — AI can now cite them`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not upload the files");
+    } finally {
+      setUploadingDoc(false);
+    }
+  }
+
   async function deleteDoc() {
     if (!draft) return;
     const id = draft.id;
@@ -322,6 +365,16 @@ export default function DocumentsView() {
 
   return (
     <div className="flex h-full min-h-0">
+      <input
+        ref={docFileInputRef}
+        type="file"
+        multiple
+        accept="image/*,.pdf,.doc,.docx,.txt,.md,.markdown,.csv,.tsv,.xlsx,.xls,.pptx,.odt,.ods,.json,.xml,.html,.htm,.log,.rtf,.py,.js,.ts,.sh,.yml,.yaml,.sql"
+        className="hidden"
+        onChange={uploadFiles}
+        tabIndex={-1}
+        aria-hidden
+      />
       {/* Left — document list */}
       <aside className="hidden w-64 shrink-0 flex-col border-r md:flex">
         <div className="space-y-2 p-3">
@@ -337,6 +390,16 @@ export default function DocumentsView() {
           </div>
           <Button size="sm" className="w-full" onClick={() => void createDoc()}>
             <Plus className="size-3.5" /> New document
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="w-full"
+            onClick={pickUpload}
+            disabled={uploadingDoc}
+          >
+            {uploadingDoc ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+            Upload files
           </Button>
         </div>
         <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" aria-label="Documents">
@@ -426,6 +489,16 @@ export default function DocumentsView() {
                   onClick={exportDoc}
                 >
                   <Download className="size-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8"
+                  aria-label="Upload files into Documents"
+                  onClick={pickUpload}
+                  disabled={uploadingDoc}
+                >
+                  {uploadingDoc ? <Loader2 className="size-4 animate-spin" /> : <Upload className="size-4" />}
                 </Button>
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>

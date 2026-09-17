@@ -2,7 +2,17 @@
 
 // Miraje — Chat view: sessions sidebar, streaming SSE chat, prompt library.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Children,
+  isValidElement,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import ReactMarkdown from "react-markdown";
 import { toast } from "sonner";
 import {
@@ -11,21 +21,28 @@ import {
   BookOpen,
   Check,
   Cloud,
+  Copy,
+  CornerDownLeft,
   Cpu,
   Download,
+  FileText,
   Globe,
   Info,
   Loader2,
   MessageSquare,
   MoreHorizontal,
+  Paperclip,
   PenLine,
   Pencil,
   Pin,
   PinOff,
   Plug,
+  Play,
   Plus,
   Search,
   Square,
+  Telescope,
+  Terminal,
   Trash2,
   Wrench,
   X,
@@ -36,11 +53,16 @@ import { loadSettings, useMiraje } from "@/lib/miraje/store";
 import {
   PERSONAS,
   type AiEngineInfo,
+  type AttachmentMeta,
   type ChatMessage,
   type ChatSessionMeta,
+  type PersonaDef,
+  type PersonasResponse,
   type PromptItem,
+  type SourceRef,
 } from "@/lib/miraje/types";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -96,6 +118,84 @@ function engineLabel(mode: AiEngineInfo["provider"]["mode"]): { text: string; ic
   return { text: "Built-in engine", icon: Cloud };
 }
 
+function parseMessageSources(json?: string): SourceRef[] {
+  if (!json) return [];
+  try {
+    const arr = JSON.parse(json);
+    return Array.isArray(arr) ? (arr as SourceRef[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function AttachmentChip({ att }: { att: AttachmentMeta }) {
+  const url = `/api/attachments/${att.id}/file`;
+  if (att.kind === "image") {
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        title={att.name}
+        className="block overflow-hidden rounded-xl border border-border"
+      >
+        <img src={url} alt={att.name} className="size-24 object-cover" />
+      </a>
+    );
+  }
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+      title={`${att.name} · ${att.size > 1024 * 1024 ? `${(att.size / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(att.size / 1024))} KB`}`}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+    >
+      <FileText className="size-3.5 shrink-0" />
+      <span className="max-w-44 truncate">{att.name}</span>
+    </a>
+  );
+}
+
+function SourceChip({ s, i }: { s: SourceRef; i: number }) {
+  const label = s.ref || String(i + 1);
+  const external = Boolean(s.url) && !s.url.startsWith("/");
+  const href = s.url || undefined;
+  const Icon = s.kind === "doc" ? FileText : s.kind === "attachment" ? Paperclip : Globe;
+  const cls =
+    "inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-card px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground";
+  const inner = (
+    <>
+      <span className="font-mono text-[10px] opacity-70">[{label}]</span>
+      <Icon className="size-3 shrink-0" />
+      <span className="max-w-44 truncate">{s.title}</span>
+    </>
+  );
+  if (href) {
+    return (
+      <a key={`${label}-${i}`} href={href} target={external ? "_blank" : undefined} rel="noreferrer" title={s.snippet || s.title} className={cls}>
+        {inner}
+      </a>
+    );
+  }
+  return (
+    <span key={`${label}-${i}`} title={s.snippet || s.title} className={cls}>
+      {inner}
+    </span>
+  );
+}
+
+function SourcesRow({ sources }: { sources: SourceRef[] }) {
+  if (!sources.length) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-1.5" aria-label="Sources">
+      {sources.map((s, i) => (
+        <SourceChip key={`${s.ref || i}-${i}`} s={s} i={i} />
+      ))}
+    </div>
+  );
+}
+
 interface SessionRow extends ChatSessionMeta {
   _count?: { messages: number };
 }
@@ -115,6 +215,8 @@ function phaseLabel(phase: string | null): string | null {
       return "Naming the conversation…";
     case "search":
       return "Searching the web…";
+    case "skills":
+      return "Checking workspace skills…";
     case "agent":
       return "Working with tools…";
     case "thinking":
@@ -122,6 +224,460 @@ function phaseLabel(phase: string | null): string | null {
     default:
       return null;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Run code in chat — executable code fences with live output          */
+/* ------------------------------------------------------------------ */
+
+interface ExecResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  runtime: string | null;
+  killed?: boolean;
+}
+
+interface ExecState {
+  running: boolean;
+  result: ExecResult | null;
+  error: string | null;
+  sessionId: string | null;
+  live: { stdout: string; stderr: string } | null;
+  killed?: boolean;
+  runtime: string | null;
+}
+
+/** Server snapshot shape returned by GET /api/execute/{id}. */
+interface ExecSnapshot {
+  id: string;
+  status: "running" | "done" | "error";
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  killed: boolean;
+  runtime: string;
+  running: boolean;
+}
+
+// Markdown fence token → canonical language for /api/execute (null = not runnable here).
+const FENCE_LANGS: Record<string, string> = {
+  python: "python",
+  py: "python",
+  python3: "python",
+  javascript: "javascript",
+  js: "javascript",
+  node: "javascript",
+  nodejs: "javascript",
+  jsx: "javascript",
+  mjs: "javascript",
+  typescript: "typescript",
+  ts: "typescript",
+  tsx: "typescript",
+  bash: "bash",
+  sh: "bash",
+  shell: "bash",
+  zsh: "bash",
+};
+
+function hashText(text: string): string {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+// Content-hash key — stable across streaming re-parses and stream→message transitions.
+function execKeyOf(code: string): string {
+  return `exec-${hashText(code)}`;
+}
+
+function reactText(node: ReactNode): string {
+  if (typeof node === "string") return node;
+  if (typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map((n) => reactText(n)).join("");
+  if (isValidElement(node)) {
+    const props = node.props as { children?: ReactNode };
+    return reactText(props.children);
+  }
+  return "";
+}
+
+/** Extract { language, code } from a rendered <pre><code class="language-x">…</code></pre>. */
+function fenceInfo(children: ReactNode): { lang: string; code: string } | null {
+  const child = Children.toArray(children).find((c) => isValidElement(c));
+  if (!child || !isValidElement(child)) return null;
+  const props = child.props as { className?: unknown; children?: unknown };
+  const cls = typeof props.className === "string" ? props.className : "";
+  const lang = /(?:^|\s)language-([\w#+.-]+)/.exec(cls)?.[1]?.toLowerCase() ?? "";
+  return { lang, code: reactText((props.children ?? null) as ReactNode).replace(/\n$/, "") };
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
+}
+
+// Live-execution poll registry — one poller per running code fence (keyed by exec key).
+interface ExecPoller {
+  disposed: boolean;
+  sessionId: string | null;
+  timer: number | null;
+}
+const execPollers = new Map<string, ExecPoller>();
+const EXEC_POLL_MS = 450;
+
+function disposePoller(key: string): string | null {
+  const poller = execPollers.get(key);
+  if (!poller) return null;
+  poller.disposed = true;
+  if (poller.timer !== null) window.clearTimeout(poller.timer);
+  execPollers.delete(key);
+  return poller.sessionId;
+}
+
+/** Fire-and-forget kill so a dismissed panel stops its orphan process. */
+async function killSession(sessionId: string): Promise<void> {
+  try {
+    await fetch(`/api/execute/${encodeURIComponent(sessionId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kill: true }),
+    });
+  } catch {
+    /* best effort */
+  }
+}
+
+function CodeFence({
+  lang,
+  code,
+  apiLang,
+  exec,
+  onRun,
+  onClear,
+  onInput,
+  onStop,
+}: {
+  lang: string;
+  code: string;
+  apiLang: string | null;
+  exec: ExecState | undefined;
+  onRun: () => void;
+  onClear: () => void;
+  onInput?: (text: string) => void;
+  onStop?: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [inputValue, setInputValue] = useState("");
+  const livePreRef = useRef<HTMLPreElement | null>(null);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      toast.error("Could not copy to the clipboard");
+    }
+  };
+
+  const running = exec?.running ?? false;
+  const result = exec?.result ?? null;
+  const error = exec?.error ?? null;
+  const live = exec?.live ?? null;
+
+  // Keep the streaming output pinned to the newest line while the program runs.
+  useEffect(() => {
+    const pre = livePreRef.current;
+    if (running && pre) pre.scrollTop = pre.scrollHeight;
+  }, [running, live?.stdout, live?.stderr]);
+
+  const submitInput = (e: FormEvent) => {
+    e.preventDefault();
+    if (!onInput) return;
+    onInput(inputValue);
+    setInputValue("");
+  };
+
+  return (
+    <div className="my-3 overflow-hidden rounded-xl border border-border bg-card/60">
+      {/* Header: language label · Copy · Run */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-border bg-muted/40 px-2.5 py-1">
+        <span className="min-w-0 truncate font-mono text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+          {lang || "code"}
+        </span>
+        <div className="flex-1" />
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => void copy()}
+          aria-label="Copy code"
+          className="h-9 gap-1.5 rounded-lg px-2.5 text-xs text-muted-foreground hover:text-foreground"
+        >
+          {copied ? <Check className="size-3.5 text-primary" /> : <Copy className="size-3.5" />}
+          <span className="hidden sm:inline">{copied ? "Copied" : "Copy"}</span>
+        </Button>
+        {apiLang && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={onRun}
+            disabled={running}
+            aria-label={running ? "Code is running" : `Run ${apiLang} code`}
+            className="h-9 gap-1.5 rounded-lg px-2.5 text-xs font-medium text-emerald-600 hover:bg-emerald-500/10 hover:text-emerald-600 dark:text-emerald-400 dark:hover:text-emerald-400"
+          >
+            {running ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
+            <span>{running ? "Running…" : "Run"}</span>
+          </Button>
+        )}
+      </div>
+
+      {/* Code body (inline style resets the .md-body pre rules for the framed layout) */}
+      <pre
+        className="overflow-x-auto font-mono text-xs leading-relaxed"
+        style={{ margin: 0, background: "transparent", border: "none", borderRadius: 0, padding: "0.85rem 1rem" }}
+      >
+        {code}
+      </pre>
+
+      {/* Live execution — streaming output + stdin while the program runs */}
+      {running && (
+        <div className="px-3 pb-3">
+          <div className="overflow-hidden rounded-lg border border-border bg-background/60">
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-border bg-muted/40 px-2.5 py-1.5">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                <Terminal className="size-3.5" /> Output
+              </span>
+              <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                <Loader2 className="size-3 animate-spin" /> running
+              </span>
+              {exec?.runtime && (
+                <Badge variant="outline" className="font-normal text-muted-foreground">
+                  {exec.runtime}
+                </Badge>
+              )}
+              <div className="flex-1" />
+              {onStop && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={onStop}
+                  aria-label="Stop execution"
+                  className="size-9 shrink-0 rounded-lg text-destructive hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Square className="size-3.5" />
+                </Button>
+              )}
+            </div>
+            <div className="space-y-2 p-2.5">
+              {live?.stdout ? (
+                <pre
+                  ref={livePreRef}
+                  className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed"
+                  style={{ margin: 0, background: "var(--muted)", border: "none", borderRadius: "8px", padding: "0.75rem" }}
+                >
+                  {live.stdout}
+                </pre>
+              ) : null}
+              {live?.stderr ? (
+                <pre
+                  className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-red-600 dark:text-red-400"
+                  style={{
+                    margin: 0,
+                    background: "color-mix(in oklch, var(--destructive) 8%, transparent)",
+                    border: "1px solid color-mix(in oklch, var(--destructive) 30%, transparent)",
+                    borderRadius: "8px",
+                    padding: "0.75rem",
+                  }}
+                >
+                  {live.stderr}
+                </pre>
+              ) : null}
+              {!live?.stdout && !live?.stderr && (
+                <p className="text-xs text-muted-foreground">
+                  Waiting for output — if the program asks for input, type it below and press Enter.
+                </p>
+              )}
+            </div>
+            {onInput && (
+              <form
+                onSubmit={submitInput}
+                className="flex items-center gap-2 border-t border-border bg-muted/30 px-2.5 py-2"
+              >
+                <Input
+                  value={inputValue}
+                  onChange={(e) => setInputValue(e.target.value)}
+                  placeholder="Input for the program — press Enter to send"
+                  aria-label="Program input"
+                  autoComplete="off"
+                  className="h-9 flex-1 font-mono text-xs"
+                />
+                <Button
+                  type="submit"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Send input"
+                  className="size-9 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
+                >
+                  <CornerDownLeft className="size-3.5" />
+                </Button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {error && !running && (
+        <div className="flex items-center gap-2 border-t border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <span className="min-w-0 flex-1 break-words">{error}</span>
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={onClear}
+            aria-label="Dismiss error"
+            className="size-9 shrink-0 rounded-lg text-destructive hover:text-foreground"
+          >
+            <X className="size-3.5" />
+          </Button>
+        </div>
+      )}
+
+      {result && !running && <ExecOutput result={result} onClear={onClear} />}
+    </div>
+  );
+}
+
+function ExecOutput({ result, onClear }: { result: ExecResult; onClear: () => void }) {
+  const stopped = result.killed === true;
+  const ok = result.exitCode === 0 && !result.timedOut;
+  return (
+    <div className="px-3 pb-3">
+      <div className="overflow-hidden rounded-lg border border-border bg-background/60">
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-border bg-muted/40 px-2.5 py-1.5">
+          <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <Terminal className="size-3.5" /> Output
+          </span>
+          {stopped ? (
+            <Badge className="border-amber-500/30 bg-amber-500/10 font-normal text-amber-600 dark:text-amber-400">
+              stopped
+            </Badge>
+          ) : (
+            <Badge
+              variant="outline"
+              className={cn(
+                "font-normal tabular-nums",
+                ok
+                  ? "border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
+                  : "border-red-500/30 text-red-600 dark:text-red-400"
+              )}
+            >
+              exit {result.exitCode ?? "—"}
+            </Badge>
+          )}
+          <Badge variant="outline" className="font-normal tabular-nums text-muted-foreground">
+            {formatDuration(result.durationMs)}
+          </Badge>
+          {result.timedOut && (
+            <Badge className="border-amber-500/30 bg-amber-500/10 font-normal text-amber-600 dark:text-amber-400">
+              timed out
+            </Badge>
+          )}
+          {result.runtime && (
+            <Badge variant="outline" className="font-normal text-muted-foreground">
+              {result.runtime}
+            </Badge>
+          )}
+          <div className="flex-1" />
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={onClear}
+            aria-label="Clear output"
+            className="size-9 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
+          >
+            <X className="size-3.5" />
+          </Button>
+        </div>
+        <div className="space-y-2 p-2.5">
+          {result.stdout ? (
+            <pre
+              className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed"
+              style={{ margin: 0, background: "var(--muted)", border: "none", borderRadius: "8px", padding: "0.75rem" }}
+            >
+              {result.stdout}
+            </pre>
+          ) : null}
+          {result.stderr ? (
+            <pre
+              className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-red-600 dark:text-red-400"
+              style={{
+                margin: 0,
+                background: "color-mix(in oklch, var(--destructive) 8%, transparent)",
+                border: "1px solid color-mix(in oklch, var(--destructive) 30%, transparent)",
+                borderRadius: "8px",
+                padding: "0.75rem",
+              }}
+            >
+              {result.stderr}
+            </pre>
+          ) : null}
+          {!result.stdout && !result.stderr && (
+            <p className="text-xs text-muted-foreground">The code ran but produced no output.</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Shared markdown renderer — identical code-fence behavior for final messages and streaming. */
+function MarkdownContent({
+  content,
+  exec,
+  onRun,
+  onClear,
+  onInput,
+  onStop,
+}: {
+  content: string;
+  exec: Record<string, ExecState>;
+  onRun: (apiLang: string, code: string) => void;
+  onClear: (key: string) => void;
+  onInput: (key: string, text: string) => void;
+  onStop: (key: string) => void;
+}) {
+  return (
+    <ReactMarkdown
+      components={{
+        pre: ({ children }) => {
+          const info = fenceInfo(children);
+          if (!info) return <pre>{children}</pre>;
+          const apiLang = FENCE_LANGS[info.lang] ?? null;
+          const key = execKeyOf(info.code);
+          return (
+            <CodeFence
+              lang={info.lang}
+              code={info.code}
+              apiLang={apiLang}
+              exec={exec[key]}
+              onRun={() => {
+                if (apiLang) onRun(apiLang, info.code);
+              }}
+              onClear={() => onClear(key)}
+              onInput={(text) => onInput(key, text)}
+              onStop={() => onStop(key)}
+            />
+          );
+        },
+      }}
+    >
+      {content}
+    </ReactMarkdown>
+  );
 }
 
 export default function ChatView() {
@@ -136,20 +692,33 @@ export default function ChatView() {
   // composer/header controls (defaults for a new chat, synced to the active session)
   const [model, setModel] = useState("miraje-core");
   const [persona, setPersona] = useState("assistant");
+  const [personaOptions, setPersonaOptions] = useState<PersonaDef[]>(PERSONAS);
   const [customPrompt, setCustomPrompt] = useState("");
   const [webSearch, setWebSearch] = useState(false);
+  const [deepSearch, setDeepSearch] = useState(false);
+
+  // attachments (uploaded before sending, linked to the message on send)
+  const [pending, setPending] = useState<AttachmentMeta[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // citations gathered while streaming (rendered under the answer)
+  const [liveSources, setLiveSources] = useState<SourceRef[]>([]);
 
   // streaming
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
   const [phase, setPhase] = useState<string | null>(null);
-  const [sourcesCount, setSourcesCount] = useState(0);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [toolActivity, setToolActivity] = useState<ToolActivity[]>([]);
   const [engineMode, setEngineMode] = useState<AiEngineInfo["provider"]["mode"]>("builtin");
 
+  // run-code-in-chat: execution state keyed by code content hash
+  const [codeExec, setCodeExec] = useState<Record<string, ExecState>>({});
+
   const [displayName, setDisplayName] = useState("");
   const [sendOnEnter, setSendOnEnter] = useState(true);
+  const [showTimestamps, setShowTimestamps] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
 
   const [promptsOpen, setPromptsOpen] = useState(false);
@@ -160,13 +729,16 @@ export default function ChatView() {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const streamSidRef = useRef<string | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const streamRef = useRef("");
   const activeIdRef = useRef<string | null>(null);
+  const liveSourcesRef = useRef<SourceRef[]>([]);
   // bumped whenever the visible conversation is swapped; guards late stream callbacks
   const viewTokenRef = useRef(0);
 
   activeIdRef.current = activeId;
+  liveSourcesRef.current = liveSources;
 
   const refreshSessions = useCallback(async (): Promise<SessionRow[]> => {
     try {
@@ -190,11 +762,12 @@ export default function ChatView() {
       setPersona(s.persona);
       setCustomPrompt(s.systemPrompt);
       setWebSearch(s.webSearch);
+      setDeepSearch(Boolean(s.deepSearch));
       setStreaming(false);
       setStreamText("");
       streamRef.current = "";
       setPhase(null);
-      setSourcesCount(0);
+      setLiveSources([]);
       setErrorText(null);
       setToolActivity([]);
       setAtBottom(true);
@@ -208,10 +781,18 @@ export default function ChatView() {
     const s = loadSettings();
     setDisplayName(s.displayName);
     setSendOnEnter(s.sendOnEnter);
+    setShowTimestamps(Boolean(s.showTimestamps));
     void refreshSessions();
     if (chatSessionId) void loadSession(chatSessionId);
     void apiGet<AiEngineInfo>("/api/ai-engine")
       .then((info) => setEngineMode(info.provider.mode))
+      .catch(() => {});
+    // merged persona list (built-ins + custom) + default persona for new chats
+    void apiGet<PersonasResponse>("/api/personas")
+      .then((data) => {
+        if (data.personas?.length) setPersonaOptions(data.personas);
+        if (!chatSessionId && data.default) setPersona(data.default);
+      })
       .catch(() => {});
   }, []);
 
@@ -253,7 +834,13 @@ export default function ChatView() {
   // ---------- session actions ----------
 
   const newChat = useCallback(
-    async (overrides?: { persona?: string; model?: string; webSearch?: boolean; systemPrompt?: string }) => {
+    async (overrides?: {
+      persona?: string;
+      model?: string;
+      webSearch?: boolean;
+      deepSearch?: boolean;
+      systemPrompt?: string;
+    }) => {
       viewTokenRef.current += 1;
       abortRef.current?.abort();
       try {
@@ -261,6 +848,7 @@ export default function ChatView() {
           persona: overrides?.persona ?? persona,
           model: overrides?.model ?? model,
           webSearch: overrides?.webSearch ?? webSearch,
+          deepSearch: overrides?.deepSearch ?? deepSearch,
           systemPrompt: overrides?.systemPrompt ?? (persona === "custom" ? customPrompt : ""),
         });
         setSessions((prev) => [created, ...prev]);
@@ -270,7 +858,7 @@ export default function ChatView() {
         setStreamText("");
         streamRef.current = "";
         setPhase(null);
-        setSourcesCount(0);
+        setLiveSources([]);
         setErrorText(null);
         setToolActivity([]);
         return created;
@@ -279,11 +867,11 @@ export default function ChatView() {
         return null;
       }
     },
-    [persona, model, webSearch, customPrompt]
+    [persona, model, webSearch, deepSearch, customPrompt]
   );
 
   const patchActive = useCallback(
-    async (data: Partial<Pick<ChatSessionMeta, "model" | "persona" | "systemPrompt" | "webSearch">>) => {
+    async (data: Partial<Pick<ChatSessionMeta, "model" | "persona" | "systemPrompt" | "webSearch" | "deepSearch">>) => {
       const id = activeIdRef.current;
       if (!id) return false;
       try {
@@ -317,6 +905,13 @@ export default function ChatView() {
     const next = !webSearch;
     setWebSearch(next);
     if (activeId) void patchActive({ webSearch: next });
+  };
+
+  const toggleDeepSearch = () => {
+    const next = !deepSearch;
+    setDeepSearch(next);
+    if (next) setWebSearch(false);
+    if (activeId) void patchActive({ deepSearch: next, ...(next ? { webSearch: false } : {}) });
   };
 
   const togglePin = async (s: SessionRow) => {
@@ -416,11 +1011,207 @@ export default function ChatView() {
 
   // ---------- streaming send ----------
 
-  const stop = () => abortRef.current?.abort();
+  const stop = () => {
+    abortRef.current?.abort();
+    // Also tell the server to break the agent loop — with "infinite" effort
+    // the server would otherwise keep working through tool rounds.
+    const sid = streamSidRef.current;
+    if (sid) {
+      void fetch("/api/chat/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: sid }),
+      }).catch(() => {});
+    }
+  };
+
+  // ---------- run code in chat (interactive: streamed output + live stdin) ----------
+
+  const runCodeBlock = useCallback(async (apiLang: string, code: string) => {
+    const key = execKeyOf(code);
+    disposePoller(key);
+    const poller: ExecPoller = { disposed: false, sessionId: null, timer: null };
+    execPollers.set(key, poller);
+
+    // Guarded patch — ignore updates for a fence that was dismissed or re-run.
+    const patchRunning = (patch: (cur: ExecState) => ExecState) => {
+      setCodeExec((prev) => {
+        const cur = prev[key];
+        if (!cur || !cur.running) return prev;
+        return { ...prev, [key]: patch(cur) };
+      });
+    };
+
+    setCodeExec((prev) => ({
+      ...prev,
+      [key]: {
+        running: true,
+        result: prev[key]?.result ?? null,
+        error: null,
+        sessionId: null,
+        live: null,
+        runtime: null,
+      },
+    }));
+
+    const tick = async (): Promise<void> => {
+      if (poller.disposed || !poller.sessionId) return;
+      const sessionId = poller.sessionId;
+      try {
+        const res = await fetch(`/api/execute/${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+        if (res.status === 404) throw new Error("Execution session expired");
+        if (!res.ok) throw new Error(`Execution poll failed (${res.status})`);
+        const snap = (await res.json()) as ExecSnapshot;
+        if (poller.disposed) return;
+        if (snap.running) {
+          patchRunning((cur) => ({ ...cur, live: { stdout: snap.stdout, stderr: snap.stderr } }));
+          poller.timer = window.setTimeout(() => void tick(), EXEC_POLL_MS);
+          return;
+        }
+        execPollers.delete(key);
+        patchRunning((cur) => ({
+          ...cur,
+          running: false,
+          result: {
+            stdout: snap.stdout,
+            stderr: snap.stderr,
+            exitCode: snap.exitCode,
+            durationMs: snap.durationMs,
+            timedOut: snap.timedOut,
+            runtime: snap.runtime,
+            killed: snap.killed || undefined,
+          },
+          error: null,
+          live: null,
+          killed: snap.killed || undefined,
+        }));
+      } catch (err) {
+        if (poller.disposed) return;
+        execPollers.delete(key);
+        const msg = err instanceof Error ? err.message : "Execution failed";
+        patchRunning(() => ({
+          running: false,
+          result: null,
+          error: msg,
+          sessionId: null,
+          live: null,
+          runtime: null,
+        }));
+      }
+    };
+
+    try {
+      const data = await apiSend<{ ok?: boolean; sessionId?: string; runtime?: string; error?: string }>(
+        "/api/execute",
+        "POST",
+        { code, language: apiLang, interactive: true }
+      );
+      if (!data.ok || !data.sessionId) throw new Error(data.error ?? "Execution failed");
+      const sessionId = data.sessionId;
+      if (poller.disposed) {
+        // Panel dismissed while starting — don't leave an orphan process behind.
+        void killSession(sessionId);
+        return;
+      }
+      poller.sessionId = sessionId;
+      patchRunning((cur) => ({ ...cur, sessionId, runtime: data.runtime ?? null }));
+      poller.timer = window.setTimeout(() => void tick(), EXEC_POLL_MS);
+    } catch (err) {
+      if (poller.disposed) return;
+      execPollers.delete(key);
+      const msg = err instanceof Error ? err.message : "Execution failed";
+      patchRunning(() => ({
+        running: false,
+        result: null,
+        error: msg,
+        sessionId: null,
+        live: null,
+        runtime: null,
+      }));
+    }
+  }, []);
+
+  const clearCodeBlock = useCallback((key: string) => {
+    // Stop polling and kill the process so dismissing the panel leaves no orphans.
+    const sessionId = disposePoller(key);
+    if (sessionId) void killSession(sessionId);
+    setCodeExec((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  const sendExecStdin = useCallback((key: string, text: string) => {
+    const sessionId = execPollers.get(key)?.sessionId;
+    if (!sessionId) return;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/execute/${encodeURIComponent(sessionId)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stdin: `${text}\n` }),
+        });
+        if (!res.ok) {
+          const data = (await res.json().catch(() => null)) as { error?: string } | null;
+          toast.error(data?.error ?? "Could not send input to the program");
+        }
+      } catch {
+        toast.error("Could not send input to the program");
+      }
+    })();
+  }, []);
+
+  const stopCodeBlock = useCallback((key: string) => {
+    const sessionId = execPollers.get(key)?.sessionId;
+    if (sessionId) void killSession(sessionId);
+  }, []);
+
+  // ---------- attachments ----------
+
+  const pickFiles = () => fileInputRef.current?.click();
+
+  const onFilesPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = ""; // allow re-picking the same file
+    if (!files.length || uploading) return;
+    setUploading(true);
+    try {
+      const fd = new FormData();
+      for (const f of files) fd.append("files", f);
+      const res = await fetch("/api/attachments", { method: "POST", body: fd });
+      const data = (await res.json().catch(() => null)) as {
+        attachments?: (AttachmentMeta & { hasText?: boolean })[];
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.attachments) throw new Error(data?.error ?? `Upload failed (${res.status})`);
+      setPending((prev) => [...prev, ...data.attachments!].slice(0, 8));
+      const noText = data.attachments.filter((a) => !a.hasText && a.kind === "document");
+      if (noText.length) {
+        toast(
+          `${noText.length} file${noText.length > 1 ? "s" : ""} stored without readable text (e.g. scanned or binary) — Miraje will still see the file names.`
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not upload the files");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const removePending = async (id: string) => {
+    setPending((prev) => prev.filter((p) => p.id !== id));
+    try {
+      await apiSend(`/api/attachments/${id}`, "DELETE");
+    } catch {
+      /* orphaned rows are cleaned up when the session ends; ignore */
+    }
+  };
 
   const send = async () => {
     const content = input.trim();
-    if (!content || streaming) return;
+    if ((!content && pending.length === 0) || streaming) return;
     setErrorText(null);
 
     let sessionId = activeId;
@@ -431,10 +1222,14 @@ export default function ChatView() {
     }
     const sid = sessionId;
     const token = viewTokenRef.current;
+    streamSidRef.current = sid;
 
     setInput("");
     const ta = taRef.current;
     if (ta) ta.style.height = "auto";
+
+    const sentAttachments = pending;
+    setPending([]);
 
     const userMsg: ChatMessage = {
       id: crypto.randomUUID(),
@@ -442,12 +1237,13 @@ export default function ChatView() {
       role: "user",
       content,
       model: "",
+      attachments: sentAttachments.length ? sentAttachments : undefined,
       createdAt: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, userMsg]);
     streamRef.current = "";
     setStreamText("");
-    setSourcesCount(0);
+    setLiveSources([]);
     setToolActivity([]);
     setPhase("thinking");
     setStreaming(true);
@@ -481,7 +1277,21 @@ export default function ChatView() {
           setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, title } : s)));
         }
       } else if (event === "sources") {
-        if (Array.isArray(obj.results)) setSourcesCount(obj.results.length);
+        if (Array.isArray(obj.results)) {
+          const refs = obj.results as SourceRef[];
+          setLiveSources((prev) => {
+            const seen = new Set(prev.map((s) => `${s.ref ?? ""}|${s.url}|${s.title}`));
+            const next = [...prev];
+            for (const r of refs) {
+              const key = `${r.ref ?? ""}|${r.url}|${r.title}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                next.push(r);
+              }
+            }
+            return next;
+          });
+        }
       } else if (event === "tool") {
         if (typeof obj.id === "string" && typeof obj.name === "string") {
           const id = obj.id;
@@ -506,6 +1316,7 @@ export default function ChatView() {
           setStreamText(streamRef.current);
         }
       } else if (event === "done") {
+        const doneSources = Array.isArray(obj.sources) ? (obj.sources as SourceRef[]) : [];
         setMessages((prev) => [
           ...prev,
           {
@@ -514,6 +1325,7 @@ export default function ChatView() {
             role: "assistant",
             content: typeof obj.content === "string" ? obj.content : streamRef.current,
             model: typeof obj.model === "string" ? obj.model : model,
+            sources: JSON.stringify(doneSources.length ? doneSources : liveSourcesRef.current),
             createdAt: new Date().toISOString(),
           },
         ]);
@@ -553,7 +1365,11 @@ export default function ChatView() {
       const res = await fetch("/api/chat/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: sid, content }),
+        body: JSON.stringify({
+          sessionId: sid,
+          content,
+          attachmentIds: sentAttachments.map((a) => a.id),
+        }),
         signal: controller.signal,
       });
       if (!res.ok || !res.body) throw new Error(`Request failed (${res.status})`);
@@ -756,7 +1572,7 @@ export default function ChatView() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {PERSONAS.map((p) => (
+              {personaOptions.map((p) => (
                 <SelectItem key={p.id} value={p.id} className="text-xs">
                   <span className="mr-1.5">{p.emoji}</span>
                   {p.name}
@@ -818,6 +1634,25 @@ export default function ChatView() {
               <Button
                 variant="ghost"
                 size="icon"
+                aria-label="Toggle deep search"
+                aria-pressed={deepSearch}
+                onClick={toggleDeepSearch}
+                className={cn(
+                  "size-8 rounded-lg",
+                  deepSearch ? "text-primary" : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <Telescope className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Deep search {deepSearch ? "on" : "off"} — multi-angle research with citations</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
                 aria-label="Conversation info"
                 className="size-8 rounded-lg text-muted-foreground hover:text-foreground"
               >
@@ -855,8 +1690,8 @@ export default function ChatView() {
           >
             {empty ? (
               <div className="flex min-h-full flex-1 flex-col items-center justify-center gap-6 px-6 py-16">
-                <div className="rounded-t-full border border-border bg-card p-4">
-                  <img src="/miraje-logo.png" alt="Miraje" className="size-16" />
+                <div className="size-20 overflow-hidden rounded-[18px] border border-border bg-card shadow-xs">
+                  <img src="/miraje-logo.png" alt="Miraje" className="size-full" />
                 </div>
                 <div className="text-center">
                   <h2 className="text-lg font-medium tracking-tight">
@@ -888,8 +1723,24 @@ export default function ChatView() {
                 {messages.map((m) =>
                   m.role === "user" ? (
                     <div key={m.id} className="flex justify-end">
-                      <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl bg-secondary px-4 py-2.5 text-sm">
-                        {m.content}
+                      <div className="max-w-[85%]">
+                        {m.attachments && m.attachments.length > 0 && (
+                          <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
+                            {m.attachments.map((a) => (
+                              <AttachmentChip key={a.id} att={a} />
+                            ))}
+                          </div>
+                        )}
+                        {m.content && (
+                          <div className="whitespace-pre-wrap rounded-2xl bg-secondary px-4 py-2.5 text-sm">
+                            {m.content}
+                          </div>
+                        )}
+                        {showTimestamps && (
+                          <p className="mt-0.5 text-right text-[10px] text-muted-foreground">
+                            {new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                          </p>
+                        )}
                       </div>
                     </div>
                   ) : (
@@ -897,17 +1748,31 @@ export default function ChatView() {
                       <img
                         src="/miraje-logo.png"
                         alt="Miraje"
-                        className="mt-0.5 size-6 shrink-0 rounded-full border border-border bg-card"
+                        className="mt-0.5 size-6 shrink-0 rounded-md border border-border bg-card"
                       />
                       <div className="min-w-0 max-w-[85%]">
                         <div className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
                           <span className="font-medium text-foreground/80">Miraje</span>
                           <span>·</span>
                           <span>{modelShort(m.model) || "Core"}</span>
+                          {showTimestamps && (
+                            <>
+                              <span>·</span>
+                              <span>{new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                            </>
+                          )}
                         </div>
                         <div className="md-body text-sm">
-                          <ReactMarkdown>{m.content}</ReactMarkdown>
+                          <MarkdownContent
+                            content={m.content}
+                            exec={codeExec}
+                            onRun={(lang, code) => void runCodeBlock(lang, code)}
+                            onClear={clearCodeBlock}
+                            onInput={sendExecStdin}
+                            onStop={stopCodeBlock}
+                          />
                         </div>
+                        <SourcesRow sources={parseMessageSources(m.sources)} />
                       </div>
                     </div>
                   )
@@ -918,7 +1783,7 @@ export default function ChatView() {
                     <img
                       src="/miraje-logo.png"
                       alt="Miraje"
-                      className="mt-0.5 size-6 shrink-0 rounded-full border border-border bg-card"
+                      className="mt-0.5 size-6 shrink-0 rounded-md border border-border bg-card"
                     />
                     <div className="min-w-0 max-w-[85%]">
                       {toolActivity.length > 0 && (
@@ -952,13 +1817,16 @@ export default function ChatView() {
                       )}
                       {streamText ? (
                         <>
-                          {sourcesCount > 0 && (
-                            <p className="mb-1.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                              <Globe className="size-3" /> {sourcesCount} web sources
-                            </p>
-                          )}
+                          {liveSources.length > 0 && <SourcesRow sources={liveSources} />}
                           <div className="md-body md-caret text-sm">
-                            <ReactMarkdown>{streamText}</ReactMarkdown>
+                            <MarkdownContent
+                              content={streamText}
+                              exec={codeExec}
+                              onRun={(lang, code) => void runCodeBlock(lang, code)}
+                              onClear={clearCodeBlock}
+                              onInput={sendExecStdin}
+                              onStop={stopCodeBlock}
+                            />
                           </div>
                         </>
                       ) : (
@@ -999,52 +1867,104 @@ export default function ChatView() {
         {/* Composer */}
         <div className="border-t border-border">
           <div className="mx-auto w-full max-w-3xl px-4 py-3">
-            <div className="flex items-end gap-2 rounded-2xl border border-border bg-card px-3 py-2 transition-shadow focus-within:ring-1 focus-within:ring-ring/40">
-              <Textarea
-                ref={taRef}
-                rows={1}
-                value={input}
-                onChange={growComposer}
-                onKeyDown={onComposerKeyDown}
-                placeholder="Message Miraje…"
-                aria-label="Message Miraje"
-                className="max-h-36 min-h-9 flex-1 resize-none border-0 bg-transparent px-1.5 py-1.5 text-sm focus-visible:ring-0"
-              />
-              <div className="flex items-center gap-1 pb-0.5">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label="Prompt library"
-                  onClick={() => void openPrompts()}
-                  className="size-8 rounded-full text-muted-foreground hover:text-foreground"
-                >
-                  <BookOpen className="size-4" />
-                </Button>
-                {streaming ? (
+            <div className="rounded-2xl border border-border bg-card px-3 py-2 transition-shadow focus-within:ring-1 focus-within:ring-ring/40">
+              {(pending.length > 0 || uploading) && (
+                <div className="mb-1.5 flex flex-wrap gap-1.5">
+                  {uploading && (
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted-foreground">
+                      <Loader2 className="size-3.5 animate-spin" /> Uploading…
+                    </span>
+                  )}
+                  {pending.map((a) => (
+                    <span
+                      key={a.id}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-secondary/60 py-1 pl-1.5 pr-1 text-xs text-muted-foreground"
+                    >
+                      {a.kind === "image" ? (
+                        <img src={`/api/attachments/${a.id}/file`} alt="" className="size-6 rounded object-cover" />
+                      ) : (
+                        <FileText className="size-3.5 shrink-0" />
+                      )}
+                      <span className="max-w-40 truncate">{a.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => void removePending(a.id)}
+                        aria-label={`Remove ${a.name}`}
+                        className="rounded p-0.5 transition-colors hover:bg-accent hover:text-foreground"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-end gap-2">
+                <Textarea
+                  ref={taRef}
+                  rows={1}
+                  value={input}
+                  onChange={growComposer}
+                  onKeyDown={onComposerKeyDown}
+                  placeholder="Message Miraje…"
+                  aria-label="Message Miraje"
+                  className="max-h-36 min-h-9 flex-1 resize-none border-0 bg-transparent px-1.5 py-1.5 text-sm focus-visible:ring-0"
+                />
+                <div className="flex items-center gap-1 pb-0.5">
                   <Button
+                    variant="ghost"
                     size="icon"
-                    aria-label="Stop generating"
-                    onClick={stop}
-                    className="size-9 rounded-full"
+                    aria-label="Attach images or documents"
+                    onClick={pickFiles}
+                    disabled={uploading || pending.length >= 8}
+                    className="size-8 rounded-full text-muted-foreground hover:text-foreground"
                   >
-                    <Square className="size-3.5 fill-current" />
+                    {uploading ? <Loader2 className="size-4 animate-spin" /> : <Paperclip className="size-4" />}
                   </Button>
-                ) : (
                   <Button
+                    variant="ghost"
                     size="icon"
-                    aria-label="Send message"
-                    onClick={() => void send()}
-                    disabled={!input.trim()}
-                    className="size-9 rounded-full"
+                    aria-label="Prompt library"
+                    onClick={() => void openPrompts()}
+                    className="size-8 rounded-full text-muted-foreground hover:text-foreground"
                   >
-                    <ArrowUp className="size-4" />
+                    <BookOpen className="size-4" />
                   </Button>
-                )}
+                  {streaming ? (
+                    <Button
+                      size="icon"
+                      aria-label="Stop generating"
+                      onClick={stop}
+                      className="size-9 rounded-full"
+                    >
+                      <Square className="size-3.5 fill-current" />
+                    </Button>
+                  ) : (
+                    <Button
+                      size="icon"
+                      aria-label="Send message"
+                      onClick={() => void send()}
+                      disabled={(!input.trim() && pending.length === 0) || uploading}
+                      className="size-9 rounded-full"
+                    >
+                      <ArrowUp className="size-4" />
+                    </Button>
+                  )}
+                </div>
               </div>
             </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/*,.pdf,.doc,.docx,.txt,.md,.markdown,.csv,.tsv,.xlsx,.xls,.pptx,.odt,.ods,.json,.xml,.html,.htm,.log,.rtf,.py,.js,.ts,.sh,.yml,.yaml,.sql"
+              className="hidden"
+              onChange={onFilesPicked}
+              tabIndex={-1}
+              aria-hidden
+            />
             <p className="mt-1.5 flex items-center justify-center gap-1 text-center text-[11px] text-muted-foreground">
               <MessageSquare className="size-3" />
-              Enter to send · Shift + Enter for a new line
+              Enter to send · Shift + Enter for a new line · Paperclip to attach files
             </p>
           </div>
         </div>

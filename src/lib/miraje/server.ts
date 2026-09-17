@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import { PERSONA_MAP } from "./types";
+import { findPersona } from "./personas";
 import { llmCompleteZai, readPageTextZai } from "./zai-engine";
 import { llmCompleteUnified } from "./providers";
 import { searchWeb, fetchPageText } from "./search";
@@ -73,11 +74,25 @@ export async function readPageText(url: string): Promise<string> {
 /** Build the system prompt: persona + memories + workspace context. */
 export async function buildSystemPrompt(personaId: string, customPrompt: string, withMemory: boolean): Promise<string> {
   const parts: string[] = [];
+
+  // Custom personas (managed in Settings) take over when the id resolves to one;
+  // built-in ids keep the exact previous resolution path below.
+  let customSystem: string | null = null;
+  try {
+    const found = await findPersona(personaId);
+    if (found && !found.builtin) {
+      customSystem = found.system || PERSONA_MAP.assistant.system;
+    }
+  } catch {
+    /* persona storage unavailable — fall through to built-in behavior */
+  }
+
   const persona = PERSONA_MAP[personaId] ?? PERSONA_MAP.assistant;
   parts.push(
-    personaId === "custom" && customPrompt.trim()
-      ? customPrompt.trim()
-      : persona.system || PERSONA_MAP.assistant.system
+    customSystem ??
+      (personaId === "custom" && customPrompt.trim()
+        ? customPrompt.trim()
+        : persona.system || PERSONA_MAP.assistant.system)
   );
   parts.push("You run inside Miraje, a self-hosted AI workspace. Today is " + new Date().toISOString().slice(0, 10) + ".");
   if (withMemory) {
