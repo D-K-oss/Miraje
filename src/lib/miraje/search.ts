@@ -33,8 +33,11 @@ export async function getSearchConfig(): Promise<SearchConfig> {
       },
     });
     const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+    const engineRaw = map["search.engine"] || "duckduckgo";
     return {
-      engine: map["search.engine"] || "duckduckgo",
+      // "builtin" was removed as a user-facing option — old saved values and
+      // unset configs resolve to the keyless DuckDuckGo engine.
+      engine: engineRaw === "builtin" ? "duckduckgo" : engineRaw,
       searxngUrl: map["search.searxngUrl"] || "",
       braveKey: map["search.braveKey"] || "",
       tavilyKey: map["search.tavilyKey"] || "",
@@ -174,13 +177,19 @@ async function duckduckgo(query: string, num: number): Promise<WebSearchResult[]
 /* ------------------------------------------------------------------ */
 
 async function searxng(query: string, num: number, baseUrl: string): Promise<WebSearchResult[]> {
-  if (!baseUrl) return [];
+  if (!baseUrl) throw new Error("No SearXNG instance URL configured — set it in Settings → Web search.");
   const url = baseUrl.replace(/\/+$/, "") + "/search";
   const res = await fetch(`${url}?q=${encodeURIComponent(query)}&format=json`, {
     headers: { "User-Agent": UA, Accept: "application/json" },
     signal: AbortSignal.timeout(10000),
   });
-  if (!res.ok) throw new Error(`SearXNG HTTP ${res.status}`);
+  if (!res.ok) {
+    const hint =
+      res.status === 403
+        ? " — the instance likely blocks the JSON API. Enable \"formats: [html, json]\" in its settings.yml (Miraje's managed install does this automatically)."
+        : "";
+    throw new Error(`SearXNG HTTP ${res.status}${hint}`);
+  }
   const data = (await res.json()) as { results?: Array<{ title?: string; url?: string; content?: string }> };
   return (data.results ?? [])
     .filter((r) => r.url)
@@ -459,7 +468,7 @@ async function builtinSearch(query: string, num: number): Promise<WebSearchResul
 }
 
 /* ------------------------------------------------------------------ */
-/* Unified entry point — configured engine first, builtin fallback     */
+/* Unified entry point                                                 */
 /* ------------------------------------------------------------------ */
 
 export async function searchWeb(
@@ -499,17 +508,8 @@ export async function searchWeb(
     firstError = err instanceof Error ? err.message : String(err);
     results = [];
   }
-  if (results.length === 0 && engine !== "builtin") {
-    // Guaranteed fallback so search never comes back empty-handed.
-    try {
-      results = await builtinSearch(query, num);
-      if (results.length) {
-        return { results, engine: "builtin", fellBack: true, ...(firstError ? { error: firstError } : {}) };
-      }
-    } catch (err) {
-      if (!firstError) firstError = err instanceof Error ? err.message : String(err);
-    }
-  }
+  // No silent fallback engine: if the configured engine fails, the error is
+  // surfaced honestly so the user can fix their instance/key in Settings.
   return { results, engine, fellBack: false, ...(firstError ? { error: firstError } : {}) };
 }
 

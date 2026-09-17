@@ -39,7 +39,7 @@ import {
   Moon,
   Monitor,
   Check,
-  Cloud,
+  Server,
   Plug,
   Cpu,
   Search,
@@ -57,6 +57,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import type { SearxngStatus } from "@/lib/miraje/searxng";
 
 const ACCENTS: { name: string; oklch: string; preview: string }[] = [
   { name: "Sand (default)", oklch: "oklch(0.73 0.1 68)", preview: "#d9a066" },
@@ -69,7 +70,6 @@ const ACCENTS: { name: string; oklch: string; preview: string }[] = [
 
 const SEARCH_ENGINES = [
   { id: "duckduckgo", label: "DuckDuckGo (default — no key needed)" },
-  { id: "builtin", label: "Built-in engine (bundled with Miraje)" },
   { id: "searxng", label: "SearXNG (self-hosted instance)" },
   { id: "brave", label: "Brave Search API" },
   { id: "tavily", label: "Tavily API" },
@@ -134,6 +134,137 @@ export function SettingsView() {
   const [testing, setTesting] = useState(false);
   const [searchTesting, setSearchTesting] = useState(false);
   const [searchTest, setSearchTest] = useState<SearchTestResult | null>(null);
+
+  // ---- SearXNG managed instance ----
+  const [sxStatus, setSxStatus] = useState<SearxngStatus | null>(null);
+  const [sxLoading, setSxLoading] = useState(false);
+  const [sxInstalling, setSxInstalling] = useState(false);
+  const [sxLines, setSxLines] = useState<string[]>([]);
+  const [sxTesting, setSxTesting] = useState(false);
+  const [sxTest, setSxTest] = useState<{ ok: boolean; count?: number; error?: string } | null>(null);
+  const [sxConfirmRemove, setSxConfirmRemove] = useState(false);
+
+  const refreshSxStatus = async () => {
+    setSxLoading(true);
+    try {
+      setSxStatus(await apiGet<SearxngStatus>("api/search/searxng"));
+    } catch {
+      /* status probe is best-effort */
+    } finally {
+      setSxLoading(false);
+    }
+  };
+
+  // load the managed-instance card whenever SearXNG is the selected engine
+  useEffect(() => {
+    if (engine?.search.engine === "searxng") void refreshSxStatus();
+  }, [engine?.search.engine]);
+
+  const testSearxngUrl = async () => {
+    const url = engine?.search.searxngUrl?.trim();
+    if (!url) {
+      setSxTest({ ok: false, error: "Enter an instance URL first" });
+      return;
+    }
+    setSxTesting(true);
+    setSxTest(null);
+    try {
+      const res = await apiSend<{ ok: boolean; count?: number; error?: string }>("api/search/searxng", "POST", {
+        action: "test",
+        url,
+      });
+      setSxTest(res);
+    } catch (err) {
+      setSxTest({ ok: false, error: err instanceof Error ? err.message : "Test failed" });
+    } finally {
+      setSxTesting(false);
+    }
+  };
+
+  /** One-click managed install — reads the NDJSON progress stream live. */
+  const installSearxng = async () => {
+    setSxInstalling(true);
+    setSxLines([]);
+    setSxTest(null);
+    try {
+      const res = await fetch("/api/search/searxng", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "install" }),
+      });
+      if (!res.ok || !res.body) throw new Error(`Install request failed (${res.status})`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let failed = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          try {
+            const obj = JSON.parse(l) as {
+              stage?: string;
+              message?: string;
+              log?: string;
+              ok?: boolean;
+              url?: string;
+              error?: string;
+            };
+            if (obj.message || obj.log) {
+              setSxLines((prev) => [...prev, obj.message || obj.log || ""]);
+            }
+            if (obj.ok === false && obj.error) failed = obj.error;
+            if (obj.ok === true && obj.url) {
+              setSxLines((prev) => [...prev, `SearXNG is live at ${obj.url}`]);
+              toast.success("SearXNG installed — instance URL saved");
+              if (engine) {
+                setEngine({
+                  ...engine,
+                  search: { ...engine.search, engine: "searxng", searxngUrl: obj.url },
+                });
+              }
+            }
+          } catch {
+            /* skip malformed line */
+          }
+        }
+      }
+      if (failed) {
+        toast.error(failed);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Install failed");
+    } finally {
+      setSxInstalling(false);
+      void refreshSxStatus();
+    }
+  };
+
+  const uninstallSearxng = async () => {
+    setSxInstalling(true);
+    try {
+      const res = await apiSend<{ ok: boolean; message: string }>("api/search/searxng", "POST", {
+        action: "uninstall",
+      });
+      toast.success(res.message || "SearXNG removed");
+      if (engine) {
+        setEngine({
+          ...engine,
+          search: { ...engine.search, engine: res.message.includes("DuckDuckGo") ? "duckduckgo" : engine.search.engine, searxngUrl: "" },
+        });
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Uninstall failed");
+    } finally {
+      setSxConfirmRemove(false);
+      setSxInstalling(false);
+      void refreshSxStatus();
+    }
+  };
 
   // ---- Personas ----
   const [personas, setPersonas] = useState<PersonaDef[]>([]);
@@ -346,11 +477,9 @@ export function SettingsView() {
       await apiSend("api/ai-engine", "PUT", { provider: { mode } });
       setEngine((e) => (e ? { ...e, provider: { ...e.provider, mode } } : e));
       toast.success(
-        mode === "builtin"
-          ? "Using the built-in Miraje engine"
-          : mode === "openai"
-            ? "Using your OpenAI-compatible endpoint"
-            : "Using the local model"
+        mode === "openai"
+          ? "Using your OpenAI-compatible endpoint"
+          : "Using the local model"
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not switch engine");
@@ -492,9 +621,8 @@ export function SettingsView() {
     }
   };
 
-  const mode = engine?.provider.mode ?? "builtin";
+  const mode = engine?.provider.mode ?? "openai";
   const modeOptions = [
-    { id: "builtin" as const, label: "Built-in", icon: Cloud, hint: "Miraje cloud engine — zero setup" },
     { id: "openai" as const, label: "OpenAI-compatible", icon: Plug, hint: "Any /v1/chat/completions API" },
     { id: "local" as const, label: "Local model", icon: Cpu, hint: "GGUF from your Cookbook" },
   ];
@@ -516,7 +644,7 @@ export function SettingsView() {
               <span className="text-xs text-muted-foreground">powers chat, research and every AI assist</span>
             </div>
 
-            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Engine mode">
+            <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Engine mode">
               {modeOptions.map((opt) => {
                 const Icon = opt.icon;
                 const active = mode === opt.id;
@@ -645,13 +773,6 @@ export function SettingsView() {
                 </Button>
               </div>
             )}
-
-            {mode === "builtin" && (
-              <p className="text-xs text-muted-foreground">
-                The built-in engine runs on Miraje&apos;s bundled cloud model — no configuration, keys or GPU needed.
-                Switch any time; conversations stay intact.
-              </p>
-            )}
           </CardContent>
         </Card>
 
@@ -680,15 +801,121 @@ export function SettingsView() {
               </Select>
             </div>
             {engine?.search.engine === "searxng" && (
-              <div className="space-y-2">
-                <Label htmlFor="searxng" className="text-xs text-muted-foreground">SearXNG instance URL</Label>
-                <Input
-                  id="searxng"
-                  placeholder="http://searx.local:8080 (JSON format must be enabled)"
-                  value={engine.search.searxngUrl}
-                  onChange={(e) => setEngine({ ...engine, search: { ...engine.search, searxngUrl: e.target.value } })}
-                  onBlur={(e) => void saveSearch({ searxngUrl: e.target.value })}
-                />
+              <div className="space-y-3">
+                <div className="space-y-2">
+                  <Label htmlFor="searxng" className="text-xs text-muted-foreground">SearXNG instance URL</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="searxng"
+                      placeholder="http://searx.local:8080 (JSON format must be enabled)"
+                      value={engine.search.searxngUrl}
+                      onChange={(e) => setEngine({ ...engine, search: { ...engine.search, searxngUrl: e.target.value } })}
+                      onBlur={(e) => void saveSearch({ searxngUrl: e.target.value })}
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="gap-1.5 shrink-0 rounded-lg"
+                      onClick={() => void testSearxngUrl()}
+                      disabled={sxTesting}
+                    >
+                      {sxTesting ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />}
+                      Test
+                    </Button>
+                  </div>
+                  {sxTest && (
+                    <p className={cn("text-xs", sxTest.ok ? "text-primary" : "text-destructive")}>
+                      {sxTest.ok
+                        ? `Instance works — returned ${sxTest.count ?? 0} results for a test query.`
+                        : `Test failed: ${sxTest.error ?? "unknown error"}`}
+                    </p>
+                  )}
+                </div>
+
+                {/* Managed one-click install card */}
+                <div className="rounded-lg border border-border p-4 space-y-3">
+                  <div className="flex items-start gap-2">
+                    <Server className="mt-0.5 size-4 shrink-0 text-primary" />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p className="text-sm font-medium">Don&apos;t have a SearXNG instance?</p>
+                      <p className="text-xs text-muted-foreground">
+                        Miraje can install a private one with Docker, wire up its URL automatically and keep it
+                        running across reboots. Uninstalling removes only the container Miraje created.
+                      </p>
+                    </div>
+                  </div>
+
+                  {sxStatus?.docker.available === false && (
+                    <p className="text-xs text-destructive">
+                      Docker is not available here ({sxStatus.docker.error}). Install Docker on the host machine, then
+                      try again — or point Miraje at an existing instance above.
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {sxStatus?.container === "running" && sxStatus.managed && (
+                      <>
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-1 text-[11px] text-foreground">
+                          <CheckCircle2 className="size-3 text-primary" />
+                          Installed by Miraje — running{sxStatus.reachable ? " · healthy" : ""}
+                        </span>
+                        {sxConfirmRemove ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                            Remove it?
+                            <Button size="sm" variant="destructive" className="h-7 rounded-lg" onClick={() => void uninstallSearxng()} disabled={sxInstalling}>
+                              Yes, uninstall
+                            </Button>
+                            <Button size="sm" variant="ghost" className="h-7" onClick={() => setSxConfirmRemove(false)}>
+                              Cancel
+                            </Button>
+                          </span>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 gap-1.5 rounded-lg text-xs text-muted-foreground"
+                            onClick={() => setSxConfirmRemove(true)}
+                            disabled={sxInstalling}
+                          >
+                            <Trash2 className="size-3" />
+                            Uninstall
+                          </Button>
+                        )}
+                      </>
+                    )}
+                    {sxStatus?.container === "running" && sxStatus.managed === false && (
+                      <span className="text-xs text-muted-foreground">A "{sxStatus.effectiveUrl?.replace(/^https?:\/\//, "").split(":")[0]}"-named container already exists and is not managed by Miraje.</span>
+                    )}
+                    {(sxStatus?.container === "missing" || sxStatus?.container === "exited") && (
+                      <Button
+                        size="sm"
+                        className="gap-2 rounded-lg"
+                        onClick={() => void installSearxng()}
+                        disabled={sxInstalling}
+                      >
+                        {sxInstalling ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Download className="size-3.5" />
+                        )}
+                        {sxStatus.container === "exited" ? "Reinstall SearXNG" : "Install SearXNG automatically"}
+                      </Button>
+                    )}
+                    {sxLoading && !sxStatus && (
+                      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <Loader2 className="size-3 animate-spin" /> Checking…
+                      </span>
+                    )}
+                  </div>
+
+                  {sxLines.length > 0 && (
+                    <div className="max-h-32 overflow-y-auto rounded-md border border-border/70 bg-secondary/30 px-3 py-2 font-mono text-[11px] leading-relaxed text-muted-foreground">
+                      {sxLines.map((l, i) => (
+                        <p key={i} className="whitespace-pre-wrap">{l}</p>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
             {engine?.search.engine === "brave" && (
@@ -784,8 +1011,8 @@ export function SettingsView() {
               ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
-              If the chosen engine returns nothing (network blocks, rate limits), Miraje automatically falls back to
-              the built-in search so results never come back empty.
+              The chosen engine is used exactly as configured — if it fails, the error surfaces honestly here and in
+              chat, so you always know what to fix.
             </p>
           </CardContent>
         </Card>

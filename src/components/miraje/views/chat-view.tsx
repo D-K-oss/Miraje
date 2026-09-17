@@ -19,7 +19,9 @@ import {
   ArrowDown,
   ArrowUp,
   BookOpen,
+  Brain,
   Check,
+  ChevronDown,
   Cloud,
   Copy,
   CornerDownLeft,
@@ -110,6 +112,7 @@ interface ToolActivity {
   name: string;
   status: "running" | "done" | "error";
   summary?: string;
+  detail?: string;
 }
 
 function engineLabel(mode: AiEngineInfo["provider"]["mode"]): { text: string; icon: typeof Cloud } {
@@ -215,15 +218,44 @@ function phaseLabel(phase: string | null): string | null {
       return "Naming the conversation…";
     case "search":
       return "Searching the web…";
+    case "search-failed":
+      return "Search came back empty — answering from the model";
     case "skills":
       return "Checking workspace skills…";
     case "agent":
       return "Working with tools…";
     case "thinking":
       return "Thinking…";
+    case "streaming":
+      return "Writing the answer…";
     default:
       return null;
   }
+}
+
+/** Short human label for a tool call's arguments (url / query / id…). */
+function toolArgsDetail(name: string, args: unknown): string {
+  if (!args || typeof args !== "object") return "";
+  const a = args as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const fallback = Object.values(a).find((v) => typeof v === "string" && v.trim()) as string | undefined;
+  const raw =
+    str(a.url) ||
+    str(a.query) ||
+    str(a.q) ||
+    str(a.id) ||
+    str(a.path) ||
+    str(a.file) ||
+    str(a.topic) ||
+    str(a.command) ||
+    str(a.code) ||
+    str(a.skill) ||
+    str(a.name) ||
+    fallback ||
+    "";
+  const one = String(raw).replace(/\s+/g, " ").slice(0, 60);
+  if (!one) return "";
+  return name === "download_file" || name === "webfetch" || str(a.url) ? one : `“${one}”`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -709,9 +741,13 @@ export default function ChatView() {
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
   const [phase, setPhase] = useState<string | null>(null);
+  const [statusDetail, setStatusDetail] = useState<string | null>(null);
+  const [reasoningText, setReasoningText] = useState("");
+  const [thinkOpen, setThinkOpen] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [toolActivity, setToolActivity] = useState<ToolActivity[]>([]);
-  const [engineMode, setEngineMode] = useState<AiEngineInfo["provider"]["mode"]>("builtin");
+  const [engineMode, setEngineMode] = useState<AiEngineInfo["provider"]["mode"]>("openai");
 
   // run-code-in-chat: execution state keyed by code content hash
   const [codeExec, setCodeExec] = useState<Record<string, ExecState>>({});
@@ -732,6 +768,7 @@ export default function ChatView() {
   const streamSidRef = useRef<string | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const streamRef = useRef("");
+  const reasoningRef = useRef("");
   const activeIdRef = useRef<string | null>(null);
   const liveSourcesRef = useRef<SourceRef[]>([]);
   // bumped whenever the visible conversation is swapped; guards late stream callbacks
@@ -767,6 +804,9 @@ export default function ChatView() {
       setStreamText("");
       streamRef.current = "";
       setPhase(null);
+      setStatusDetail(null);
+      setReasoningText("");
+      reasoningRef.current = "";
       setLiveSources([]);
       setErrorText(null);
       setToolActivity([]);
@@ -808,7 +848,21 @@ export default function ChatView() {
     if (!atBottom) return;
     const el = scrollRef.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
-  }, [messages, streamText, phase, toolActivity, atBottom]);
+  }, [messages, streamText, phase, toolActivity, reasoningText, atBottom]);
+
+  // elapsed timer while a reply is being generated/streamed
+  useEffect(() => {
+    if (!streaming) return;
+    setElapsedSec(0);
+    const t = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [streaming]);
+
+  // thinking strip: opens while the model reasons, folds once prose arrives
+  useEffect(() => {
+    if (streaming && reasoningText && !streamText) setThinkOpen(true);
+    if (streamText) setThinkOpen(false);
+  }, [reasoningText, streamText, streaming]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -1246,6 +1300,10 @@ export default function ChatView() {
     setLiveSources([]);
     setToolActivity([]);
     setPhase("thinking");
+    setStatusDetail(null);
+    reasoningRef.current = "";
+    setReasoningText("");
+    setThinkOpen(false);
     setStreaming(true);
     setAtBottom(true);
 
@@ -1271,10 +1329,21 @@ export default function ChatView() {
 
       if (event === "status") {
         if (typeof obj.phase === "string") setPhase(obj.phase);
+        setStatusDetail(typeof obj.detail === "string" && obj.detail ? obj.detail : null);
       } else if (event === "title") {
         if (typeof obj.title === "string") {
           const title = obj.title;
           setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, title } : s)));
+        }
+      } else if (event === "thinking") {
+        if (typeof obj.text === "string" && obj.text) {
+          reasoningRef.current += obj.text;
+          setReasoningText(reasoningRef.current);
+        }
+      } else if (event === "replace") {
+        if (typeof obj.text === "string") {
+          streamRef.current = obj.text;
+          setStreamText(obj.text);
         }
       } else if (event === "sources") {
         if (Array.isArray(obj.results)) {
@@ -1296,9 +1365,10 @@ export default function ChatView() {
         if (typeof obj.id === "string" && typeof obj.name === "string") {
           const id = obj.id;
           const name = obj.name;
+          const detail = toolArgsDetail(name, obj.args);
           setToolActivity((prev) => [
             ...prev.filter((t) => t.id !== id),
-            { id, name, status: "running" },
+            { id, name, status: "running", detail },
           ]);
         }
       } else if (event === "tool_result") {
@@ -1786,8 +1856,40 @@ export default function ChatView() {
                       className="mt-0.5 size-6 shrink-0 rounded-md border border-border bg-card"
                     />
                     <div className="min-w-0 max-w-[85%]">
+                      {/* live activity line: phase + detail + elapsed seconds */}
+                      {phaseLabel(phase) && (
+                        <p className="anim-pulse-soft flex flex-wrap items-center gap-x-1.5 text-sm text-muted-foreground">
+                          <span>{phaseLabel(phase)}</span>
+                          {statusDetail && (
+                            <span className="max-w-[380px] truncate text-foreground/60">{statusDetail}</span>
+                          )}
+                          {elapsedSec > 3 && (
+                            <span className="text-xs tabular-nums opacity-60">· {elapsedSec}s</span>
+                          )}
+                        </p>
+                      )}
+                      {reasoningText && (
+                        <div className="mt-2 overflow-hidden rounded-lg border border-border/70 bg-secondary/30">
+                          <button
+                            type="button"
+                            onClick={() => setThinkOpen((v) => !v)}
+                            aria-expanded={thinkOpen}
+                            className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                          >
+                            <Brain className="size-3" />
+                            Thinking process
+                            <ChevronDown className={cn("ml-auto size-3 transition-transform", thinkOpen && "rotate-180")} />
+                          </button>
+                          {thinkOpen && (
+                            <div className="max-h-48 overflow-y-auto whitespace-pre-wrap border-t border-border/60 px-3 py-2 font-mono text-[11px] leading-relaxed text-muted-foreground">
+                              {reasoningText}
+                              <span className="anim-pulse-soft">▍</span>
+                            </div>
+                          )}
+                        </div>
+                      )}
                       {toolActivity.length > 0 && (
-                        <div className="mb-2 flex flex-wrap gap-1.5">
+                        <div className="mt-2 flex flex-wrap gap-1.5">
                           {toolActivity.map((t) => (
                             <span
                               key={t.id}
@@ -1797,7 +1899,7 @@ export default function ChatView() {
                                 t.status === "done" && "border-primary/30 bg-primary/10 text-foreground",
                                 t.status === "error" && "border-destructive/30 bg-destructive/10 text-destructive"
                               )}
-                              title={t.summary}
+                              title={t.summary || t.detail}
                             >
                               {t.status === "running" ? (
                                 <Loader2 className="size-3 animate-spin" />
@@ -1808,6 +1910,9 @@ export default function ChatView() {
                               )}
                               <Wrench className="size-3 shrink-0" />
                               <span className="truncate font-mono">{t.name}</span>
+                              {t.detail && t.status === "running" && (
+                                <span className="hidden max-w-[160px] truncate opacity-70 sm:inline">· {t.detail}</span>
+                              )}
                               {t.summary && t.status !== "running" && (
                                 <span className="hidden truncate opacity-70 sm:inline">· {t.summary}</span>
                               )}
@@ -1818,7 +1923,7 @@ export default function ChatView() {
                       {streamText ? (
                         <>
                           {liveSources.length > 0 && <SourcesRow sources={liveSources} />}
-                          <div className="md-body md-caret text-sm">
+                          <div className="md-body md-caret mt-1 text-sm">
                             <MarkdownContent
                               content={streamText}
                               exec={codeExec}
@@ -1830,9 +1935,11 @@ export default function ChatView() {
                           </div>
                         </>
                       ) : (
-                        <p className="anim-pulse-soft flex items-center gap-1.5 text-sm text-muted-foreground">
-                          {phaseLabel(phase) ?? "Thinking…"}
-                        </p>
+                        !phaseLabel(phase) && (
+                          <p className="anim-pulse-soft flex items-center gap-1.5 text-sm text-muted-foreground">
+                            Thinking…
+                          </p>
+                        )
                       )}
                     </div>
                   </div>

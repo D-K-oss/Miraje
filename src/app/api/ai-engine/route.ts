@@ -44,7 +44,9 @@ export async function PUT(req: NextRequest) {
   if (body.provider && typeof body.provider === "object") {
     const p = body.provider as Record<string, unknown>;
     const patch: Record<string, unknown> = {};
-    if (typeof p.mode === "string" && ["builtin", "openai", "local"].includes(p.mode)) patch.mode = p.mode;
+    // The old "builtin" engine was removed — requests for it fall back to the
+    // OpenAI-compatible engine so stale clients keep working.
+    if (typeof p.mode === "string") patch.mode = p.mode === "local" ? "local" : "openai";
     if (typeof p.baseUrl === "string") patch.baseUrl = p.baseUrl;
     if (typeof p.model === "string") patch.model = p.model;
     if (typeof p.localFile === "string") patch.localFile = p.localFile;

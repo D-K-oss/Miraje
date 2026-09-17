@@ -7,12 +7,17 @@ import {
   type LlmMessage,
   type WebSearchResult,
 } from "@/lib/miraje/server";
-import { llmCompleteUnified, getProviderSettings } from "@/lib/miraje/providers";
+import {
+  llmCompleteUnified,
+  llmStreamUnified,
+  type StreamHandlers,
+  type StreamResult,
+} from "@/lib/miraje/providers";
 import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
-import { learnFromExchange, learningEnabled } from "@/lib/miraje/learning";
+import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
 import { KNOWN_FILE_EXT_RE } from "@/lib/miraje/download";
@@ -31,16 +36,18 @@ const TRANSIENT_PROVIDER_RE =
   /empty completion|fetch failed|terminated|premature|network|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|timeout|aborted|overloaded|temporarily|too many requests|rate limit|429\b/i;
 
 /** Retry transient provider failures so one blip doesn't kill the whole task. */
-async function completeResilient(
+async function streamResilient(
   messages: LlmMessage[],
-  opts: { thinking?: boolean }
-): Promise<string> {
+  handlers: StreamHandlers,
+  signal?: AbortSignal
+): Promise<StreamResult> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      return await llmCompleteUnified(messages, opts);
+      return await llmStreamUnified(messages, handlers, { signal });
     } catch (err) {
       lastErr = err;
+      if (signal?.aborted) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       if (attempt >= 3 || !TRANSIENT_PROVIDER_RE.test(msg)) throw err;
       // Honor a provider-stated cooldown ("7 seconds between messages").
@@ -70,6 +77,12 @@ function looksLikeGiveUp(reply: string, userTask: string): boolean {
   if (!reply || reply.length > 4000) return false; // real answers are rarely a short refusal
   return GIVE_UP_RE.test(reply) && ACTION_TASK_RE.test(userTask);
 }
+
+/* The opening of a tool-call fence. While the model is writing prose we stream
+   every token live; the moment this marker starts forming we withhold the tail
+   so raw tool JSON never reaches the user's screen. */
+const TOOL_FENCE_MARK = "```tool";
+const FENCE_HOLD_BACK = 8; // chars withheld until they are provably not the marker
 
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
@@ -125,7 +138,6 @@ export async function POST(req: NextRequest) {
 
   const profile = MODEL_CONFIGS[session.model] ? session.model : DEFAULT_MODEL;
   const cfg = MODEL_CONFIGS[profile];
-  const provider = await getProviderSettings();
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -137,21 +149,6 @@ export async function POST(req: NextRequest) {
         }
       };
 
-      const typewriter = async (text: string): Promise<number> => {
-        const chunkSize = 28;
-        let streamed = 0;
-        for (let i = 0; i < text.length; i += chunkSize) {
-          if (isChatStopRequested(sessionId)) break; // user pressed Stop mid-stream
-          const chunk = text.slice(i, i + chunkSize);
-          push("delta", { text: chunk });
-          streamed += chunk.length;
-          await new Promise((r) => setTimeout(r, 7));
-        }
-        return streamed;
-      };
-
-      let finalAnswer = "";
-      let usedTools = 0;
       type SourceRef = WebSearchResult & { kind?: "web" | "doc" | "attachment"; ref?: string };
       const collectedSources: SourceRef[] = [];
       const attachmentNames = attRows.map((a) => a.name).join(", ");
@@ -162,36 +159,39 @@ export async function POST(req: NextRequest) {
           : session.messages.filter((m) => m.role === "user").slice(-1)[0]?.content ?? "");
 
       try {
-        // Title generation for new sessions (best effort).
+        // Title generation runs CONCURRENTLY with the answer — it must never
+        // block or delay a single token of the reply (the old code awaited it
+        // first, which froze the UI on "Naming the conversation…").
         if (session.title === "New chat" && finalUserContent) {
-          push("status", { phase: "title" });
-          try {
-            const title = await llmCompleteUnified(
-              [
-                {
-                  role: "system",
-                  content:
-                    "Write a concise chat title (3-6 words) for a conversation starting with the given message. Reply with the title only, no quotes, no punctuation at the end.",
-                },
-                { role: "user", content: finalUserContent.slice(0, 500) },
-              ],
-              { thinking: false, maxTokens: 30 }
-            );
-            const clean = title.replace(/^["'\s]+|["'\s.]+$/g, "").slice(0, 60);
-            if (clean) {
-              await db.chatSession.update({ where: { id: sessionId }, data: { title: clean } });
-              push("title", { title: clean });
+          void (async () => {
+            try {
+              const title = await llmCompleteUnified(
+                [
+                  {
+                    role: "system",
+                    content:
+                      "Write a concise chat title (3-6 words) for a conversation starting with the given message. Reply with the title only, no quotes, no punctuation at the end.",
+                  },
+                  { role: "user", content: finalUserContent.slice(0, 500) },
+                ],
+                { thinking: false, maxTokens: 30 }
+              );
+              const clean = title.replace(/^["'\s]+|["'\s.]+$/g, "").slice(0, 60);
+              if (clean) {
+                await db.chatSession.update({ where: { id: sessionId }, data: { title: clean } });
+                push("title", { title: clean });
+              }
+            } catch {
+              /* title is best-effort */
             }
-          } catch {
-            /* title is best-effort */
-          }
+          })();
         }
 
         // Pre-search grounding when the session has web search enabled.
         // Deep Search mode supersedes it with a multi-angle sweep.
         let searchContext = "";
         if (session.deepSearch && finalUserContent) {
-          push("status", { phase: "search" });
+          push("status", { phase: "search", detail: finalUserContent.slice(0, 70), deep: true });
           try {
             const angles = [
               finalUserContent,
@@ -200,10 +200,11 @@ export async function POST(req: NextRequest) {
             ];
             const seenUrls = new Set<string>();
             const deepResults: WebSearchResult[] = [];
-            for (const angle of angles) {
+            for (let a = 0; a < angles.length; a++) {
               if (deepResults.length >= 12) break;
+              push("status", { phase: "search", detail: `sweep ${a + 1}/${angles.length} — ${finalUserContent.slice(0, 50)}`, deep: true });
               try {
-                const { results } = await searchWeb(angle, 5);
+                const { results } = await searchWeb(angles[a], 5);
                 for (const r of results) {
                   if (seenUrls.has(r.url)) continue;
                   seenUrls.add(r.url);
@@ -215,6 +216,7 @@ export async function POST(req: NextRequest) {
               }
             }
             if (deepResults.length) {
+              push("status", { phase: "search", detail: `${deepResults.length} results found`, deep: true });
               searchContext =
                 `Deep Search — multi-angle web results for the user's question (cite each as [n] when used):\n` +
                 deepResults.map((r, i) => `[${i + 1}] ${r.title} (${r.host})\n${r.snippet}`).join("\n\n");
@@ -224,15 +226,18 @@ export async function POST(req: NextRequest) {
               push("sources", {
                 results: deepResults.map((r, i) => ({ ...r, kind: "web", ref: String(i + 1) })),
               });
+            } else {
+              push("status", { phase: "search-failed", detail: "no results" });
             }
           } catch {
             push("status", { phase: "search-failed" });
           }
         } else if (session.webSearch && finalUserContent) {
-          push("status", { phase: "search" });
+          push("status", { phase: "search", detail: finalUserContent.slice(0, 70) });
           try {
             const { results, engine } = await searchWeb(finalUserContent, 6);
             if (results.length) {
+              push("status", { phase: "search", detail: `${results.length} results via ${engine}` });
               searchContext =
                 `Web search results (${engine}) for the user's question (cite naturally as [n] when used):\n` +
                 results
@@ -240,6 +245,8 @@ export async function POST(req: NextRequest) {
                   .join("\n\n");
               results.forEach((r, i) => collectedSources.push({ ...r, kind: "web", ref: String(i + 1) }));
               push("sources", { results: results.map((r, i) => ({ ...r, kind: "web", ref: String(i + 1) })) });
+            } else {
+              push("status", { phase: "search-failed", detail: "no results" });
             }
           } catch {
             push("status", { phase: "search-failed" });
@@ -324,15 +331,13 @@ ${capped}`
         // full instructions — so the RIGHT skill is used, not a guessed one.
         let skillContext = "";
         if (toolsEnabled && finalUserContent) {
-          push("status", { phase: "skills" });
+          push("status", { phase: "skills", detail: "matching workspace skills" });
           try {
             skillContext = await buildAutoSkillContext(finalUserContent);
           } catch {
             /* skills dir unavailable — continue without auto-surfacing */
           }
         }
-
-        push("status", { phase: "thinking" });
 
         const history: LlmMessage[] = session.messages
           .filter((m) => m.role === "user" || m.role === "assistant")
@@ -384,6 +389,7 @@ ${capped}`
           HARD_ROUND_CAP
         );
         let roundsUsed = 0;
+        let usedTools = 0;
         let stoppedByUser = false;
         let consecutiveFailures = 0; // tool rounds that errored/were useless
         let providerFailures = 0; // empty/failed model calls mid-loop
@@ -391,16 +397,100 @@ ${capped}`
         let giveUpRetries = 0; // capitulation corrections injected
         let rescueAttempted = false; // server-side auto-rescue (URL in user msg)
 
+        // The stop button aborts the in-flight provider stream immediately.
+        const stopController = new AbortController();
+
+        // Live-bubble bookkeeping: `clientBubble` mirrors exactly what the
+        // user sees streaming in the chat right now (narration + answer).
+        let clientBubble = "";
+        const pushDelta = (text: string) => {
+          if (!text) return;
+          clientBubble += text;
+          push("delta", { text });
+        };
+        const pushReplace = (text: string) => {
+          clientBubble = text;
+          push("replace", { text });
+        };
+
+        /**
+         * One streamed model round. Tokens flow to the user's screen as the
+         * model writes them (real token streaming). When the model starts a
+         * tool-call fence the raw JSON is withheld and the bubble is
+         * reconciled to the pre-tool narration. Resolves with the FULL raw
+         * reply (tool blocks included).
+         */
+        const streamRound = async (): Promise<{ text: string; stopped: boolean }> => {
+          const prefix = clientBubble; // narration from earlier rounds
+          let roundText = "";
+          let sent = 0;
+          let fenceSeen = false;
+          let fenceAt = -1;
+
+          const onContent = (d: string) => {
+            if (isChatStopRequested(sessionId)) {
+              if (!stopController.signal.aborted) stopController.abort();
+              return;
+            }
+            roundText += d;
+            if (fenceSeen) return;
+            const idx = roundText.indexOf(TOOL_FENCE_MARK);
+            if (idx >= 0) {
+              fenceSeen = true;
+              fenceAt = idx;
+              pushReplace(prefix + roundText.slice(0, idx).trimEnd());
+              return;
+            }
+            // Withhold a small tail — it may be the start of the fence marker.
+            const safe = Math.max(0, roundText.length - FENCE_HOLD_BACK);
+            if (safe > sent) {
+              pushDelta(roundText.slice(sent, safe));
+              sent = safe;
+            }
+          };
+          const onReasoning = (d: string) => push("thinking", { text: d });
+
+          try {
+            const res = await streamResilient(
+              llmMessages,
+              { onContent, onReasoning },
+              // 10 min guard per round; the stop button aborts sooner.
+              AbortSignal.any([stopController.signal, AbortSignal.timeout(600_000)])
+            );
+            if (!fenceSeen) {
+              const rest = res.text.slice(sent);
+              if (rest) pushDelta(rest);
+            }
+            return { text: res.text, stopped: false };
+          } catch (err) {
+            if (stopController.signal.aborted && isChatStopRequested(sessionId)) {
+              // User pressed Stop: keep whatever was already on screen.
+              return { text: roundText, stopped: true };
+            }
+            throw err;
+          }
+        };
+
+        let finalAnswer = "";
+
         for (;;) {
           if (isChatStopRequested(sessionId)) {
             stoppedByUser = true;
             break;
           }
+          push("status", {
+            phase: "thinking",
+            detail: roundsUsed > 0 ? `step ${roundsUsed + 1}` : undefined,
+          });
           let reply: string;
           try {
-            reply = await completeResilient(llmMessages, {
-              thinking: cfg.thinking && provider.mode === "builtin",
-            });
+            const round = await streamRound();
+            reply = round.text;
+            if (round.stopped) {
+              stoppedByUser = true;
+              finalAnswer = round.text;
+              break;
+            }
           } catch (err) {
             providerFailures++;
             if (providerFailures <= 2) {
@@ -411,7 +501,7 @@ ${capped}`
                   `The provider failed to answer (${err instanceof Error ? err.message.slice(0, 200) : "unknown error"}). ` +
                   `If you already have enough information, write your final answer NOW from what you have; otherwise try a simpler approach.`,
               });
-              push("status", { phase: "thinking" });
+              push("status", { phase: "thinking", detail: "provider hiccup — retrying" });
               continue;
             }
             throw err;
@@ -429,11 +519,14 @@ ${capped}`
                 `You have reached the tool-round limit (${roundLimit}) for this task. Stop calling tools and write your final answer now: ` +
                 `report what was completed, and clearly list anything that remains unfinished. No tool blocks.`,
             });
-            push("status", { phase: "thinking" });
-            const wrapUp = await completeResilient(llmMessages, {
-              thinking: cfg.thinking && provider.mode === "builtin",
-            });
-            finalAnswer = extractToolCalls(wrapUp).clean || wrapUp;
+            push("status", { phase: "thinking", detail: "wrapping up" });
+            const wrap = await streamRound();
+            if (wrap.stopped) {
+              stoppedByUser = true;
+              finalAnswer = wrap.text;
+            } else {
+              finalAnswer = extractToolCalls(wrap.text).clean || wrap.text;
+            }
             budgetExhausted = true;
             break;
           }
@@ -479,7 +572,8 @@ ${capped}`
                       `AUTO-RESCUE: Miraje executed ${toolName} on ${url} for you (ok=${outcome.ok}). Result:\n${outcome.payload.slice(0, 6000)}\n\n` +
                       `Answer the user in Markdown based on this result — no tool block unless another call is truly necessary.`,
                   });
-                  push("status", { phase: "thinking" });
+                  pushReplace(""); // the refusal text is noise — clear the bubble
+                  push("status", { phase: "thinking", detail: "rescue done — retrying" });
                   continue;
                 }
               }
@@ -492,7 +586,8 @@ ${capped}`
                   `To analyze a page for the real file link: webfetch {"url": "..."}. To run code: create_skill + run_skill or run a workspace skill. ` +
                   `Use the right tool NOW and complete the user's request.`,
               });
-              push("status", { phase: "thinking" });
+              pushReplace(""); // the refusal text is noise — clear the bubble
+              push("status", { phase: "thinking", detail: "correcting course" });
               continue;
             }
             finalAnswer = clean || reply;
@@ -500,12 +595,6 @@ ${capped}`
           }
 
           const call: ToolCall = calls[0];
-
-          // Stream whatever the model said before the tool block.
-          if (clean.trim()) {
-            push("status", { phase: "agent" });
-            await typewriter(clean.trim() + "\n\n");
-          }
 
           push("tool", { id: `${roundsUsed}`, name: call.name, args: call.args });
           llmMessages.push({ role: "assistant", content: reply });
@@ -547,14 +636,17 @@ ${capped}`
               `If the result is an error, fix the cause and retry rather than giving up (rounds used: ${roundsUsed}/${effort.value === "infinite" ? "∞" : roundLimit}).` +
               (consecutiveFailures >= 2 ? `\n\n${STUCK_NUDGE}` : ""),
           });
-          push("status", { phase: "thinking" });
+          push("status", { phase: "thinking", detail: `step ${roundsUsed + 1}` });
         }
 
         if (isChatStopRequested(sessionId)) stoppedByUser = true;
         if (stoppedByUser && !finalAnswer.trim()) {
           finalAnswer = "*(Stopped by user before completion.)*";
-        } else if (stoppedByUser) {
-          finalAnswer += "\n\n*(Stopped by user — the task may be incomplete.)*";
+        } else if (stoppedByUser && finalAnswer.trim() && !clientBubble.trim()) {
+          // Stopped before anything streamed — show it immediately.
+          pushReplace(finalAnswer);
+        } else if (stoppedByUser && finalAnswer !== clientBubble) {
+          pushDelta(finalAnswer.slice(clientBubble.length));
         }
 
         if (!finalAnswer) finalAnswer = "I could not produce a final answer — please try again.";
@@ -569,15 +661,9 @@ ${capped}`
           },
         });
 
-        push("status", { phase: "streaming" });
-        const streamedChars = await typewriter(finalAnswer);
-
-        // Stop pressed mid-stream → persist exactly what the user saw.
-        if (streamedChars < finalAnswer.length) {
-          const persisted = finalAnswer.slice(0, streamedChars) + "\n\n*(Stopped by user.)*";
-          await db.message.update({ where: { id: saved.id }, data: { content: persisted } });
-          finalAnswer = persisted;
-        }
+        // Exact reconciliation: whatever the live bubble accumulated during
+        // the round (narration segments), the persisted answer replaces it.
+        if (clientBubble !== finalAnswer) pushReplace(finalAnswer);
 
         await db.chatSession.update({ where: { id: sessionId }, data: { updatedAt: new Date() } });
         push("done", {

@@ -29,7 +29,7 @@ const PKEYS = [
 ] as const;
 
 export const DEFAULT_PROVIDER: ProviderSettings = {
-  mode: "builtin",
+  mode: "openai",
   baseUrl: "",
   apiKey: "",
   model: "",
@@ -44,7 +44,9 @@ export async function getProviderSettings(): Promise<ProviderSettings> {
     const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
     const mode = map["provider.mode"];
     return {
-      mode: mode === "openai" || mode === "local" ? mode : "builtin",
+      // "builtin" (the old bundled cloud engine) was removed — treat it and any
+      // unset value as the OpenAI-compatible engine so saved settings survive.
+      mode: mode === "local" ? "local" : "openai",
       baseUrl: (map["provider.openai.baseUrl"] || "").trim(),
       apiKey: map["provider.openai.key"] || "",
       model: map["provider.openai.model"] || "",
@@ -371,6 +373,179 @@ export async function openaiComplete(
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Streaming (SSE) — real token-by-token generation for chat           */
+/* ------------------------------------------------------------------ */
+
+interface OpenAIDelta {
+  content?: string | null;
+  reasoning_content?: string | null;
+}
+interface OpenAIStreamChoice {
+  delta?: OpenAIDelta;
+  message?: OpenAIMessage;
+  finish_reason?: string | null;
+}
+interface OpenAIStreamEvent {
+  choices?: OpenAIStreamChoice[];
+  error?: { message?: string } | string;
+  usage?: unknown;
+}
+
+export interface StreamHandlers {
+  /** Called with each incremental content token. */
+  onContent: (delta: string) => void;
+  /** Called with each incremental reasoning token (reasoning models). */
+  onReasoning?: (delta: string) => void;
+}
+
+export interface StreamResult {
+  text: string;
+  reasoning: string;
+  /** true when the provider actually streamed (vs a fallback chunk-feed). */
+  streamed: boolean;
+}
+
+/**
+ * Streaming chat completion for OpenAI-compatible endpoints. Keeps the
+ * rate-limit protections (adaptive spacing, cooldown retries) but — unlike
+ * openaiFetch — does NOT hold the per-endpoint queue for the whole stream
+ * (a minutes-long stream would starve short calls like title generation).
+ * Returns the full text and reasoning it streamed.
+ */
+export async function openaiStream(
+  messages: LlmMessage[],
+  cfg: ProviderSettings,
+  handlers: StreamHandlers,
+  signal?: AbortSignal
+): Promise<StreamResult> {
+  if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
+  const st = rateStateFor(cfg.baseUrl);
+
+  // Respect the learned spacing without holding the queue.
+  const waitMs = Math.max(0, st.lastStartAt + st.minIntervalMs - Date.now());
+  if (waitMs > 0) await sleep(waitMs, signal);
+
+  let attempt = 0;
+  for (;;) {
+    attempt++;
+    st.lastStartAt = Date.now();
+    let res: Response;
+    try {
+      res = await fetch(cfg.baseUrl.replace(/\/+$/, "") + "/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: cfg.model || "default",
+          messages,
+          stream: true,
+          max_tokens: cfg.maxTokens,
+        }),
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (attempt >= MAX_ATTEMPTS) throw err;
+      await sleep(1200 * attempt, signal).catch(() => {});
+      continue;
+    }
+
+    if (!res.ok) {
+      const bodyText = await readBody(res);
+      const limited = res.status === 429 || RATE_LIMIT_RE.test(bodyText) || RATE_LIMIT_RE.test(res.statusText);
+      if (limited) {
+        const seconds = cooldownSeconds(res, bodyText);
+        st.minIntervalMs = Math.round(seconds * 1000) + 250;
+        if (attempt >= MAX_ATTEMPTS) {
+          throw new Error(
+            `Provider cooldown: ${endpointHost(cfg.baseUrl)} enforces ~${Math.ceil(seconds)}s between requests. ` +
+              `Miraje retried ${MAX_ATTEMPTS - 1} times automatically — please try again in a few seconds.`
+          );
+        }
+        console.warn(`[miraje] ${endpointHost(cfg.baseUrl)} is rate limiting — retry ${attempt}/${MAX_ATTEMPTS - 1} in ~${seconds}s`);
+        await sleep(seconds * 1000 + Math.round(Math.random() * 250), signal);
+        continue;
+      }
+      throw new Error(`Provider request failed (HTTP ${res.status}): ${bodyText.slice(0, 200)}`);
+    }
+
+    // Happy path: consume the SSE body line by line.
+    const body = res.body;
+    if (!body) throw new Error("Provider returned an empty stream.");
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let text = "";
+    let reasoning = "";
+    let errorMsg = "";
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (!line || line.startsWith(":") || line.startsWith("event:")) continue;
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          let evt: OpenAIStreamEvent;
+          try {
+            evt = JSON.parse(payload) as OpenAIStreamEvent;
+          } catch {
+            continue;
+          }
+          const errText = typeof evt.error === "string" ? evt.error : evt.error?.message;
+          if (errText) errorMsg = errText;
+          const delta = evt.choices?.[0]?.delta;
+          if (!delta) continue;
+          const r = delta.reasoning_content;
+          if (r) {
+            reasoning += r;
+            handlers.onReasoning?.(r);
+          }
+          const c = delta.content;
+          if (c) {
+            text += c;
+            handlers.onContent(c);
+          }
+        }
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        /* stream already closed */
+      }
+    }
+
+    if (errorMsg) throw new Error(errorMsg);
+
+    // Reasoning-only models: what the model "thought" IS its reply — surface it.
+    if (!text.trim() && reasoning.trim()) {
+      text = reasoning.trim();
+      handlers.onContent(text);
+    }
+    if (text.trim()) return { text, reasoning, streamed: true };
+
+    // Empty stream — same recovery ladder as openaiComplete.
+    if (attempt < 3) {
+      await sleep(600 * attempt, signal).catch(() => {});
+      continue;
+    }
+    throw new Error(
+      `Provider returned an empty completion (stream). The model may be overloaded or refusing — try again or pick another model.`
+    );
+  }
+}
+
 /** List models exposed by an OpenAI-compatible endpoint (best effort). */
 export async function openaiListModels(baseUrl: string, apiKey: string): Promise<string[]> {
   if (!baseUrl) return [];
@@ -634,6 +809,49 @@ export async function llmCompleteUnified(
       maxTokens: opts.maxTokens ? Math.min(opts.maxTokens, cfg.maxTokens) : cfg.maxTokens,
     });
   }
-  // builtin — z.ai engine with thinking fallback
+  // builtin (legacy, kept as a safety net) — z.ai engine with thinking fallback
   return llmCompleteZai(messages, { thinking: opts.thinking ?? false });
+}
+
+/* ------------------------------------------------------------------ */
+/* Unified streaming — the single streaming entry point                */
+/* ------------------------------------------------------------------ */
+
+/** Chunk size when a provider could not stream and we simulate the flow. */
+const FALLBACK_CHUNK = 96;
+
+async function chunkFeed(text: string, handlers: StreamHandlers, signal?: AbortSignal): Promise<void> {
+  for (let i = 0; i < text.length; i += FALLBACK_CHUNK) {
+    if (signal?.aborted) return;
+    handlers.onContent(text.slice(i, i + FALLBACK_CHUNK));
+    await new Promise((r) => setTimeout(r, 8));
+  }
+}
+
+/**
+ * Stream a chat completion through whichever engine is configured.
+ * Every mode ends up calling handlers.onContent with incremental text —
+ * providers that cannot stream get an honest simulated feed after the
+ * full completion arrives. Resolves with the complete text.
+ */
+export async function llmStreamUnified(
+  messages: LlmMessage[],
+  handlers: StreamHandlers,
+  opts: { maxTokens?: number; signal?: AbortSignal } = {}
+): Promise<StreamResult> {
+  const cfg = await getProviderSettings();
+  if (cfg.mode === "openai") {
+    return openaiStream(messages, { ...cfg, maxTokens: opts.maxTokens ? Math.min(opts.maxTokens, cfg.maxTokens) : cfg.maxTokens }, handlers, opts.signal);
+  }
+  if (cfg.mode === "local") {
+    const text = await localComplete(messages, {
+      ...cfg,
+      maxTokens: opts.maxTokens ? Math.min(opts.maxTokens, cfg.maxTokens) : cfg.maxTokens,
+    });
+    await chunkFeed(text, handlers, opts.signal);
+    return { text, reasoning: "", streamed: false };
+  }
+  // builtin (legacy) — z.ai engine streams when it can
+  const { llmStreamZai } = await import("./zai-engine");
+  return llmStreamZai(messages, handlers, opts.signal);
 }

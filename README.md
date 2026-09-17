@@ -47,7 +47,9 @@ Point Miraje at **any** `/v1/chat/completions` endpoint — OpenAI, OpenRouter, 
 
 ### 🦆 Web search your way
 
-**DuckDuckGo by default** (no key needed). Switch to SearXNG, Brave, Tavily or the built-in engine in *Settings → Web search*. If an engine fails or rate-limits, Miraje falls back automatically so results never come back empty.
+**DuckDuckGo by default** (no key needed). Switch to SearXNG, Brave, Tavily or an MCP server in *Settings → Web search* — errors surface honestly so you always know what failed.
+
+**One-click SearXNG:** pick SearXNG and press *Install SearXNG automatically* — Miraje pulls the image, starts a private container (JSON API enabled, persistent across reboots) and saves its URL for you. Uninstall is one click too and removes only the container Miraje created. Needs Docker on the host: the compose file mounts `/var/run/docker.sock` and the image bundles the Docker CLI (remove the mount if you'd rather not allow that).
 
 ### 🧠 Passive learning
 

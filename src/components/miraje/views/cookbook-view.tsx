@@ -32,7 +32,6 @@ import {
   Search,
   Trash2,
   TriangleAlert,
-  Unplug,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -641,16 +640,6 @@ export default function CookbookView() {
     [refresh]
   );
 
-  const setBuiltinEngine = useCallback(async () => {
-    try {
-      await apiSend("/api/ai-engine", "PUT", { provider: { mode: "builtin" } });
-      toast.success("Chat engine set to Built-in (Miraje cloud)");
-      await refresh();
-    } catch (err) {
-      toast.error(errMessage(err, "Could not switch engine"));
-    }
-  }, [refresh]);
-
   /** Test an OpenAI-compatible endpoint, then switch the engine to it. */
   const connectOpenAi = useCallback(
     async (baseUrl: string, apiKey: string, model: string) => {
@@ -738,13 +727,10 @@ export default function CookbookView() {
     if (p.mode === "local") {
       return { tone: "emerald" as const, text: `Local — ${p.localFile || "model"}` };
     }
-    if (p.mode === "openai") {
-      return {
-        tone: "amber" as const,
-        text: `OpenAI-compatible — ${p.baseUrl || "custom endpoint"}`,
-      };
-    }
-    return { tone: "muted" as const, text: "Built-in (Miraje cloud)" };
+    return {
+      tone: "amber" as const,
+      text: `OpenAI-compatible — ${p.baseUrl || "custom endpoint"}`,
+    };
   }, [engine]);
 
   const visibleJobs = useMemo(
@@ -771,18 +757,6 @@ export default function CookbookView() {
               <span>
                 Chat engine: <span className="text-foreground/80">{engineInfo.text}</span>
               </span>
-              {engine.provider.mode !== "builtin" && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 gap-1 px-2 text-xs text-muted-foreground"
-                  onClick={() => void setBuiltinEngine()}
-                >
-                  <Unplug className="size-3" aria-hidden />
-                  Use built-in
-                </Button>
-              )}
             </div>
           )}
         </header>
