@@ -100,6 +100,7 @@ interface UpdateCheck {
   newCommits: UpdaterCommit[];
   checkedAt: string;
   error?: string;
+  note?: string;
 }
 interface UpdateJob {
   running: boolean;
@@ -1255,14 +1256,17 @@ export function SettingsView() {
                     <span>{updater.check.error}</span>
                   </p>
                 ) : updater.check.upToDate ? (
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <CheckCircle2 className="size-4 text-emerald-500 shrink-0" />
-                    <span>You&apos;re up to date</span>
-                    {updater.check.remote && (
-                      <span className="font-mono text-xs text-muted-foreground">
-                        ({updater.check.remote.sha.slice(0, 7)} · {updater.check.remote.date ? relativeTime(updater.check.remote.date) : "latest"})
-                      </span>
-                    )}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <CheckCircle2 className="size-4 text-emerald-500 shrink-0" />
+                      <span>You&apos;re up to date</span>
+                      {updater.check.remote && (
+                        <span className="font-mono text-xs text-muted-foreground">
+                          ({updater.check.remote.sha.slice(0, 7)} · {updater.check.remote.date ? relativeTime(updater.check.remote.date) : "latest"})
+                        </span>
+                      )}
+                    </div>
+                    {updater.check.note && <p className="text-xs text-muted-foreground">{updater.check.note}</p>}
                   </div>
                 ) : updater.check.remote ? (
                   <div className="space-y-2">

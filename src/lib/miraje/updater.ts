@@ -21,6 +21,7 @@ export const REPO_URL = process.env.MIRAJE_REPO_URL ?? "https://github.com/Dark4
 
 const APP_ROOT = process.cwd();
 const BASELINE_KEY = "updater.baseline";
+const BASELINE_AT_KEY = "updater.baselineAt";
 const LOG_CAP = 500;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 
@@ -38,6 +39,8 @@ export interface UpdateCheck {
   newCommits: UpdaterCommit[];
   checkedAt: string;
   error?: string;
+  /** informational note for the "up to date" state (e.g. local build is ahead) */
+  note?: string;
 }
 
 export interface UpdateJobState {
@@ -136,6 +139,20 @@ function revParse(ref: string): Promise<string | null> {
   });
 }
 
+/** HEAD sha + commit date in one call (date powers the never-downgrade guard). */
+function headCommitInfo(): Promise<{ sha: string | null; date: string | null }> {
+  return new Promise((resolve) => {
+    execFile("git", ["log", "-1", "--format=%H%x00%cI"], { cwd: APP_ROOT, timeout: 5000, encoding: "utf8" }, (err, stdout) => {
+      if (err || !stdout) return resolve({ sha: null, date: null });
+      const [sha, date] = stdout.trim().split("\0");
+      resolve({
+        sha: SHA_RE.test(sha) ? sha : null,
+        date: date && !Number.isNaN(Date.parse(date)) ? date : null,
+      });
+    });
+  });
+}
+
 export async function getLocalSha(): Promise<string | null> {
   return revParse("HEAD");
 }
@@ -150,13 +167,30 @@ async function readBaseline(): Promise<string | null> {
   }
 }
 
-async function writeBaseline(sha: string): Promise<void> {
+async function readBaselineAt(): Promise<string | null> {
+  try {
+    const row = await db.setting.findUnique({ where: { key: BASELINE_AT_KEY } });
+    const at = (row?.value ?? "").trim();
+    return at && !Number.isNaN(Date.parse(at)) ? at : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeBaseline(sha: string, date?: string): Promise<void> {
   try {
     await db.setting.upsert({
       where: { key: BASELINE_KEY },
       update: { value: sha },
       create: { key: BASELINE_KEY, value: sha },
     });
+    if (date) {
+      await db.setting.upsert({
+        where: { key: BASELINE_AT_KEY },
+        update: { value: date },
+        create: { key: BASELINE_AT_KEY, value: date },
+      });
+    }
   } catch {
     // DB may not be migrated yet — non-fatal, retried on the next check.
   }
@@ -173,9 +207,14 @@ export async function checkForUpdates(): Promise<UpdateCheck> {
 
   // Where are we now? A real git checkout wins; otherwise the baseline
   // stored in the Setting table (Docker images without a usable .git).
-  let localSha = tools.gitRepo ? await getLocalSha() : null;
+  const head = tools.gitRepo ? await headCommitInfo() : { sha: null, date: null };
+  let localSha = head.sha;
+  let localDate: string | null = head.date;
   const fromBaseline = !localSha;
-  if (!localSha) localSha = await readBaseline();
+  if (!localSha) {
+    localSha = await readBaseline();
+    if (!localDate) localDate = await readBaselineAt();
+  }
 
   let commits: UpdaterCommit[];
   try {
@@ -209,7 +248,8 @@ export async function checkForUpdates(): Promise<UpdateCheck> {
   // as baseline → first run reads "up to date" instead of a 15-commit diff.
   if (!localSha) {
     localSha = remote.sha;
-    await writeBaseline(remote.sha);
+    localDate = remote.date || null;
+    await writeBaseline(remote.sha, remote.date || undefined);
   }
 
   const localFromList = commits.find((c) => c.sha === localSha);
@@ -221,7 +261,25 @@ export async function checkForUpdates(): Promise<UpdateCheck> {
   // If the local sha is not in the returned window at all (more than 15
   // commits behind), all fetched commits count as new.
   const idx = commits.findIndex((c) => c.sha === localSha);
-  const newCommits = idx === -1 ? commits : commits.slice(0, idx);
+  let newCommits = idx === -1 ? commits : commits.slice(0, idx);
+
+  // Never-offer-a-downgrade guard: when this build's commit is unknown to
+  // the remote window (locally-built/published-later copies, rewritten
+  // history) but is at least as NEW as the remote HEAD, the published
+  // branch cannot contain anything we are missing — report up to date
+  // instead of tempting the user into resetting to older code.
+  let note: string | undefined;
+  if (
+    idx === -1 &&
+    localDate &&
+    remote.date &&
+    !Number.isNaN(Date.parse(remote.date)) &&
+    Date.parse(remote.date) <= Date.parse(localDate)
+  ) {
+    newCommits = [];
+    note =
+      "This build is newer than the published GitHub copy, so there is nothing to update. New code appears here once it is pushed to the repository.";
+  }
 
   return {
     upToDate: newCommits.length === 0,
@@ -230,6 +288,7 @@ export async function checkForUpdates(): Promise<UpdateCheck> {
     remote,
     newCommits,
     checkedAt,
+    note,
   };
 }
 
@@ -374,6 +433,19 @@ async function runUpdate(targetSha: string): Promise<void> {
     if (fetched !== targetSha) {
       emit(`! Remote HEAD is now ${fetched.slice(0, 7)} (announced: ${targetSha.slice(0, 7)}) — using the fetched commit.`);
       sha = fetched;
+    }
+
+    // (b2) NEVER move backwards: if the fetched commit is already an ancestor
+    //      of the running build (stale or rewritten remote), resetting to it
+    //      would silently downgrade the installation. Treat as no-op.
+    const isAncestorOfHead = await new Promise<boolean>((resolve) => {
+      execFile("git", ["merge-base", "--is-ancestor", sha, "HEAD"], { cwd: APP_ROOT, timeout: 10_000 }, (err) => resolve(!err));
+    });
+    if (isAncestorOfHead) {
+      emit(`This build (${sha.slice(0, 7)}) already includes the fetched commit — nothing to update.`);
+      job.success = true;
+      emit("Update complete (no changes applied).");
+      return;
     }
 
     // (c) Hard-reset the tracked sources to the target commit.
