@@ -104,12 +104,22 @@ model Research {
 }
 
 model GalleryImage {
-  id        String   @id @default(cuid())
-  prompt    String
-  size      String   @default("1024x1024")
-  path      String
-  favorite  Boolean  @default(false)
-  createdAt DateTime @default(now())
+  id         String   @id @default(cuid())
+  prompt     String
+  negative   String   @default("")
+  model      String   @default("") // checkpoint file used by the image engine
+  mode       String   @default("txt2img") // txt2img | img2img
+  size       String   @default("1024x1024")
+  steps      Int      @default(20)
+  cfgScale   Float    @default(7)
+  sampler    String   @default("euler_a")
+  seed       Int      @default(-1) // -1 = random; actual seed stored after generation
+  strength   Float    @default(0.75) // img2img denoise strength
+  sourceId   String   @default("") // gallery id used as the init image (img2img)
+  durationMs Int      @default(0)
+  path       String
+  favorite   Boolean  @default(false)
+  createdAt  DateTime @default(now())
 }
 
 model MemoryFact {

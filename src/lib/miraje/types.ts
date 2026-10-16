@@ -96,11 +96,65 @@ export interface HfModel {
   bestFile?: { name: string; sizeGB: number };
 }
 
+export type ModelKind =
+  | "chat"
+  | "vision"
+  | "text-to-image"
+  | "image-to-image"
+  | "image-edit"
+  | "audio"
+  | "embeddings"
+  | "video"
+  | "tools"
+  | "other";
+
+export interface CatalogFile {
+  name: string;
+  sizeGB: number;
+  /** for sharded checkpoints: the other files that complete the set */
+  shards?: string[];
+}
+
+/** A HuggingFace model in the Cookbook catalog (any kind: chat → image). */
+export interface CatalogModel {
+  repo: string;
+  author: string;
+  name: string;
+  downloads: number;
+  likes: number;
+  lastModified: string;
+  createdAt: string;
+  kinds: ModelKind[];
+  isGGUF: boolean;
+  files: CatalogFile[];
+  bestFile: CatalogFile | null;
+  fits: boolean | null;
+  installed: boolean;
+}
+
+export interface QuantVariant {
+  repo: string;
+  file: string;
+  sizeGB: number;
+  quant: string;
+  installed: boolean;
+  shards?: string[];
+}
+
+export interface CatalogModelDetail {
+  repo: string;
+  kinds: ModelKind[];
+  files: CatalogFile[];
+  quants: QuantVariant[];
+  note: string | null;
+}
+
 export interface LocalModel {
   file: string;
   sizeBytes: number;
   sizeGB: number;
   loaded: boolean;
+  kind: "llm" | "image";
 }
 
 export interface DownloadJob {
@@ -258,10 +312,46 @@ export interface ResearchSource {
 export interface GalleryImageItem {
   id: string;
   prompt: string;
+  negative: string;
+  model: string;
+  mode: "txt2img" | "img2img" | string;
   size: string;
+  steps: number;
+  cfgScale: number;
+  sampler: string;
+  seed: number;
+  strength: number;
+  sourceId: string;
+  durationMs: number;
   path: string;
   favorite: boolean;
   createdAt: string;
+}
+
+/* ---- Gallery engine (stable-diffusion.cpp) ---- */
+
+export interface ImageModelInfo {
+  file: string;
+  sizeGB: number;
+  isFlux: boolean;
+  missingCompanions: string[];
+}
+
+export interface ImageEngineInfo {
+  binary: { ready: boolean; version: string | null };
+  models: ImageModelInfo[];
+}
+
+export interface GalleryJob {
+  id: string;
+  type: "install" | "generate";
+  status: "queued" | "running" | "done" | "error";
+  stage: string;
+  progress: number;
+  logs: string[];
+  error: string | null;
+  imageId: string | null;
+  startedAt: number;
 }
 
 export interface MemoryFactItem {

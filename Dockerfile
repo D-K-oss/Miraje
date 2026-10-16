@@ -1,8 +1,10 @@
 # ============================================================
 # Miraje — self-hosted AI workspace
 # builder: bun (fast installs, lockfile-exact)
-# runtime: node 20 (Debian bookworm, same glibc platform as builder
-#          so Prisma engines generated during install work as-is)
+# runtime: node 22 on Ubuntu noble (glibc 2.39 ≥ the 2.38 that the
+#          prebuilt stable-diffusion.cpp image engine needs; also ≥
+#          the builder's glibc so Prisma engines + node-llama-cpp
+#          bindings built during install work as-is)
 #          + python3 → .py skills
 #          + bun     → .ts skills (copied from the builder image)
 # ============================================================
@@ -30,17 +32,22 @@ ENV DATABASE_URL=file:/app/db/miraje.db
 RUN bunx prisma generate && bunx next build
 
 # ------------------------------------------------------------
-FROM node:20-bookworm-slim AS runner
+# node:22-noble = Node 22 on Ubuntu 24.04 (glibc 2.39). Needed by the
+# on-demand Gallery image engine (stable-diffusion.cpp publishes only
+# Ubuntu-24.04 builds, requiring GLIBC_2.38 — Debian bookworm's 2.36
+# would abort the binary at startup).
+FROM node:22-noble AS runner
 WORKDIR /app
 
 # python3         → lets Miraje execute .py skills
-# openssl         → libssl.so.3 for the Prisma query engine on bookworm-slim
+# openssl         → libssl.so.3 for the Prisma query engine
 # ca-certificates → TLS for HuggingFace model downloads + the GitHub API
 # curl            → available to skills / agent shell commands
 # git             → the in-container software updater (git fetch / reset --hard)
 # yt-dlp          → video downloads for the agent's download_file tool
+# unzip           → extracts the on-demand stable-diffusion.cpp engine
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 openssl ca-certificates curl git yt-dlp \
+    && apt-get install -y --no-install-recommends python3 openssl ca-certificates curl git yt-dlp unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Docker CLI — powers Settings → Web search → "Install SearXNG

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import fs from "fs";
-import path from "path";
+import { resolveStoredPath } from "@/lib/miraje/workspace";
 
 export const dynamic = "force-dynamic";
 
@@ -14,7 +14,7 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
   }
   const item = await db.galleryImage.findUnique({ where: { id } });
   if (!item || !item.path) return NextResponse.json({ error: "Not found" }, { status: 404 });
-  const file = path.join(process.cwd(), item.path);
+  const file = resolveStoredPath(item.path);
   if (!fs.existsSync(file)) return NextResponse.json({ error: "File missing" }, { status: 404 });
   const buf = fs.readFileSync(file);
   return new Response(buf, {
@@ -38,7 +38,7 @@ export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: str
   const { id } = await ctx.params;
   const item = await db.galleryImage.findUnique({ where: { id } });
   if (item?.path) {
-    const file = path.join(process.cwd(), item.path);
+    const file = resolveStoredPath(item.path);
     if (fs.existsSync(file)) fs.unlinkSync(file);
   }
   await db.galleryImage.delete({ where: { id } });

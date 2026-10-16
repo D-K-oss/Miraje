@@ -1,7 +1,7 @@
 "use client";
 
 import { create } from "zustand";
-import type { ViewId } from "./types";
+import type { AttachmentMeta, ViewId } from "./types";
 
 const VALID_VIEWS: ViewId[] = [
   "home", "chat", "research", "documents", "notes", "tasks", "calendar",
@@ -30,6 +30,8 @@ interface MirajeState {
   researchId: string | null;
   globalSearch: string;
   mobileNavOpen: boolean;
+  /** Gallery → chat: an attachment waiting to be picked up by the chat composer. */
+  chatHandoff: AttachmentMeta | null;
 
   setView: (v: ViewId) => void;
   toggleSidebar: () => void;
@@ -52,6 +54,7 @@ export const useMiraje = create<MirajeState>((set) => ({
   researchId: null,
   globalSearch: "",
   mobileNavOpen: false,
+  chatHandoff: null,
 
   setView: (view) => {
     hashFromView(view);

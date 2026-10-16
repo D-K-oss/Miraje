@@ -622,6 +622,7 @@ export interface LocalModelInfo {
   sizeBytes: number;
   sizeGB: number;
   loaded: boolean;
+  kind: "llm" | "image";
 }
 
 export async function listLocalModels(): Promise<LocalModelInfo[]> {
@@ -632,8 +633,9 @@ export async function listLocalModels(): Promise<LocalModelInfo[]> {
   } catch {
     return [];
   }
+  const { looksLikeImageModel } = await import("./catalog");
   return files
-    .filter((f) => f.toLowerCase().endsWith(".gguf"))
+    .filter((f) => /\.(gguf|safetensors)$/i.test(f) && !f.endsWith(".part"))
     .map((file) => {
       let sizeBytes = 0;
       try {
@@ -646,6 +648,7 @@ export async function listLocalModels(): Promise<LocalModelInfo[]> {
         sizeBytes,
         sizeGB: Math.round((sizeBytes / 1024 ** 3) * 10) / 10,
         loaded: llamaState.modelPath === modelsDir() + "/" + file,
+        kind: (looksLikeImageModel(file) ? "image" : "llm") as "llm" | "image",
       };
     })
     .sort((a, b) => b.sizeBytes - a.sizeBytes);

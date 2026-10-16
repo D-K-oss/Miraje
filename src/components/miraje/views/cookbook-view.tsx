@@ -1,7 +1,9 @@
 "use client";
 
-// Cookbook — download & run local LLMs (GGUF) from HuggingFace, scan the machine
-// for compatible models, manage the embedded runtime / OpenAI-compatible engines.
+// Cookbook — download & run local models (GGUF LLMs + image checkpoints) from
+// HuggingFace. Browse sections: installed / compatible with this machine /
+// new & updated / free search — every model tagged by kind, and every model
+// expands into its quantized variants.
 
 import {
   useCallback,
@@ -16,6 +18,7 @@ import { toast } from "sonner";
 import {
   ArrowDownToLine,
   BookOpen,
+  Check,
   ChevronDown,
   CircuitBoard,
   Cpu,
@@ -26,28 +29,36 @@ import {
   HardDrive,
   HardDriveDownload,
   Heart,
+  Images,
   Loader2,
   MemoryStick,
+  MessageSquare,
   PlugZap,
   Search,
+  Sparkles,
   Trash2,
   TriangleAlert,
   X,
   type LucideIcon,
 } from "lucide-react";
 import { apiGet, apiSend } from "@/lib/miraje/api";
+import { useMiraje } from "@/lib/miraje/store";
 import type {
   AiEngineInfo,
+  CatalogModel,
+  CatalogModelDetail,
   DownloadJob,
-  HfModel,
   HardwareInfo,
   LocalModel,
   LocalRuntimeStatus,
+  ModelKind,
+  QuantVariant,
 } from "@/lib/miraje/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
 const POLL_MS = 1200;
@@ -63,6 +74,29 @@ interface EngineTestResult {
   models: string[];
   message: string;
 }
+
+type Section = "compatible" | "new" | "search";
+
+const KIND_CHIPS: { value: string; label: string }[] = [
+  { value: "all", label: "All kinds" },
+  { value: "chat", label: "Chat" },
+  { value: "vision", label: "Vision" },
+  { value: "image", label: "Image gen" },
+  { value: "audio", label: "Audio" },
+];
+
+const KIND_LABELS: Record<ModelKind, string> = {
+  chat: "Chat",
+  vision: "Vision",
+  "text-to-image": "Text→Image",
+  "image-to-image": "Image→Image",
+  "image-edit": "Image edit",
+  audio: "Audio",
+  video: "Video",
+  embeddings: "Embeddings",
+  tools: "Tools",
+  other: "Model",
+};
 
 /* ---- formatting helpers ---- */
 
@@ -90,6 +124,17 @@ function errMessage(err: unknown, fallback: string): string {
 
 function busyKey(repo: string, file: string): string {
   return `${repo}::${file}`;
+}
+
+function relTime(iso: string): string {
+  if (!iso) return "";
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return "";
+  const s = Math.max(0, (Date.now() - then) / 1000);
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  if (s < 86400 * 30) return `${Math.round(s / 86400)}d ago`;
+  return `${Math.round(s / (86400 * 30))}mo ago`;
 }
 
 /* ---- tiny presentational bits ---- */
@@ -147,43 +192,148 @@ function StatTile({
   );
 }
 
-/* ---- HuggingFace result row ---- */
+function KindBadge({ kind }: { kind: ModelKind }) {
+  const special =
+    kind === "text-to-image" || kind === "image-to-image" || kind === "image-edit";
+  return (
+    <Badge
+      variant="outline"
+      className={cn(
+        "shrink-0 px-1.5 py-0 text-[10px]",
+        special && "border-emerald-500/40 text-emerald-600 dark:text-emerald-400"
+      )}
+    >
+      {KIND_LABELS[kind]}
+    </Badge>
+  );
+}
 
-function HfResultRow({
+/* ---- quant variant row (inside an expanded model) ---- */
+
+function QuantRow({
+  variant,
+  busy,
+  onDownload,
+}: {
+  variant: QuantVariant;
+  busy: boolean;
+  onDownload: (repo: string, file: string, shards?: string[]) => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded px-1 py-1 hover:bg-accent/40">
+      <FileType2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+      <span className="min-w-0 flex-1 truncate font-mono text-xs" title={variant.file}>
+        {variant.file}
+      </span>
+      {variant.installed ? (
+        <Badge className="shrink-0 border-transparent bg-emerald-500/15 text-emerald-500">
+          <Check className="mr-0.5 size-3" aria-hidden /> installed
+        </Badge>
+      ) : (
+        <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] uppercase">
+          {variant.quant}
+        </Badge>
+      )}
+      {variant.sizeGB > 0 && (
+        <Badge variant="secondary" className="shrink-0">
+          {fmtGB(variant.sizeGB)}
+        </Badge>
+      )}
+      {!variant.installed && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-6 shrink-0 gap-1 px-2 text-xs"
+          disabled={busy}
+          onClick={() => onDownload(variant.repo, variant.file, variant.shards)}
+        >
+          {busy ? (
+            <Loader2 className="size-3 animate-spin" aria-hidden />
+          ) : (
+            <Download className="size-3" aria-hidden />
+          )}
+          Install
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/* ---- catalog result row ---- */
+
+function CatalogRow({
   model,
   expanded,
+  detail,
+  detailLoading,
   onToggle,
   onDownload,
   busyKeys,
 }: {
-  model: HfModel;
+  model: CatalogModel;
   expanded: boolean;
+  detail: CatalogModelDetail | null;
+  detailLoading: boolean;
   onToggle: (repo: string) => void;
-  onDownload: (repo: string, file: string) => void;
+  onDownload: (repo: string, file: string, shards?: string[]) => void;
   busyKeys: Set<string>;
 }) {
-  const ggufFiles = model.files.filter((f) =>
-    f.name.toLowerCase().endsWith(".gguf")
-  );
   const best = model.bestFile;
   const mainBusy = best ? busyKeys.has(busyKey(model.repo, best.name)) : false;
 
   return (
     <div className="rounded-lg border border-border/70">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2.5">
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-mono text-sm" title={model.repo}>
-            {model.repo}
-          </div>
-          {model.bestFile && (
-            <div
-              className="truncate font-mono text-xs text-muted-foreground"
-              title={model.bestFile.name}
-            >
-              {model.bestFile.name}
-            </div>
-          )}
-        </div>
+        <button
+          type="button"
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          aria-expanded={expanded}
+          onClick={() => onToggle(model.repo)}
+        >
+          <ChevronDown
+            className={cn(
+              "size-4 shrink-0 text-muted-foreground transition-transform",
+              expanded && "rotate-180"
+            )}
+            aria-hidden
+          />
+          <span className="min-w-0">
+            <span className="block truncate font-mono text-sm" title={model.repo}>
+              {model.repo}
+            </span>
+            <span className="flex flex-wrap items-center gap-1 pt-0.5">
+              {model.kinds.map((k) => (
+                <KindBadge key={k} kind={k} />
+              ))}
+              {model.isGGUF && (
+                <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                  GGUF
+                </Badge>
+              )}
+              {model.installed && (
+                <Badge className="shrink-0 border-transparent bg-emerald-500/15 text-emerald-500">
+                  installed
+                </Badge>
+              )}
+              {model.fits === true && (
+                <Badge className="shrink-0 border-transparent bg-emerald-500/15 text-emerald-500">
+                  fits this machine
+                </Badge>
+              )}
+              {model.fits === false && (
+                <Badge className="shrink-0 border-transparent bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                  heavy
+                </Badge>
+              )}
+              {model.lastModified && (
+                <span className="text-[11px] text-muted-foreground">
+                  updated {relTime(model.lastModified)}
+                </span>
+              )}
+            </span>
+          </span>
+        </button>
         <span
           className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
           title={`${model.downloads.toLocaleString()} downloads`}
@@ -198,29 +348,10 @@ function HfResultRow({
           <Heart className="size-3.5" aria-hidden />
           {fmtCompact(model.likes)}
         </span>
-        {best && (
+        {best && hasSize(best) && (
           <Badge variant="secondary" className="shrink-0">
             {fmtGB(best.sizeGB)}
           </Badge>
-        )}
-        {ggufFiles.length > 0 && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7 shrink-0 text-muted-foreground"
-            aria-label={`${expanded ? "Hide" : "Show"} all GGUF files of ${model.repo}`}
-            aria-expanded={expanded}
-            onClick={() => onToggle(model.repo)}
-          >
-            <ChevronDown
-              className={cn(
-                "size-4 transition-transform",
-                expanded && "rotate-180"
-              )}
-              aria-hidden
-            />
-          </Button>
         )}
         {best && (
           <Button
@@ -229,62 +360,61 @@ function HfResultRow({
             size="sm"
             className="h-7 shrink-0 px-2.5 text-xs"
             disabled={mainBusy}
-            onClick={() => onDownload(model.repo, best.name)}
+            onClick={() => onDownload(model.repo, best.name, best.shards)}
           >
             {mainBusy ? (
               <Loader2 className="size-3.5 animate-spin" aria-hidden />
             ) : (
               <Download className="size-3.5" aria-hidden />
             )}
-            Download
+            Install
           </Button>
         )}
       </div>
 
-      {expanded && ggufFiles.length > 0 && (
+      {expanded && (
         <div className="space-y-1 border-t border-border/70 px-3 py-2">
-          {ggufFiles.map((f) => {
-            const busy = busyKeys.has(busyKey(model.repo, f.name));
-            return (
-              <div
-                key={f.name}
-                className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded px-1 py-1 hover:bg-accent/40"
-              >
-                <FileType2
-                  className="size-3.5 shrink-0 text-muted-foreground"
-                  aria-hidden
+          {detailLoading && !detail && (
+            <div className="flex items-center gap-2 py-1 text-xs text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" aria-hidden />
+              Looking up quantized variants…
+            </div>
+          )}
+          {detail?.note && (
+            <p className="rounded-md bg-muted/50 px-2 py-1.5 text-xs text-muted-foreground">
+              {detail.note}
+            </p>
+          )}
+          {detail && detail.quants.length > 0 && (
+            <>
+              <p className="px-1 pt-1 text-[11px] uppercase tracking-wide text-muted-foreground">
+                {detail.quants.some((q) => q.repo !== model.repo)
+                  ? "Quantized variants (across GGUF mirrors)"
+                  : "Available weights & quants"}
+              </p>
+              {detail.quants.slice(0, 16).map((q) => (
+                <QuantRow
+                  key={`${q.repo}::${q.file}`}
+                  variant={q}
+                  busy={busyKeys.has(busyKey(q.repo, q.file))}
+                  onDownload={onDownload}
                 />
-                <span
-                  className="min-w-0 flex-1 truncate font-mono text-xs"
-                  title={f.name}
-                >
-                  {f.name}
-                </span>
-                <Badge variant="outline" className="shrink-0 text-[11px]">
-                  {fmtGB(f.sizeGB)}
-                </Badge>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 shrink-0 gap-1 px-2 text-xs"
-                  disabled={busy}
-                  onClick={() => onDownload(model.repo, f.name)}
-                >
-                  {busy ? (
-                    <Loader2 className="size-3 animate-spin" aria-hidden />
-                  ) : (
-                    <Download className="size-3" aria-hidden />
-                  )}
-                  Download
-                </Button>
-              </div>
-            );
-          })}
+              ))}
+            </>
+          )}
+          {detail && detail.quants.length === 0 && (
+            <p className="px-1 py-1 text-xs text-muted-foreground">
+              No downloadable weight files were found in this repository.
+            </p>
+          )}
         </div>
       )}
     </div>
   );
+}
+
+function hasSize(f: { name: string; sizeGB: number } | null | undefined): boolean {
+  return !!f && f.sizeGB > 0;
 }
 
 /* ---- download job row ---- */
@@ -302,10 +432,7 @@ function DownloadRow({
     return (
       <div className="rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2.5">
         <div className="flex items-center gap-2">
-          <TriangleAlert
-            className="size-4 shrink-0 text-red-500"
-            aria-hidden
-          />
+          <TriangleAlert className="size-4 shrink-0 text-red-500" aria-hidden />
           <div className="min-w-0 flex-1">
             <div className="truncate font-mono text-sm" title={job.file}>
               {job.file}
@@ -330,9 +457,7 @@ function DownloadRow({
   }
 
   const indeterminate = job.totalBytes <= 0;
-  const pct = indeterminate
-    ? 0
-    : Math.min(100, (job.loadedBytes / job.totalBytes) * 100);
+  const pct = indeterminate ? 0 : Math.min(100, (job.loadedBytes / job.totalBytes) * 100);
 
   return (
     <div className="rounded-lg border border-border/70 px-3 py-2.5">
@@ -362,10 +487,7 @@ function DownloadRow({
             <div className="h-full w-1/3 animate-pulse rounded-full bg-primary/60" />
           </div>
         ) : (
-          <Progress
-            value={pct}
-            aria-label={`Downloading ${job.file}: ${Math.round(pct)}%`}
-          />
+          <Progress value={pct} aria-label={`Downloading ${job.file}: ${Math.round(pct)}%`} />
         )}
       </div>
       <p className="mt-1.5 text-xs text-muted-foreground">
@@ -382,24 +504,29 @@ function DownloadRow({
  * ================================================================ */
 
 export default function CookbookView() {
+  const setView = useMiraje((s) => s.setView);
+
   /* machine + engine + models */
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
   const [hwError, setHwError] = useState<string | null>(null);
   const [models, setModels] = useState<LocalModel[]>([]);
   const [runtime, setRuntime] = useState<LocalRuntimeStatus | null>(null);
   const [engine, setEngine] = useState<AiEngineInfo | null>(null);
+  const [installedFilter, setInstalledFilter] = useState<"all" | "llm" | "image">("all");
 
   /* downloads */
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const jobsRef = useRef<DownloadJob[]>([]);
   const settledJobsRef = useRef<Set<string>>(new Set());
 
-  /* HuggingFace search */
+  /* catalog browsing */
+  const [tab, setTab] = useState<"installed" | "compatible" | "new" | "search">("compatible");
+  const [kind, setKind] = useState("all");
   const [query, setQuery] = useState("");
-  const [searching, setSearching] = useState(false);
-  const [searched, setSearched] = useState(false);
-  const [results, setResults] = useState<HfModel[]>([]);
+  const [catalog, setCatalog] = useState<Record<string, { loading: boolean; models: CatalogModel[]; error: string | null }>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [details, setDetails] = useState<Record<string, CatalogModelDetail | null>>({});
+  const [detailLoading, setDetailLoading] = useState<Set<string>>(new Set());
   const [busyKeys, setBusyKeys] = useState<Set<string>>(new Set());
 
   /* OpenAI-compatible quick connect */
@@ -440,13 +567,14 @@ export default function CookbookView() {
     }
   }, [mergeActiveDownloads]);
 
-  /* on mount: hardware scan + models + engine, in parallel */
+  /* on mount: hardware scan + models + engine + first catalog, in parallel */
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [hw, boot] = await Promise.allSettled([
+      const [hw, boot, cat] = await Promise.allSettled([
         apiGet<HardwareInfo>("/api/cookbook/hardware"),
         apiGet<ModelsResponse>("/api/cookbook/models"),
+        apiGet<{ models: CatalogModel[] }>("/api/cookbook/catalog?section=compatible&kind=all&limit=24"),
       ]);
       if (cancelled) return;
       if (hw.status === "fulfilled") {
@@ -461,6 +589,9 @@ export default function CookbookView() {
         mergeActiveDownloads(boot.value.downloads ?? []);
       } else {
         toast.error(errMessage(boot.reason, "Could not load installed models"));
+      }
+      if (cat.status === "fulfilled") {
+        setCatalog((c) => ({ ...c, "compatible:all": { loading: false, models: cat.value.models ?? [], error: null } }));
       }
       void refresh();
     })();
@@ -520,69 +651,119 @@ export default function CookbookView() {
     if (finished.length === 0) return;
     for (const j of finished) settledJobsRef.current.add(j.id);
 
-    const doneIds = new Set(
-      finished.filter((j) => j.status === "done").map((j) => j.id)
-    );
-    const goneIds = new Set(
-      finished.filter((j) => j.status === "cancelled").map((j) => j.id)
-    );
+    const doneIds = new Set(finished.filter((j) => j.status === "done").map((j) => j.id));
+    const goneIds = new Set(finished.filter((j) => j.status === "cancelled").map((j) => j.id));
 
     for (const j of finished) {
       if (doneIds.has(j.id)) toast.success(`Model downloaded: ${j.file}`);
     }
     if (doneIds.size > 0 || goneIds.size > 0) {
-      setJobs((prev) =>
-        prev.filter((p) => !doneIds.has(p.id) && !goneIds.has(p.id))
-      );
+      setJobs((prev) => prev.filter((p) => !doneIds.has(p.id) && !goneIds.has(p.id)));
     }
-    if (doneIds.size > 0) void refresh();
+    if (doneIds.size > 0) {
+      void refresh();
+      setDetails({}); // re-check "installed" marks on open details
+    }
   }, [jobs, refresh]);
+
+  /* ---- catalog loading ---- */
+
+  const loadCatalog = useCallback(
+    async (section: Section, k: string, q = "") => {
+      const key = `${section}:${k}${section === "search" ? `:${q}` : ""}`;
+      setCatalog((c) => ({ ...c, [key]: c[key] ?? { loading: true, models: [], error: null } }));
+      setCatalog((c) => ({ ...c, [key]: { ...(c[key] ?? { models: [], error: null }), loading: true } }));
+      try {
+        const params = new URLSearchParams({ section, kind: k, limit: "24" });
+        if (section === "search") {
+          if (!q.trim()) return;
+          params.set("q", q.trim());
+        }
+        const res = await apiGet<{ models: CatalogModel[]; error?: string }>(
+          `/api/cookbook/catalog?${params.toString()}`
+        );
+        setCatalog((c) => ({ ...c, [key]: { loading: false, models: res.models ?? [], error: res.error ?? null } }));
+      } catch (err) {
+        setCatalog((c) => ({ ...c, [key]: { loading: false, models: [], error: errMessage(err, "HuggingFace is unreachable") } }));
+      }
+    },
+    []
+  );
+
+  /* re-fetch the active browse tab when the kind filter changes */
+  useEffect(() => {
+    if (tab === "installed") return;
+    if (tab === "search") return; // search fetches on submit
+    const key = `${tab}:${kind}`;
+    if (!catalog[key]) void loadCatalog(tab, kind);
+  }, [tab, kind, catalog, loadCatalog]);
+
+  const toggleExpanded = useCallback((repo: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(repo)) next.delete(repo);
+      else next.add(repo);
+      return next;
+    });
+  }, []);
+
+  /* expanding a row lazily loads its quant variants */
+  useEffect(() => {
+    for (const repo of expanded) {
+      if (details[repo] !== undefined || detailLoading.has(repo)) continue;
+      setDetailLoading((s) => new Set(s).add(repo));
+      apiGet<CatalogModelDetail>(`/api/cookbook/model?id=${encodeURIComponent(repo)}`)
+        .then((d) => setDetails((prev) => ({ ...prev, [repo]: d })))
+        .catch(() => setDetails((prev) => ({ ...prev, [repo]: null })))
+        .finally(() =>
+          setDetailLoading((s) => {
+            const n = new Set(s);
+            n.delete(repo);
+            return n;
+          })
+        );
+    }
+  }, [expanded, details, detailLoading]);
 
   /* ---- actions ---- */
 
-  const runSearch = useCallback(async (raw: string) => {
-    const q = raw.trim();
-    if (!q) return;
-    const term = /\bgguf\b/i.test(q) ? q : `${q} gguf`;
-    setSearching(true);
-    try {
-      const res = await apiGet<{ models: HfModel[] }>(
-        `/api/cookbook/search?q=${encodeURIComponent(term)}`
-      );
-      setResults(res.models ?? []);
-      setSearched(true);
-      setExpanded(new Set());
-    } catch (err) {
-      toast.error(errMessage(err, "HuggingFace search failed"));
-    } finally {
-      setSearching(false);
-    }
-  }, []);
+  const runSearch = useCallback(
+    async (raw: string) => {
+      const q = raw.trim();
+      if (!q) return;
+      await loadCatalog("search", kind, q);
+    },
+    [kind, loadCatalog]
+  );
 
-  const startDownload = useCallback(async (repo: string, file: string) => {
-    const key = busyKey(repo, file);
-    setBusyKeys((prev) => new Set(prev).add(key));
-    try {
-      const res = await apiSend<{ job: DownloadJob }>("/api/cookbook/download", "POST", {
-        repo,
-        file,
-      });
-      if (res.job) {
-        setJobs((prev) =>
-          prev.some((p) => p.id === res.job.id) ? prev : [...prev, res.job]
-        );
+  const startDownload = useCallback(
+    async (repo: string, file: string, shards?: string[]) => {
+      const key = busyKey(repo, file);
+      setBusyKeys((prev) => new Set(prev).add(key));
+      try {
+        const res = await apiSend<{ job: DownloadJob }>("/api/cookbook/download", "POST", {
+          repo,
+          file,
+          files: shards?.length ? [file, ...shards] : undefined,
+        });
+        if (res.job) {
+          setJobs((prev) =>
+            prev.some((p) => p.id === res.job.id) ? prev : [...prev, res.job]
+          );
+        }
+        toast.success("Download started");
+      } catch (err) {
+        toast.error(errMessage(err, "Could not start download"));
+      } finally {
+        setBusyKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
-      toast.success("Download started");
-    } catch (err) {
-      toast.error(errMessage(err, "Could not start download"));
-    } finally {
-      setBusyKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-    }
-  }, []);
+    },
+    []
+  );
 
   const cancelJob = useCallback(async (id: string) => {
     try {
@@ -627,12 +808,10 @@ export default function CookbookView() {
         return;
       }
       try {
-        await apiSend(
-          `/api/cookbook/models?file=${encodeURIComponent(file)}`,
-          "DELETE"
-        );
+        await apiSend(`/api/cookbook/models?file=${encodeURIComponent(file)}`, "DELETE");
         toast.success(`Deleted ${file}`);
         await refresh();
+        setDetails({});
       } catch (err) {
         toast.error(errMessage(err, "Could not delete model"));
       }
@@ -689,9 +868,9 @@ export default function CookbookView() {
 
   /** "Connect" buttons on detected runtimes: prefill + run the test flow. */
   const connectRuntime = useCallback(
-    (kind: "ollama" | "lmstudio") => {
+    (kindOf: "ollama" | "lmstudio") => {
       const base =
-        kind === "ollama"
+        kindOf === "ollama"
           ? "http://127.0.0.1:11434/v1"
           : "http://127.0.0.1:1234/v1";
       setConnectOpen(true);
@@ -710,15 +889,6 @@ export default function CookbookView() {
     [connectOpenAi, connectBase, connectKey, connectModel]
   );
 
-  const toggleExpanded = useCallback((repo: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(repo)) next.delete(repo);
-      else next.add(repo);
-      return next;
-    });
-  }, []);
-
   /* ---- derived ---- */
 
   const engineInfo = useMemo(() => {
@@ -733,11 +903,16 @@ export default function CookbookView() {
     };
   }, [engine]);
 
-  const visibleJobs = useMemo(
-    () => jobs.filter((j) => j.status !== "cancelled"),
-    [jobs]
-  );
+  const visibleJobs = useMemo(() => jobs.filter((j) => j.status !== "cancelled"), [jobs]);
   const activeCount = visibleJobs.filter((j) => j.status === "downloading").length;
+
+  const visibleInstalled = useMemo(
+    () => (installedFilter === "all" ? models : models.filter((m) => m.kind === installedFilter)),
+    [models, installedFilter]
+  );
+
+  const tabKey = tab === "search" ? `search:${kind}:${query.trim()}` : `${tab}:${kind}`;
+  const currentCatalog = tab === "installed" ? null : catalog[tabKey];
 
   /* ---- render ---- */
 
@@ -748,8 +923,8 @@ export default function CookbookView() {
         <header className="space-y-1.5">
           <h1 className="text-2xl font-semibold tracking-tight">Cookbook</h1>
           <p className="text-sm text-muted-foreground">
-            Serve local intelligence — download open LLMs from HuggingFace and
-            run them right on this machine.
+            Serve local intelligence — install chat models, vision models and
+            image generators from HuggingFace and run them on this machine.
           </p>
           {engineInfo && engine && (
             <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground">
@@ -774,10 +949,7 @@ export default function CookbookView() {
             <div className="mt-4 space-y-4">
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                 {Array.from({ length: 4 }).map((_, i) => (
-                  <div
-                    key={i}
-                    className="space-y-2 rounded-lg border border-border/60 p-3"
-                  >
+                  <div key={i} className="space-y-2 rounded-lg border border-border/60 p-3">
                     <div className="h-3 w-12 animate-pulse rounded bg-muted" />
                     <div className="h-4 w-20 animate-pulse rounded bg-muted" />
                   </div>
@@ -792,15 +964,11 @@ export default function CookbookView() {
                   <div className="truncate" title={hardware.cpuModel}>
                     {hardware.cpuModel || "Unknown"}
                   </div>
-                  <div className="text-xs text-muted-foreground">
-                    {hardware.cores} cores
-                  </div>
+                  <div className="text-xs text-muted-foreground">{hardware.cores} cores</div>
                 </StatTile>
                 <StatTile icon={MemoryStick} label="RAM">
                   <div>{hardware.ramGB} GB</div>
-                  <div className="text-xs text-muted-foreground">
-                    {hardware.ramFreeGB} GB free
-                  </div>
+                  <div className="text-xs text-muted-foreground">{hardware.ramFreeGB} GB free</div>
                 </StatTile>
                 <StatTile icon={Gpu} label="GPU">
                   {hardware.gpu ? (
@@ -811,10 +979,7 @@ export default function CookbookView() {
                       <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                         {hardware.gpu.vramGB} GB VRAM
                         {hardware.gpuKind !== "none" && (
-                          <Badge
-                            variant="outline"
-                            className="px-1 py-0 text-[10px] uppercase"
-                          >
+                          <Badge variant="outline" className="px-1 py-0 text-[10px] uppercase">
                             {hardware.gpuKind}
                           </Badge>
                         )}
@@ -826,16 +991,12 @@ export default function CookbookView() {
                 </StatTile>
                 <StatTile icon={HardDrive} label="Disk free">
                   <div>{hardware.diskFreeGB} GB</div>
-                  <div className="text-xs text-muted-foreground">
-                    free for models
-                  </div>
+                  <div className="text-xs text-muted-foreground">free for models</div>
                 </StatTile>
               </div>
 
               <div className="mt-4 flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                <span className="text-lg font-medium">
-                  Fits: {hardware.maxParams}
-                </span>
+                <span className="text-lg font-medium">Fits: {hardware.maxParams}</span>
                 <span className="text-sm text-muted-foreground">
                   weight budget ≈ {hardware.budgetGB} GB
                 </span>
@@ -856,10 +1017,7 @@ export default function CookbookView() {
                       >
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-sm">{rec.label}</div>
-                          <div
-                            className="truncate text-xs text-muted-foreground"
-                            title={`${rec.repo} · ${rec.file}`}
-                          >
+                          <div className="truncate text-xs text-muted-foreground" title={`${rec.repo} · ${rec.file}`}>
                             {rec.note}
                           </div>
                         </div>
@@ -879,7 +1037,7 @@ export default function CookbookView() {
                           ) : (
                             <Download className="size-3.5" aria-hidden />
                           )}
-                          Download
+                          Install
                         </Button>
                       </div>
                     );
@@ -892,9 +1050,7 @@ export default function CookbookView() {
                   {hardware.runtimes.ollama && (
                     <div className="flex items-center gap-2 text-sm">
                       <Dot tone="emerald" />
-                      <span className="text-muted-foreground">
-                        Ollama detected on port 11434
-                      </span>
+                      <span className="text-muted-foreground">Ollama detected on port 11434</span>
                       <Button
                         type="button"
                         variant="ghost"
@@ -909,9 +1065,7 @@ export default function CookbookView() {
                   {hardware.runtimes.lmstudio && (
                     <div className="flex items-center gap-2 text-sm">
                       <Dot tone="emerald" />
-                      <span className="text-muted-foreground">
-                        LM Studio detected on port 1234
-                      </span>
+                      <span className="text-muted-foreground">LM Studio detected on port 1234</span>
                       <Button
                         type="button"
                         variant="ghost"
@@ -929,69 +1083,279 @@ export default function CookbookView() {
           )}
         </section>
 
-        {/* 3 — HuggingFace search */}
-        <section aria-label="HuggingFace search" className="rounded-xl border border-border bg-card p-5">
-          <SectionHeader icon={Search} title="HuggingFace" />
-          <form
-            className="mt-3 flex gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runSearch(query);
-            }}
-          >
-            <Input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="qwen3 4b instruct"
-              aria-label="Search HuggingFace for GGUF models"
-              className="h-9 flex-1"
-            />
-            <Button
-              type="submit"
-              size="sm"
-              className="h-9 gap-1.5 px-3"
-              disabled={searching || !query.trim()}
-            >
-              {searching ? (
-                <Loader2 className="size-4 animate-spin" aria-hidden />
-              ) : (
-                <Search className="size-4" aria-hidden />
-              )}
-              Search HuggingFace
-            </Button>
-          </form>
-          <p className="mt-2 text-xs text-muted-foreground">
-            Finds GGUF quantized models — “gguf” is added to your query
-            automatically.
-          </p>
-
-          {searching && (
-            <div className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
-              <Loader2 className="size-4 animate-spin" aria-hidden />
-              Searching HuggingFace…
+        {/* 3 — browse models */}
+        <section aria-label="Browse models" className="rounded-xl border border-border bg-card p-5">
+          <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <SectionHeader icon={BookOpen} title="Browse models" />
+              <TabsList className="h-8">
+                <TabsTrigger value="installed" className="h-7 px-3 text-xs">
+                  Installed
+                </TabsTrigger>
+                <TabsTrigger value="compatible" className="h-7 px-3 text-xs">
+                  Compatible
+                </TabsTrigger>
+                <TabsTrigger value="new" className="h-7 px-3 text-xs">
+                  New &amp; updated
+                </TabsTrigger>
+                <TabsTrigger value="search" className="h-7 px-3 text-xs">
+                  Search
+                </TabsTrigger>
+              </TabsList>
             </div>
-          )}
 
-          {!searching && searched && results.length === 0 && (
-            <p className="mt-4 text-sm text-muted-foreground">
-              No GGUF models found — try another search.
-            </p>
-          )}
+            {/* kind filter chips */}
+            {tab !== "installed" && (
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                {KIND_CHIPS.map((chip) => (
+                  <button
+                    key={chip.value}
+                    type="button"
+                    aria-pressed={kind === chip.value}
+                    className={cn(
+                      "rounded-full border px-2.5 py-1 text-xs transition-colors",
+                      kind === chip.value
+                        ? "border-primary/40 bg-primary/10 text-primary"
+                        : "border-border/70 text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+                    )}
+                    onClick={() => setKind(chip.value)}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+            )}
 
-          {results.length > 0 && (
-            <div className="mt-3 max-h-96 space-y-2 overflow-y-auto pr-1">
-              {results.map((m) => (
-                <HfResultRow
-                  key={m.repo}
-                  model={m}
-                  expanded={expanded.has(m.repo)}
-                  onToggle={toggleExpanded}
-                  onDownload={(repo, file) => void startDownload(repo, file)}
-                  busyKeys={busyKeys}
+            {tab === "installed" && (
+              <TabsContent value="installed" className="mt-3">
+                <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                  {(["all", "llm", "image"] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      aria-pressed={installedFilter === f}
+                      className={cn(
+                        "rounded-full border px-2.5 py-1 text-xs transition-colors",
+                        installedFilter === f
+                          ? "border-primary/40 bg-primary/10 text-primary"
+                          : "border-border/70 text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+                      )}
+                      onClick={() => setInstalledFilter(f)}
+                    >
+                      {f === "all" ? "All" : f === "llm" ? "Chat models" : "Image models"}
+                    </button>
+                  ))}
+                  <Badge variant="secondary" className="ml-auto">
+                    {visibleInstalled.length}
+                  </Badge>
+                </div>
+
+                {visibleInstalled.length === 0 ? (
+                  <div className="flex flex-col items-center gap-2 py-8 text-center">
+                    <BookOpen className="size-8 text-muted-foreground/40" aria-hidden />
+                    <p className="text-sm text-muted-foreground">
+                      Nothing installed here yet — check the Compatible tab or
+                      search HuggingFace.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {visibleInstalled.map((m) => {
+                      const active = m.loaded || runtime?.loaded === m.file;
+                      return (
+                        <div
+                          key={m.file}
+                          className={cn(
+                            "flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border px-3 py-2.5",
+                            active ? "border-emerald-500/30 bg-emerald-500/5" : "border-border/70"
+                          )}
+                        >
+                          <FileType2 className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                          <span className="min-w-0 flex-1 truncate font-mono text-sm" title={m.file}>
+                            {m.file}
+                          </span>
+                          {m.kind === "image" ? (
+                            <Badge variant="outline" className="shrink-0 border-emerald-500/40 text-[10px] text-emerald-600 dark:text-emerald-400">
+                              image
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              chat
+                            </Badge>
+                          )}
+                          {active && (
+                            <Badge className="shrink-0 border-transparent bg-emerald-500/15 text-emerald-500">
+                              loaded
+                            </Badge>
+                          )}
+                          <Badge variant="secondary" className="shrink-0">
+                            {fmtGB(m.sizeGB)}
+                          </Badge>
+                          {m.kind === "image" ? (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+                              onClick={() => setView("gallery")}
+                            >
+                              <Images className="size-3.5" aria-hidden />
+                              Use in Gallery
+                            </Button>
+                          ) : active ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 shrink-0 px-2.5 text-xs"
+                              onClick={() => void unloadModel()}
+                            >
+                              Unload
+                            </Button>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+                              onClick={() => void activateModel(m.file)}
+                            >
+                              <MessageSquare className="size-3.5" aria-hidden />
+                              Use in chat
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-7 shrink-0 text-muted-foreground hover:text-red-500"
+                            aria-label={`Delete ${m.file}`}
+                            onClick={() => void removeModel(m.file)}
+                          >
+                            <Trash2 className="size-3.5" aria-hidden />
+                          </Button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </TabsContent>
+            )}
+
+            {(tab === "compatible" || tab === "new") && (
+              <TabsContent value={tab} className="mt-3">
+                {currentCatalog?.loading && (
+                  <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" aria-hidden />
+                    {tab === "compatible" ? "Finding models that fit this machine…" : "Fetching the newest models…"}
+                  </div>
+                )}
+                {currentCatalog?.error && (
+                  <p className="flex items-center gap-2 py-3 text-sm text-destructive">
+                    <TriangleAlert className="size-4 shrink-0" aria-hidden />
+                    {currentCatalog.error}
+                  </p>
+                )}
+                {currentCatalog && !currentCatalog.loading && currentCatalog.models.length === 0 && !currentCatalog.error && (
+                  <p className="py-4 text-sm text-muted-foreground">
+                    {tab === "compatible"
+                      ? "Nothing found for this filter — try another kind, or raise the machine budget."
+                      : "Nothing new found for this filter right now."}
+                  </p>
+                )}
+                {currentCatalog && currentCatalog.models.length > 0 && (
+                  <div className="max-h-[28rem] space-y-2 overflow-y-auto pr-1">
+                    {currentCatalog.models.map((m) => (
+                      <CatalogRow
+                        key={m.repo}
+                        model={m}
+                        expanded={expanded.has(m.repo)}
+                        detail={details[m.repo] ?? null}
+                        detailLoading={detailLoading.has(m.repo)}
+                        onToggle={toggleExpanded}
+                        onDownload={(repo, file, shards) => void startDownload(repo, file, shards)}
+                        busyKeys={busyKeys}
+                      />
+                    ))}
+                  </div>
+                )}
+                {tab === "compatible" && hardware && !currentCatalog?.loading && currentCatalog?.models.length ? (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    Filtered by this machine&apos;s ≈{hardware.budgetGB} GB weight
+                    budget. Models marked <span className="text-amber-500">heavy</span> in
+                    other tabs would still download, but may not run well.
+                  </p>
+                ) : null}
+              </TabsContent>
+            )}
+
+            <TabsContent value="search" className="mt-3">
+              <form
+                className="flex gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runSearch(query);
+                }}
+              >
+                <Input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="qwen3 4b · flux schnell · sdxl · whisper…"
+                  aria-label="Search HuggingFace models"
+                  className="h-9 flex-1"
                 />
-              ))}
-            </div>
-          )}
+                <Button
+                  type="submit"
+                  size="sm"
+                  className="h-9 gap-1.5 px-3"
+                  disabled={!query.trim() || currentCatalog?.loading}
+                >
+                  {currentCatalog?.loading ? (
+                    <Loader2 className="size-4 animate-spin" aria-hidden />
+                  ) : (
+                    <Search className="size-4" aria-hidden />
+                  )}
+                  Search HuggingFace
+                </Button>
+              </form>
+              <p className="mt-2 text-xs text-muted-foreground">
+                Searches every model kind — chat, vision, image generators,
+                audio. Select a result to see all its quantized variants.
+              </p>
+
+              {currentCatalog?.loading && (
+                <div className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" aria-hidden />
+                  Searching HuggingFace…
+                </div>
+              )}
+              {currentCatalog?.error && (
+                <p className="mt-4 flex items-center gap-2 text-sm text-destructive">
+                  <TriangleAlert className="size-4 shrink-0" aria-hidden />
+                  {currentCatalog.error}
+                </p>
+              )}
+              {currentCatalog && !currentCatalog.loading && currentCatalog.models.length === 0 && query.trim() && (
+                <p className="mt-4 text-sm text-muted-foreground">No models found — try another search.</p>
+              )}
+              {currentCatalog && currentCatalog.models.length > 0 && (
+                <div className="mt-3 max-h-96 space-y-2 overflow-y-auto pr-1">
+                  {currentCatalog.models.map((m) => (
+                    <CatalogRow
+                      key={m.repo}
+                      model={m}
+                      expanded={expanded.has(m.repo)}
+                      detail={details[m.repo] ?? null}
+                      detailLoading={detailLoading.has(m.repo)}
+                      onToggle={toggleExpanded}
+                      onDownload={(repo, file, shards) => void startDownload(repo, file, shards)}
+                      busyKeys={busyKeys}
+                    />
+                  ))}
+                </div>
+              )}
+            </TabsContent>
+          </Tabs>
         </section>
 
         {/* 4 — downloads (only when present) */}
@@ -1015,96 +1379,7 @@ export default function CookbookView() {
           </section>
         )}
 
-        {/* 5 — installed models */}
-        <section aria-label="Installed models" className="rounded-xl border border-border bg-card p-5">
-          <SectionHeader icon={HardDriveDownload} title="Installed models">
-            <Badge variant="secondary" className="ml-auto">
-              {models.length}
-            </Badge>
-          </SectionHeader>
-
-          {models.length === 0 ? (
-            <div className="mt-4 flex flex-col items-center gap-2 py-8 text-center">
-              <BookOpen
-                className="size-8 text-muted-foreground/40"
-                aria-hidden
-              />
-              <p className="text-sm text-muted-foreground">
-                No models yet — search HuggingFace above and download a GGUF
-                file.
-              </p>
-            </div>
-          ) : (
-            <div className="mt-3 space-y-2">
-              {models.map((m) => {
-                const active = m.loaded || runtime?.loaded === m.file;
-                return (
-                  <div
-                    key={m.file}
-                    className={cn(
-                      "flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border px-3 py-2.5",
-                      active
-                        ? "border-emerald-500/30 bg-emerald-500/5"
-                        : "border-border/70"
-                    )}
-                  >
-                    <FileType2
-                      className="size-4 shrink-0 text-muted-foreground"
-                      aria-hidden
-                    />
-                    <span
-                      className="min-w-0 flex-1 truncate font-mono text-sm"
-                      title={m.file}
-                    >
-                      {m.file}
-                    </span>
-                    {active && (
-                      <Badge className="shrink-0 border-transparent bg-emerald-500/15 text-emerald-500">
-                        loaded
-                      </Badge>
-                    )}
-                    <Badge variant="secondary" className="shrink-0">
-                      {fmtGB(m.sizeGB)}
-                    </Badge>
-                    {active ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 shrink-0 px-2.5 text-xs"
-                        onClick={() => void unloadModel()}
-                      >
-                        Unload
-                      </Button>
-                    ) : (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 shrink-0 px-2.5 text-xs"
-                        onClick={() => void activateModel(m.file)}
-                      >
-                        Use in chat
-                      </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="size-7 shrink-0 text-muted-foreground hover:text-red-500"
-                      aria-label={`Delete ${m.file}`}
-                      onClick={() => void removeModel(m.file)}
-                    >
-                      <Trash2 className="size-3.5" aria-hidden />
-                    </Button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* 6 — local runtime */}
+        {/* 5 — local runtime */}
         <section aria-label="Local runtime" className="rounded-xl border border-border bg-card p-5">
           <SectionHeader icon={CircuitBoard} title="Runtime" />
 
@@ -1114,9 +1389,7 @@ export default function CookbookView() {
             <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
               <Dot tone="emerald" />
               <span>Embedded llama.cpp engine ready</span>
-              <Badge variant="outline">
-                {runtime.gpu === false ? "CPU" : String(runtime.gpu)}
-              </Badge>
+              <Badge variant="outline">{runtime.gpu === false ? "CPU" : String(runtime.gpu)}</Badge>
             </div>
           ) : (
             <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-sm">
@@ -1125,9 +1398,7 @@ export default function CookbookView() {
                 The embedded runtime could not load on this machine.
               </div>
               {runtime.error && (
-                <p className="mt-1.5 break-words font-mono text-xs text-muted-foreground">
-                  {runtime.error}
-                </p>
+                <p className="mt-1.5 break-words font-mono text-xs text-muted-foreground">{runtime.error}</p>
               )}
               <p className="mt-1.5 text-xs text-muted-foreground">
                 You can still run local models via any OpenAI-compatible server
@@ -1141,11 +1412,15 @@ export default function CookbookView() {
             <div className="mt-2 flex items-center gap-2 text-sm">
               <Dot tone="amber" />
               <span>
-                Loaded:{" "}
-                <span className="font-mono text-xs">{runtime.loaded}</span>
+                Loaded: <span className="font-mono text-xs">{runtime.loaded}</span>
               </span>
             </div>
           )}
+
+          <div className="mt-3 flex items-center gap-2 text-sm text-muted-foreground">
+            <Sparkles className="size-4 shrink-0" aria-hidden />
+            <span>Image models run in the Gallery with its own lightweight engine — pick one under Gallery → Model.</span>
+          </div>
 
           <div className="mt-4 border-t border-border/70 pt-3">
             <button
@@ -1157,10 +1432,7 @@ export default function CookbookView() {
               <PlugZap className="size-4 shrink-0" aria-hidden />
               Use Ollama / LM Studio instead
               <ChevronDown
-                className={cn(
-                  "ml-auto size-4 shrink-0 transition-transform",
-                  connectOpen && "rotate-180"
-                )}
+                className={cn("ml-auto size-4 shrink-0 transition-transform", connectOpen && "rotate-180")}
                 aria-hidden
               />
             </button>
@@ -1206,21 +1478,17 @@ export default function CookbookView() {
                     )}
                     Test &amp; use
                   </Button>
-                  <span className="text-xs text-muted-foreground">
-                    Works with any OpenAI-compatible endpoint.
-                  </span>
+                  <span className="text-xs text-muted-foreground">Works with any OpenAI-compatible endpoint.</span>
                 </div>
               </form>
             )}
           </div>
         </section>
 
-        {/* 7 — footer note */}
+        {/* 6 — footer note */}
         <p className="rounded-xl border border-border/60 bg-card/50 px-4 py-3 text-xs text-muted-foreground">
-          Models are stored in{" "}
-          <span className="font-mono">data/workspace/models</span>. Downloads
-          resume from scratch if interrupted; .part files are cleaned
-          automatically.
+          Models are stored in <span className="font-mono">data/workspace/models</span>. Downloads
+          resume from scratch if interrupted; .part files are cleaned automatically.
         </p>
       </div>
     </div>

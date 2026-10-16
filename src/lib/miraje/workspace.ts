@@ -31,6 +31,25 @@ export function uploadsDir(): string {
   return path.join(dataDir(), "uploads");
 }
 
+/** Generated images (Gallery) land here. */
+export function galleryDir(): string {
+  return path.join(dataDir(), "gallery");
+}
+
+/** On-demand tool binaries (e.g. the stable-diffusion.cpp image engine). */
+export function binDir(): string {
+  return path.join(dataDir(), "bin");
+}
+
+/**
+ * Resolve a stored file path. New rows store absolute paths (the data dir
+ * moves between dev and Docker); old rows may store cwd-relative paths.
+ */
+export function resolveStoredPath(p: string): string {
+  if (!p) return "";
+  return path.isAbsolute(p) ? p : path.join(process.cwd(), p);
+}
+
 /**
  * Physical directories that back a skill id (a relative path).
  * Normal skills resolve against skillsDir(); a Hermes pack may also live
@@ -212,6 +231,7 @@ export function ensureWorkspace() {
     ensureDir(modelsDir());
     ensureDir(downloadsDir());
     ensureDir(uploadsDir());
+    ensureDir(galleryDir());
     seedSkills();
   } catch {
     /* disk may be read-only in odd sandboxes; routes degrade gracefully */

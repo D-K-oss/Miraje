@@ -734,6 +734,16 @@ export default function ChatView() {
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Gallery → chat handoff: an image generated in the Gallery that should be
+  // attached to the next message here. Picked up once on mount.
+  useEffect(() => {
+    const handoff = useMiraje.getState().chatHandoff;
+    if (handoff) {
+      useMiraje.setState({ chatHandoff: null });
+      setPending((prev) => (prev.some((p) => p.id === handoff.id) ? prev : [...prev, handoff].slice(0, 8)));
+    }
+  }, []);
+
   // citations gathered while streaming (rendered under the answer)
   const [liveSources, setLiveSources] = useState<SourceRef[]>([]);
 

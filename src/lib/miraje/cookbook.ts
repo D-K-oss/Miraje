@@ -241,6 +241,7 @@ export async function searchHuggingFace(query: string, limit = 20): Promise<HfMo
 export interface DownloadJob {
   id: string;
   repo: string;
+  /** display name — first file (plus a "+N more" marker when multi-file) */
   file: string;
   destPath: string;
   totalBytes: number;
@@ -250,6 +251,8 @@ export interface DownloadJob {
   error: string | null;
   startedAt: number;
   controller: AbortController | null;
+  /** full download list (sharded checkpoints) — single-file jobs have one entry */
+  files: string[];
 }
 
 const g = globalThis as unknown as { __mirajeDownloads?: Map<string, DownloadJob> };
@@ -267,15 +270,18 @@ function safeFileName(file: string): string {
   return path.basename(file).replace(/[^\w.@+-]/g, "_");
 }
 
-export function startDownload(repo: string, file: string): DownloadJob {
+export function startDownload(repo: string, file: string | string[]): DownloadJob {
+  const files = (Array.isArray(file) ? file : [file]).map((f) => String(f)).filter(Boolean);
+  const first = files[0] ?? "";
+  const display = files.length > 1 ? `${path.basename(first)} (+${files.length - 1} more)` : first;
   const id = Math.random().toString(36).slice(2, 10);
-  const destPath = path.join(modelsDir(), safeFileName(file));
+  const destPath = path.join(modelsDir(), safeFileName(first));
   ensureDir(modelsDir());
 
   const job: DownloadJob = {
     id,
     repo,
-    file,
+    file: display,
     destPath,
     totalBytes: 0,
     loadedBytes: 0,
@@ -284,65 +290,78 @@ export function startDownload(repo: string, file: string): DownloadJob {
     error: null,
     startedAt: Date.now(),
     controller: new AbortController(),
+    files,
   };
   jobs.set(id, job);
 
   (async () => {
-    const url = `https://huggingface.co/${repo}/resolve/main/${file}`;
-    try {
-      const res = await fetch(url, {
-        redirect: "follow",
-        signal: job.controller!.signal,
-        headers: { "User-Agent": "Miraje/1.0 (self-hosted workspace)" },
-      });
-      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} while fetching model file`);
-      const total = Number(res.headers.get("content-length") ?? 0);
-      job.totalBytes = total;
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index];
+      const destPath = path.join(modelsDir(), safeFileName(file));
+      // Skip shards that are already on disk (resume of a sharded install).
+      if (fs.existsSync(destPath)) continue;
+      const url = `https://huggingface.co/${repo}/resolve/main/${file}`;
+      try {
+        const res = await fetch(url, {
+          redirect: "follow",
+          signal: job.controller!.signal,
+          headers: { "User-Agent": "Miraje/1.0 (self-hosted workspace)" },
+        });
+        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} while fetching model file`);
+        const total = Number(res.headers.get("content-length") ?? 0);
+        job.totalBytes += total;
 
-      const tmpPath = destPath + ".part";
-      const nodeStream = fs.createWriteStream(tmpPath);
-      const reader = res.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
-      let lastTick = Date.now();
-      let lastBytes = 0;
+        const tmpPath = destPath + ".part";
+        const nodeStream = fs.createWriteStream(tmpPath);
+        const reader = res.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+        let lastTick = Date.now();
+        let lastBytes = job.loadedBytes;
 
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        nodeStream.write(Buffer.from(value));
-        job.loadedBytes += value.byteLength;
-        const now = Date.now();
-        if (now - lastTick > 700) {
-          job.speedMBs = Math.round(((job.loadedBytes - lastBytes) / (now - lastTick) / 1024) * 10) / 10;
-          lastTick = now;
-          lastBytes = job.loadedBytes;
-          if (jobs.get(id)?.status === "cancelled") {
-            reader.cancel().catch(() => {});
-            break;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          nodeStream.write(Buffer.from(value));
+          job.loadedBytes += value.byteLength;
+          const now = Date.now();
+          if (now - lastTick > 700) {
+            job.speedMBs = Math.round(((job.loadedBytes - lastBytes) / (now - lastTick) / 1024) * 10) / 10;
+            lastTick = now;
+            lastBytes = job.loadedBytes;
+            if (jobs.get(id)?.status === "cancelled") {
+              reader.cancel().catch(() => {});
+              return;
+            }
           }
         }
-      }
-      await new Promise<void>((resolve, reject) => {
-        nodeStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
-      });
-      nodeStream.close();
+        await new Promise<void>((resolve, reject) => {
+          nodeStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+        });
+        nodeStream.close();
 
-      const current = jobs.get(id);
-      if (current?.status === "cancelled") {
-        fs.rmSync(tmpPath, { force: true });
+        const current = jobs.get(id);
+        if (current?.status === "cancelled") {
+          fs.rmSync(tmpPath, { force: true });
+          return;
+        }
+        fs.renameSync(tmpPath, destPath);
+        const finished = jobs.get(id);
+        if (finished && index === files.length - 1) {
+          finished.status = "done";
+          finished.loadedBytes = finished.totalBytes || finished.loadedBytes;
+        }
+      } catch (err) {
+        const j = jobs.get(id);
+        if (!j) return;
+        if (j.status === "cancelled") return;
+        j.status = "error";
+        j.error = err instanceof Error ? err.message.slice(0, 300) : String(err);
         return;
       }
-      fs.renameSync(tmpPath, destPath);
-      const finished = jobs.get(id);
-      if (finished) {
-        finished.status = "done";
-        finished.loadedBytes = finished.totalBytes || job.loadedBytes;
-      }
-    } catch (err) {
-      const j = jobs.get(id);
-      if (!j) return;
-      if (j.status === "cancelled") return;
-      j.status = "error";
-      j.error = err instanceof Error ? err.message.slice(0, 300) : String(err);
+    }
+    const finished = jobs.get(id);
+    if (finished && finished.status === "downloading") {
+      finished.status = "done";
+      finished.loadedBytes = finished.totalBytes || finished.loadedBytes;
     }
   })();
 
