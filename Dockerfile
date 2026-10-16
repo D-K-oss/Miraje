@@ -36,23 +36,22 @@ WORKDIR /app
 # python3         → lets Miraje execute .py skills
 # openssl         → libssl.so.3 for the Prisma query engine on bookworm-slim
 # ca-certificates → TLS for HuggingFace model downloads + the GitHub API
-# curl            → downloads the Docker CLI static binary below
+# curl            → available to skills / agent shell commands
 # git             → the in-container software updater (git fetch / reset --hard)
 # yt-dlp          → video downloads for the agent's download_file tool
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 openssl ca-certificates curl git yt-dlp \
     && rm -rf /var/lib/apt/lists/*
 
-# Docker CLI (static binary, arch-aware) — powers Settings → Web search →
-# "Install SearXNG automatically". Only the client: it talks to the host
-# daemon through the socket mounted by docker-compose.
-RUN set -eux; \
-    arch="$(dpkg --print-architecture)"; \
-    curl -fsSL "https://download.docker.com/linux/static/stable/${arch}/docker-27.5.1.tgz" -o /tmp/docker.tgz; \
-    tar -xz -C /tmp -f /tmp/docker.tgz docker/docker; \
-    mv /tmp/docker/docker /usr/local/bin/docker; \
-    rm -rf /tmp/docker /tmp/docker.tgz; \
-    docker --version
+# Docker CLI — powers Settings → Web search → "Install SearXNG
+# automatically". Only the client: it talks to the host daemon through
+# the socket mounted by docker-compose.
+# Copied from the official multi-arch Docker Hub image instead of
+# downloading a tarball from download.docker.com — that CDN is blocked
+# or flaky on many networks (curl exit 22) and was a recurring build
+# failure. Docker Hub itself is always reachable at build time, since
+# the base images above come from it. Works on amd64 and arm64.
+COPY --from=docker:27.5.1-cli /usr/local/bin/docker /usr/local/bin/docker
 
 # bun binary from the builder stage — the Skills system probes for `bun`
 # to run .ts skills (src/lib/miraje/skills.ts). Copied, not downloaded.
