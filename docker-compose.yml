@@ -1,6 +1,13 @@
 services:
   miraje:
-    build: .
+    build:
+      context: .
+      # Base-image overrides (Docker Hub mirrors, pinned versions...).
+      # Set BUN_IMAGE / DOCKER_CLI_IMAGE / NODE_IMAGE in .env — see .env.example.
+      args:
+        BUN_IMAGE: ${BUN_IMAGE:-oven/bun:1}
+        DOCKER_CLI_IMAGE: ${DOCKER_CLI_IMAGE:-docker:27.5.1-cli}
+        NODE_IMAGE: ${NODE_IMAGE:-node:22-trixie}
     container_name: miraje
     ports:
       - "8000:8000"

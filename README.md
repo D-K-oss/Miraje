@@ -22,6 +22,27 @@ Then open **http://localhost:8000** and enjoy.
 
 Everything persists on your machine: the SQLite database in the `miraje-data` volume, and your workspace (skills + downloaded models) in `./data/workspace`.
 
+### If the Docker build fails at "load metadata … not found"
+
+Miraje pulls three official base images from Docker Hub — `oven/bun:1`, `node:22-trixie` and `docker:27.5.1-cli`. All three exist (verified); this error means your machine couldn't reach Docker Hub properly, not that a tag is missing. In order:
+
+1. **Retry once.** Docker Hub hiccups are common.
+2. **Pull them directly** to see the real error:
+   ```bash
+   docker pull node:22-trixie
+   docker pull oven/bun:1
+   docker pull docker:27.5.1-cli
+   ```
+   - `toomanyrequests` → you hit the anonymous pull rate limit. Run `docker login` (a free account is enough) and rebuild.
+   - timeouts / connection reset → your network blocks Docker Hub. Use a mirror (next step).
+3. **Mirror override** — create a `.env` file next to `docker-compose.yml` and point the base images at any Docker Hub mirror:
+   ```bash
+   BUN_IMAGE=docker.m.daocloud.io/oven/bun:1
+   NODE_IMAGE=docker.m.daocloud.io/library/node:22-trixie
+   DOCKER_CLI_IMAGE=docker.m.daocloud.io/library/docker:27.5.1-cli
+   ```
+   then `docker compose up -d --build`. (Mirrors come and go — substitute whichever works for you.)
+
 ## Highlights
 
 ### 🧩 Skills — a real tool system

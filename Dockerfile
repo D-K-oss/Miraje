@@ -1,15 +1,26 @@
 # ============================================================
 # Miraje — self-hosted AI workspace
 # builder: bun (fast installs, lockfile-exact)
-# runtime: node 22 on Ubuntu noble (glibc 2.39 ≥ the 2.38 that the
-#          prebuilt stable-diffusion.cpp image engine needs; also ≥
-#          the builder's glibc so Prisma engines + node-llama-cpp
-#          bindings built during install work as-is)
+# runtime: node 22 on Debian trixie (official image, glibc 2.41 —
+#          covers the GLIBC_2.38 that the prebuilt stable-diffusion.cpp
+#          image engine needs, and ≥ the builder's glibc so Prisma
+#          engines + node-llama-cpp bindings run as-is)
 #          + python3 → .py skills
 #          + bun     → .ts skills (copied from the builder image)
+#
+# Base images are overridable: if your network can't resolve tags on
+# Docker Hub (or you prefer a mirror), set these in .env —
+# docker-compose passes them straight through, e.g.:
+#   BUN_IMAGE=docker.m.daocloud.io/oven/bun:1
+#   NODE_IMAGE=docker.m.daocloud.io/library/node:22-trixie
+#   DOCKER_CLI_IMAGE=docker.m.daocloud.io/library/docker:27.5.1-cli
 # ============================================================
 
-FROM oven/bun:1 AS builder
+ARG BUN_IMAGE=oven/bun:1
+ARG DOCKER_CLI_IMAGE=docker:27.5.1-cli
+ARG NODE_IMAGE=node:22-trixie
+
+FROM ${BUN_IMAGE} AS builder
 WORKDIR /app
 
 COPY package.json bun.lock ./
@@ -32,11 +43,24 @@ ENV DATABASE_URL=file:/app/db/miraje.db
 RUN bunx prisma generate && bunx next build
 
 # ------------------------------------------------------------
-# node:22-noble = Node 22 on Ubuntu 24.04 (glibc 2.39). Needed by the
-# on-demand Gallery image engine (stable-diffusion.cpp publishes only
-# Ubuntu-24.04 builds, requiring GLIBC_2.38 — Debian bookworm's 2.36
-# would abort the binary at startup).
-FROM node:22-noble AS runner
+# Docker CLI — powers Settings → Web search → "Install SearXNG
+# automatically". Only the client: it talks to the host daemon through
+# the socket mounted by docker-compose.
+# Copied from the official multi-arch Docker Hub image instead of
+# downloading a tarball from download.docker.com — that CDN is blocked
+# or flaky on many networks (curl exit 22) and was a recurring build
+# failure. Docker Hub itself is always reachable at build time, since
+# the base images come from it. Works on amd64 and arm64.
+FROM ${DOCKER_CLI_IMAGE} AS docker-cli
+
+# ------------------------------------------------------------
+# node:22-trixie = Node 22 on Debian 13 (glibc 2.41). Needed by the
+# on-demand Gallery image engine: stable-diffusion.cpp ships
+# Ubuntu-24.04 Linux builds requiring GLIBC_2.38 — Debian bookworm's
+# 2.36 would abort the binary at startup; trixie's 2.41 runs it fine.
+# (There is no node:22-noble — Node publishes Debian/Alpine variants
+# only — which is exactly what broke the build before.)
+FROM ${NODE_IMAGE} AS runner
 WORKDIR /app
 
 # python3         → lets Miraje execute .py skills
@@ -46,19 +70,16 @@ WORKDIR /app
 # git             → the in-container software updater (git fetch / reset --hard)
 # yt-dlp          → video downloads for the agent's download_file tool
 # unzip           → extracts the on-demand stable-diffusion.cpp engine
+# libgomp1        → OpenMP runtime for stable-diffusion.cpp's ggml-cpu libs
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 openssl ca-certificates curl git yt-dlp unzip \
+    && apt-get install -y --no-install-recommends python3 openssl ca-certificates curl git yt-dlp unzip libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Docker CLI — powers Settings → Web search → "Install SearXNG
 # automatically". Only the client: it talks to the host daemon through
 # the socket mounted by docker-compose.
-# Copied from the official multi-arch Docker Hub image instead of
-# downloading a tarball from download.docker.com — that CDN is blocked
-# or flaky on many networks (curl exit 22) and was a recurring build
-# failure. Docker Hub itself is always reachable at build time, since
-# the base images above come from it. Works on amd64 and arm64.
-COPY --from=docker:27.5.1-cli /usr/local/bin/docker /usr/local/bin/docker
+# Static binary from the docker-cli stage above — runs on any libc.
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 
 # bun binary from the builder stage — the Skills system probes for `bun`
 # to run .ts skills (src/lib/miraje/skills.ts). Copied, not downloaded.
@@ -74,7 +95,8 @@ ENV NODE_ENV=production \
     MIRAJE_DATA_DIR=/app/data/workspace
 
 # Full node_modules includes the generated Prisma client + engines and the
-# llama.cpp prebuilt bindings (builder and runtime share Debian bookworm).
+# llama.cpp prebuilt bindings (the runtime's glibc — trixie 2.41 — is ≥ the
+# builder's, so everything downloaded during install runs as-is).
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
