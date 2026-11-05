@@ -52,7 +52,7 @@ Rules:
 - After each call you will receive a message starting with "TOOL RESULT" — then continue.
 - When you have everything you need, write the final answer to the user in plain Markdown with NO tool block.
 - Never invent tool results. Never call a tool that does not exist.
-- When the user asks you to draft or write an email, ALWAYS call draft_email so the draft is saved to the Mail tab — do not merely print the email in chat.
+- When the user asks you to draft or write an email for them to review, ALWAYS call draft_email so the draft is saved to the Mail tab — do not merely print the email in chat. When the user asks you to actually SEND an email ("send a mail to…", "reply by email…"), call send_email with the full content — it sends for real from the user's connected mail account. draft_email saves for review; send_email delivers.
 - When the user asks to download / fetch a file from the web (documents, videos, images, 3D models, datasets…), use webfetch on the page URL (or download_file on a known direct link) — never just describe where the file lives.
 - When the question might be answered by the user's own documents (files they uploaded, notes, reports), call search_documents — excerpts come back with [D1]-style citation labels you must use when quoting them.
 - Use tools when they genuinely help (current facts, calculations, running skills, saving things); otherwise just answer.
@@ -611,6 +611,44 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler }> =
       };
     },
   },
+  send_email: {
+    desc: "send_email {to, subject, body} — actually SEND an email from the user's connected mail account (Gmail / Proton Mail / IMAP — configured in the Mail tab). Use whenever the user asks you to send, mail or reply by email: to = recipient address, subject = subject line, body = the full email text to deliver. It sends for real — only call it when the user clearly wants the mail sent; for a draft they will review, use draft_email instead.",
+    handler: async (args) => {
+      const to = argStr(args, "to");
+      const subject = argStr(args, "subject");
+      const body = argStr(args, "body");
+      if (!to.trim() || !subject.trim() || !body.trim()) {
+        return {
+          ok: false,
+          summary: "send_email: to, subject and body are required",
+          payload: "Error: send_email needs all three fields — to (recipient address), subject and body (full email text).",
+        };
+      }
+      const { getMailAccount, sendMail } = await import("./mail");
+      if (!(await getMailAccount())) {
+        return {
+          ok: false,
+          summary: "no mail account connected",
+          payload:
+            "No mail account is connected. Tell the user to open the Mail tab, connect their Gmail (app password) or Proton Mail (Bridge) account, then ask again.",
+        };
+      }
+      try {
+        await sendMail({ to, subject, body });
+        return {
+          ok: true,
+          summary: `email sent to ${to}`,
+          payload: `Email sent successfully from the user's mail account.\nTo: ${to}\nSubject: ${subject}\n\nConfirm to the user that the email was sent.`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          summary: "send_email failed",
+          payload: `Sending failed: ${err instanceof Error ? err.message : String(err)}. Check the recipient address; if the error mentions authentication, the user should reconnect the account in the Mail tab.`,
+        };
+      }
+    },
+  },
   current_time: {
     desc: "current_time {} — get the current date and time (user timezone).",
     handler: async () => {
@@ -791,6 +829,12 @@ const TOOL_ALIASES: Record<string, string> = {
   solve_anubis: "anubis_fetch",
   anubis: "anubis_fetch",
   fetch_anubis: "anubis_fetch",
+  send_email: "send_email",
+  sendemail: "send_email",
+  send_mail: "send_email",
+  sendmail: "send_email",
+  email_send: "send_email",
+  send_an_email: "send_email",
   websearch: "web_search",
   web_search: "web_search",
   search_web: "web_search",

@@ -8,7 +8,7 @@ import type { NextConfig } from "next";
 // engines, node-llama-cpp bindings) resolvable at runtime.
 const nextConfig: NextConfig = {
   output: process.env.NEXT_OUTPUT === "classic" ? undefined : "standalone",
-  serverExternalPackages: ["node-llama-cpp"],
+  serverExternalPackages: ["node-llama-cpp", "imapflow", "nodemailer", "mailparser", "html-to-text"],
   typescript: {
     ignoreBuildErrors: true,
   },

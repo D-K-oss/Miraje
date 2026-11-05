@@ -72,6 +72,10 @@ Point Miraje at **any** `/v1/chat/completions` endpoint — OpenAI, OpenRouter, 
 
 **One-click SearXNG:** pick SearXNG and press *Install SearXNG automatically* — Miraje pulls the image, starts a private container (JSON API enabled, persistent across reboots) and saves its URL for you. Uninstall is one click too and removes only the container Miraje created. Needs Docker on the host: the compose file mounts `/var/run/docker.sock` and the image bundles the Docker CLI (remove the mount if you'd rather not allow that).
 
+### 📬 Real mail — Gmail, Proton, any IMAP
+
+Open **Mail** and connect a mailbox: Gmail (app password) or Proton Mail (Bridge) with servers preconfigured, or any IMAP/SMTP provider. You get the live inbox, AI **Resume** (condensed version of any mail), one-click **Create draft** AI replies, and real SMTP sending. The **Automate** switch auto-replies to most incoming mail while never touching job-related, no-reply or automated bot mail — enforced by hard-coded gates + AI classification, with a 25/day cap and a full activity log. From Chat, just ask Miraje to send an email and it does (`send_email` tool). Credentials stay in your local database and never leave the machine.
+
 ### 🧠 Passive learning
 
 After conversations, Miraje quietly extracts durable facts into the **Brain** and — when it notices a repeated need — **writes new skills** (instructions + scripts) into `data/workspace/skills/auto/`. Fully automatic, toggleable in Settings.

@@ -372,6 +372,57 @@ export interface MailDraftItem {
   updatedAt: string;
 }
 
+export type MailProviderId = "gmail" | "proton" | "other";
+
+export interface MailAccountInfo {
+  address: string;
+  name: string;
+  provider: MailProviderId;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+}
+
+export interface InboxMessage {
+  uid: number;
+  fromName: string;
+  fromAddr: string;
+  subject: string;
+  date: string;
+  seen: boolean;
+  size: number;
+  hasAttachments: boolean;
+}
+
+export interface InboxMessageDetail extends InboxMessage {
+  to: string;
+  text: string;
+  attachmentNames: string[];
+  summary?: string;
+}
+
+export interface MailAutomateLogItem {
+  id: string;
+  fromAddr: string;
+  fromName: string;
+  subject: string;
+  action: "replied" | "skipped" | "seen";
+  reason: string;
+  replySubject: string;
+  replyBody: string;
+  createdAt: string;
+}
+
+export interface MailAutomateStatus {
+  enabled: boolean;
+  account: string | null;
+  lastRunAt: string | null;
+  today: { replied: number; skipped: number };
+  cap: number;
+  log: MailAutomateLogItem[];
+}
+
 export interface PromptItem {
   id: string;
   title: string;

@@ -140,6 +140,43 @@ model MailDraft {
   updatedAt DateTime @updatedAt
 }
 
+// Connected mailbox (single-account by design): Gmail / Proton Bridge / any IMAP+SMTP.
+model MailAccount {
+  id         String   @id @default(cuid())
+  address    String   @unique
+  name       String   @default("") // display name on outgoing mail
+  provider   String   @default("other") // gmail | proton | other
+  imapHost   String
+  imapPort   Int      @default(993)
+  imapSecure Boolean  @default(true)
+  smtpHost   String
+  smtpPort   Int      @default(465)
+  smtpSecure Boolean  @default(true)
+  user       String   @default("") // login user (defaults to address)
+  password   String // app password / bridge password — stored locally, never leaves the machine
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+// Per-message record: automation dedupe + audit log + AI summary cache.
+model MailMessage {
+  id           String   @id @default(cuid())
+  account      String
+  uid          Int
+  fromAddr     String   @default("")
+  fromName     String   @default("")
+  subject      String   @default("")
+  action       String   @default("seen") // replied | skipped | seen
+  reason       String   @default("") // why skipped / classifier reason
+  summary      String   @default("") // AI resume cache
+  replySubject String   @default("")
+  replyBody    String   @default("")
+  createdAt    DateTime @default(now())
+
+  @@unique([account, uid])
+  @@index([account, action, createdAt])
+}
+
 model Prompt {
   id        String   @id @default(cuid())
   title     String
