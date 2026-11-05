@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { db } from "@/lib/db";
-import type { LlmMessage } from "./server";
+import { messageHasImages, messageText, stripImages, type LlmMessage } from "./server";
 import { llmCompleteZai } from "./zai-engine";
 import { modelsDir, ensureDir } from "./workspace";
 
@@ -63,7 +63,9 @@ export async function saveProviderSettings(patch: Partial<ProviderSettings>): Pr
   const pairs: Array<[string, string]> = [];
   if (patch.mode !== undefined) pairs.push(["provider.mode", patch.mode]);
   if (patch.baseUrl !== undefined) pairs.push(["provider.openai.baseUrl", patch.baseUrl.trim()]);
-  if (patch.apiKey !== undefined) pairs.push(["provider.openai.key", patch.apiKey]);
+  // An EMPTY string never wipes a saved key — the UI sends "" when the user
+  // left the masked field untouched (this was the "API key vanishes" bug).
+  if (patch.apiKey !== undefined && patch.apiKey !== "") pairs.push(["provider.openai.key", patch.apiKey]);
   if (patch.model !== undefined) pairs.push(["provider.openai.model", patch.model]);
   if (patch.localFile !== undefined) pairs.push(["provider.local.file", patch.localFile]);
   if (patch.contextSize !== undefined) pairs.push(["provider.local.contextSize", String(patch.contextSize)]);
@@ -71,6 +73,202 @@ export async function saveProviderSettings(patch: Partial<ProviderSettings>): Pr
   for (const [key, value] of pairs) {
     await db.setting.upsert({ where: { key }, update: { value }, create: { key, value } });
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Saved engine profiles (multiple OpenAI-compatible providers)        */
+/* ------------------------------------------------------------------ */
+
+export interface ProviderProfileInfo {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  maxTokens: number;
+  hasKey: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function profileToInfo(p: {
+  id: string; name: string; baseUrl: string; model: string;
+  maxTokens: number; apiKey: string; createdAt: Date; updatedAt: Date;
+}): ProviderProfileInfo {
+  return {
+    id: p.id,
+    name: p.name,
+    baseUrl: p.baseUrl,
+    model: p.model,
+    maxTokens: p.maxTokens,
+    hasKey: Boolean(p.apiKey),
+    createdAt: p.createdAt.toISOString(),
+    updatedAt: p.updatedAt.toISOString(),
+  };
+}
+
+/** List saved engines; the very first call migrates a legacy configured
+ *  endpoint (provider.openai.* keys) into a profile so nothing is lost. */
+export async function listProviderProfiles(): Promise<ProviderProfileInfo[]> {
+  let rows: Array<{ id: string; name: string; baseUrl: string; model: string; maxTokens: number; apiKey: string; createdAt: Date; updatedAt: Date }>;
+  try {
+    rows = await db.providerProfile.findMany({ orderBy: { createdAt: "asc" } });
+  } catch {
+    return []; // table missing (pre-migration DB) — treat as "none saved"
+  }
+  if (rows.length === 0) {
+    const legacy = await getProviderSettings();
+    if (legacy.mode === "openai" && legacy.baseUrl) {
+      try {
+        const created = await db.providerProfile.create({
+          data: {
+            name: "My engine",
+            baseUrl: legacy.baseUrl,
+            apiKey: legacy.apiKey,
+            model: legacy.model,
+            maxTokens: legacy.maxTokens,
+          },
+        });
+        await db.setting.upsert({
+          where: { key: "provider.profileId" },
+          update: { value: created.id },
+          create: { key: "provider.profileId", value: created.id },
+        });
+        rows = [created];
+      } catch {
+        /* migration is best-effort */
+      }
+    }
+  }
+  return rows.map(profileToInfo);
+}
+
+/** Create a saved engine. Name must be unique and non-empty. */
+export async function createProviderProfile(input: {
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+  model?: string;
+  maxTokens?: number;
+}): Promise<ProviderProfileInfo> {
+  const name = input.name.trim();
+  if (!name) throw new Error("Give the engine a name");
+  const dup = await db.providerProfile.findUnique({ where: { name } });
+  if (dup) throw new Error(`An engine named “${name}” already exists`);
+  const created = await db.providerProfile.create({
+    data: {
+      name,
+      baseUrl: input.baseUrl.trim(),
+      apiKey: input.apiKey?.trim() ?? "",
+      model: input.model?.trim() ?? "",
+      maxTokens: Math.max(128, Math.min(16384, Math.round(input.maxTokens ?? 1024))),
+    },
+  });
+  return profileToInfo(created);
+}
+
+/** Update a saved engine. An empty/undefined apiKey keeps the stored one. */
+export async function updateProviderProfile(
+  id: string,
+  input: { name?: string; baseUrl?: string; apiKey?: string; model?: string; maxTokens?: number }
+): Promise<ProviderProfileInfo> {
+  const existing = await db.providerProfile.findUnique({ where: { id } });
+  if (!existing) throw new Error("Engine not found");
+  const data: Record<string, string | number> = {};
+  if (input.name !== undefined) {
+    const name = input.name.trim();
+    if (!name) throw new Error("Give the engine a name");
+    if (name !== existing.name) {
+      const dup = await db.providerProfile.findUnique({ where: { name } });
+      if (dup) throw new Error(`An engine named “${name}” already exists`);
+    }
+    data.name = name;
+  }
+  if (input.baseUrl !== undefined) data.baseUrl = input.baseUrl.trim();
+  if (input.model !== undefined) data.model = input.model.trim();
+  if (input.maxTokens !== undefined) data.maxTokens = Math.max(128, Math.min(16384, Math.round(input.maxTokens)));
+  if (input.apiKey !== undefined && input.apiKey !== "") data.apiKey = input.apiKey.trim();
+  const updated = await db.providerProfile.update({ where: { id }, data });
+  // Keep the active mirror in sync when the active engine is edited.
+  const activeId = (await db.setting.findUnique({ where: { key: "provider.profileId" } }))?.value;
+  if (activeId === id && existing.baseUrl) {
+    const patch: Partial<ProviderSettings> = {};
+    if (data.baseUrl !== undefined) patch.baseUrl = String(data.baseUrl);
+    if (data.model !== undefined) patch.model = String(data.model);
+    if (data.maxTokens !== undefined) patch.maxTokens = Number(data.maxTokens);
+    if (data.apiKey !== undefined) patch.apiKey = String(data.apiKey);
+    await saveProviderSettings(patch);
+  }
+  return profileToInfo(updated);
+}
+
+/** Delete a saved engine (never the active mirror). */
+export async function deleteProviderProfile(id: string): Promise<void> {
+  await db.providerProfile.delete({ where: { id } }).catch(() => {
+    throw new Error("Engine not found");
+  });
+  const active = await db.setting.findUnique({ where: { key: "provider.profileId" } });
+  if (active?.value === id) {
+    await db.setting.update({ where: { key: "provider.profileId" }, data: { value: "" } });
+  }
+}
+
+/** Make a saved engine the active one: mirrors its values into the
+ *  provider.* keys every call site reads. */
+export async function activateProviderProfile(id: string): Promise<ProviderProfileInfo> {
+  const p = await db.providerProfile.findUnique({ where: { id } });
+  if (!p) throw new Error("Engine not found");
+  await saveProviderSettings({
+    mode: "openai",
+    baseUrl: p.baseUrl,
+    model: p.model,
+    maxTokens: p.maxTokens,
+  });
+  // The key is written directly (even empty) so switching from a keyed engine
+  // to a keyless one truly clears the stored key.
+  await db.setting.upsert({
+    where: { key: "provider.openai.key" },
+    update: { value: p.apiKey },
+    create: { key: "provider.openai.key", value: p.apiKey },
+  });
+  await db.setting.upsert({
+    where: { key: "provider.profileId" },
+    update: { value: id },
+    create: { key: "provider.profileId", value: id },
+  });
+  return profileToInfo(p);
+}
+
+/** id of the engine currently active ("" when the mirror was set manually). */
+export async function activeProviderProfileId(): Promise<string> {
+  try {
+    return (await db.setting.findUnique({ where: { key: "provider.profileId" } }))?.value ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Multimodal (vision) support                                        */
+/* ------------------------------------------------------------------ */
+
+/* Errors that mean "this model/endpoint cannot accept image input".
+   When we sent image parts and get one of these, we retry once with the
+   images stripped (their text descriptions stay in the prompt). */
+const NO_VISION_RE =
+  /image|vision|multimodal|multi-modal|modalit|not support|unsupported|invalid content type|content must be a string|array/i;
+
+function hasImageParts(messages: LlmMessage[]): boolean {
+  return messages.some(messageHasImages);
+}
+
+/** Detect "model can't see images" failures worth a text-only retry. */
+function isVisionRejection(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (!NO_VISION_RE.test(msg)) return false;
+  // A 401/404/429 mentions none of the modality words typically — but be
+  // strict: only retry when the error clearly isn't an auth/limit problem.
+  if (/unauthorized|invalid api key|quota|billing|rate limit|too many requests|not found/i.test(msg)) return false;
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -305,6 +503,23 @@ export async function openaiComplete(
   opts: { maxTokens?: number; temperature?: number; timeoutMs?: number } = {}
 ): Promise<string> {
   if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
+  try {
+    return await openaiCompleteInner(messages, cfg, opts);
+  } catch (err) {
+    // Vision fallback: the model rejected the image parts — retry text-only.
+    if (hasImageParts(messages) && isVisionRejection(err)) {
+      return openaiCompleteInner(stripImages(messages), cfg, opts);
+    }
+    throw err;
+  }
+}
+
+async function openaiCompleteInner(
+  messages: LlmMessage[],
+  cfg: ProviderSettings,
+  opts: { maxTokens?: number; temperature?: number; timeoutMs?: number } = {}
+): Promise<string> {
+  if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
 
   let maxTokens = Math.min(opts.maxTokens ?? cfg.maxTokens, 8192);
   let lastFinish = "";
@@ -414,6 +629,42 @@ export interface StreamResult {
  * Returns the full text and reasoning it streamed.
  */
 export async function openaiStream(
+  messages: LlmMessage[],
+  cfg: ProviderSettings,
+  handlers: StreamHandlers,
+  signal?: AbortSignal
+): Promise<StreamResult> {
+  if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
+  // Track emission so a vision fallback never duplicates streamed text: if the
+  // first attempt already showed the user anything, we cannot cleanly retry.
+  let emitted = false;
+  const guarded: StreamHandlers = {
+    onContent: (d) => {
+      emitted = true;
+      handlers.onContent(d);
+    },
+    ...(handlers.onReasoning
+      ? {
+          onReasoning: (d) => {
+            emitted = true;
+            handlers.onReasoning?.(d);
+          },
+        }
+      : {}),
+  };
+  try {
+    return await openaiStreamInner(messages, cfg, guarded, signal);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    // Vision fallback: model refused the image parts and nothing streamed yet.
+    if (!emitted && hasImageParts(messages) && isVisionRejection(err)) {
+      return openaiStreamInner(stripImages(messages), cfg, guarded, signal);
+    }
+    throw err;
+  }
+}
+
+async function openaiStreamInner(
   messages: LlmMessage[],
   cfg: ProviderSettings,
   handlers: StreamHandlers,
@@ -558,7 +809,9 @@ export async function openaiListModels(baseUrl: string, apiKey: string): Promise
     );
     if (!res.ok) return [];
     const data = (await res.json()) as { data?: Array<{ id?: string }> };
-    return (data.data ?? []).map((m) => m.id ?? "").filter(Boolean).slice(0, 60);
+    // No aggressive cap: providers with large catalogs (OpenRouter & co.)
+    // must show every model — the UI makes the list searchable/typable.
+    return (data.data ?? []).map((m) => m.id ?? "").filter(Boolean).sort((a, b) => a.localeCompare(b));
   } catch {
     return [];
   }
@@ -738,15 +991,16 @@ export async function localComplete(
         contextSequence: context.getSequence(),
       });
       // Rebuild the full conversation history in llama.cpp chat format.
-      const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+      // Multimodal content arrays are flattened — local GGUF chat is text-only.
+      const system = messages.filter((m) => m.role === "system").map((m) => messageText(m)).join("\n\n");
       const turns = messages.filter((m) => m.role !== "system");
       const history: unknown[] = [];
       if (system) history.push({ system });
       for (const t of turns.slice(0, -1)) {
-        history.push({ role: t.role, content: t.content });
+        history.push({ role: t.role, content: messageText(t) });
       }
       session.setChatHistory(history);
-      const lastUser = turns.length ? turns[turns.length - 1].content : "Hello";
+      const lastUser = turns.length ? messageText(turns[turns.length - 1]) : "Hello";
       const text = await session.prompt(lastUser, {
         maxTokens: cfg.maxTokens,
         temperature: 0.7,
@@ -812,8 +1066,12 @@ export async function llmCompleteUnified(
       maxTokens: opts.maxTokens ? Math.min(opts.maxTokens, cfg.maxTokens) : cfg.maxTokens,
     });
   }
-  // builtin (legacy, kept as a safety net) — z.ai engine with thinking fallback
-  return llmCompleteZai(messages, { thinking: opts.thinking ?? false });
+  // builtin (legacy, kept as a safety net) — z.ai engine with thinking fallback.
+  // Multimodal content is flattened: the legacy engine is text-only.
+  return llmCompleteZai(
+    messages.map((m) => ({ role: m.role, content: messageText(m) })),
+    { thinking: opts.thinking ?? false }
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -854,7 +1112,11 @@ export async function llmStreamUnified(
     await chunkFeed(text, handlers, opts.signal);
     return { text, reasoning: "", streamed: false };
   }
-  // builtin (legacy) — z.ai engine streams when it can
+  // builtin (legacy) — z.ai engine streams when it can (text-only).
   const { llmStreamZai } = await import("./zai-engine");
-  return llmStreamZai(messages, handlers, opts.signal);
+  return llmStreamZai(
+    messages.map((m) => ({ role: m.role, content: messageText(m) })),
+    handlers,
+    opts.signal
+  );
 }

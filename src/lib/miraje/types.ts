@@ -178,6 +178,18 @@ export interface LocalRuntimeStatus {
 
 /* ---- AI engine (providers / search / learning) ---- */
 
+/** A saved AI engine (OpenAI-compatible endpoint) managed in Settings. */
+export interface ProviderEngineInfo {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  maxTokens: number;
+  hasKey: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AiEngineInfo {
   provider: {
     mode: "builtin" | "openai" | "local";
@@ -189,6 +201,9 @@ export interface AiEngineInfo {
     hasKey: boolean;
     openaiModels: string[];
   };
+  /** saved engines (multiple providers the user can switch between) */
+  providers?: ProviderEngineInfo[];
+  activeProviderId?: string;
   search: {
     engine: string;
     searxngUrl: string;

@@ -52,6 +52,7 @@ import {
 
 import { apiGet, apiSend, downloadText, relativeTime } from "@/lib/miraje/api";
 import { loadSettings, useMiraje } from "@/lib/miraje/store";
+import { useChatStream } from "@/lib/miraje/chat-stream";
 import {
   PERSONAS,
   type AiEngineInfo,
@@ -106,14 +107,6 @@ const SUGGESTIONS = [
   "Draft a polite follow-up email",
   "Remember that I prefer concise answers",
 ];
-
-interface ToolActivity {
-  id: string;
-  name: string;
-  status: "running" | "done" | "error";
-  summary?: string;
-  detail?: string;
-}
 
 function engineLabel(mode: AiEngineInfo["provider"]["mode"]): { text: string; icon: typeof Cloud } {
   if (mode === "openai") return { text: "OpenAI-compatible", icon: Plug };
@@ -231,31 +224,6 @@ function phaseLabel(phase: string | null): string | null {
     default:
       return null;
   }
-}
-
-/** Short human label for a tool call's arguments (url / query / id…). */
-function toolArgsDetail(name: string, args: unknown): string {
-  if (!args || typeof args !== "object") return "";
-  const a = args as Record<string, unknown>;
-  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
-  const fallback = Object.values(a).find((v) => typeof v === "string" && v.trim()) as string | undefined;
-  const raw =
-    str(a.url) ||
-    str(a.query) ||
-    str(a.q) ||
-    str(a.id) ||
-    str(a.path) ||
-    str(a.file) ||
-    str(a.topic) ||
-    str(a.command) ||
-    str(a.code) ||
-    str(a.skill) ||
-    str(a.name) ||
-    fallback ||
-    "";
-  const one = String(raw).replace(/\s+/g, " ").slice(0, 60);
-  if (!one) return "";
-  return name === "download_file" || name === "webfetch" || str(a.url) ? one : `“${one}”`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -717,7 +685,6 @@ export default function ChatView() {
 
   const [sessions, setSessions] = useState<SessionRow[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [query, setQuery] = useState("");
 
@@ -744,19 +711,26 @@ export default function ChatView() {
     }
   }, []);
 
-  // citations gathered while streaming (rendered under the answer)
-  const [liveSources, setLiveSources] = useState<SourceRef[]>([]);
+  // Streaming state lives in the GLOBAL chat-stream store: the SSE loop keeps
+  // running and updating it while the user is in any other section, and the
+  // thinking box / tool steps / live text are all here when they come back.
+  const liveMap = useChatStream((st) => st.live);
+  const storeMessages = useChatStream((st) => st.messages);
+  const sessionsVersion = useChatStream((st) => st.sessionsVersion);
+  const activeChatId = useChatStream((st) => st.activeChatId);
 
-  // streaming
-  const [streaming, setStreaming] = useState(false);
-  const [streamText, setStreamText] = useState("");
-  const [phase, setPhase] = useState<string | null>(null);
-  const [statusDetail, setStatusDetail] = useState<string | null>(null);
-  const [reasoningText, setReasoningText] = useState("");
+  const messages = activeId ? storeMessages[activeId] ?? [] : [];
+  const live = activeId ? liveMap[activeId] : undefined;
+  const streaming = live?.running ?? false;
+  const liveSources = live?.sources ?? [];
+  const streamText = live?.streamText ?? "";
+  const phase = live?.phase ?? null;
+  const statusDetail = live?.statusDetail ?? null;
+  const reasoningText = live?.reasoningText ?? "";
+  const errorText = live?.error ?? null;
+  const toolActivity = live?.tools ?? [];
+
   const [thinkOpen, setThinkOpen] = useState(false);
-  const [elapsedSec, setElapsedSec] = useState(0);
-  const [errorText, setErrorText] = useState<string | null>(null);
-  const [toolActivity, setToolActivity] = useState<ToolActivity[]>([]);
   const [engineMode, setEngineMode] = useState<AiEngineInfo["provider"]["mode"]>("openai");
 
   // run-code-in-chat: execution state keyed by code content hash
@@ -774,18 +748,14 @@ export default function ChatView() {
   const [renameValue, setRenameValue] = useState("");
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const streamSidRef = useRef<string | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
-  const streamRef = useRef("");
-  const reasoningRef = useRef("");
   const activeIdRef = useRef<string | null>(null);
-  const liveSourcesRef = useRef<SourceRef[]>([]);
-  // bumped whenever the visible conversation is swapped; guards late stream callbacks
-  const viewTokenRef = useRef(0);
 
   activeIdRef.current = activeId;
-  liveSourcesRef.current = liveSources;
+
+  // elapsed seconds of the live run (re-rendered by a 1s ticker)
+  const [, setNowTick] = useState(0);
+  const elapsedSec = live ? Math.max(0, Math.floor((Date.now() - live.startedAt) / 1000)) : 0;
 
   const refreshSessions = useCallback(async (): Promise<SessionRow[]> => {
     try {
@@ -799,41 +769,38 @@ export default function ChatView() {
   }, []);
 
   const loadSession = useCallback(async (id: string) => {
-    viewTokenRef.current += 1;
-    abortRef.current?.abort();
+    // NOTE: a stream still running in ANOTHER session is intentionally left
+    // alive — live state is per-session in the global store now.
     try {
       const s = await apiGet<FullSession>(`/api/chat/sessions/${id}`);
       setActiveId(s.id);
-      setMessages(s.messages);
+      useChatStream.getState().setActiveChat(s.id);
+      // Only replace the cached messages when the session isn't mid-stream
+      // (a running stream owns the tail of that list).
+      if (!useChatStream.getState().live[id]?.running) {
+        useChatStream.getState().setMessages(id, s.messages);
+      }
       setModel(s.model);
       setPersona(s.persona);
       setCustomPrompt(s.systemPrompt);
       setWebSearch(s.webSearch);
       setDeepSearch(Boolean(s.deepSearch));
-      setStreaming(false);
-      setStreamText("");
-      streamRef.current = "";
-      setPhase(null);
-      setStatusDetail(null);
-      setReasoningText("");
-      reasoningRef.current = "";
-      setLiveSources([]);
-      setErrorText(null);
-      setToolActivity([]);
       setAtBottom(true);
     } catch {
       toast.error("Could not open conversation");
     }
   }, []);
 
-  // initial load: local settings + session list (+ deep-linked session)
+  // initial load: local settings + session list (+ deep-linked or last-open session)
   useEffect(() => {
     const s = loadSettings();
     setDisplayName(s.displayName);
     setSendOnEnter(s.sendOnEnter);
     setShowTimestamps(Boolean(s.showTimestamps));
     void refreshSessions();
-    if (chatSessionId) void loadSession(chatSessionId);
+    // Restore the last open conversation so coming back to Chat feels native.
+    const restore = chatSessionId ?? useChatStream.getState().activeChatId;
+    if (restore) void loadSession(restore);
     void apiGet<AiEngineInfo>("/api/ai-engine")
       .then((info) => setEngineMode(info.provider.mode))
       .catch(() => {});
@@ -860,11 +827,10 @@ export default function ChatView() {
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
   }, [messages, streamText, phase, toolActivity, reasoningText, atBottom]);
 
-  // elapsed timer while a reply is being generated/streamed
+  // 1s ticker while a reply is being generated/streamed (drives elapsedSec)
   useEffect(() => {
     if (!streaming) return;
-    setElapsedSec(0);
-    const t = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    const t = window.setInterval(() => setNowTick((n) => n + 1), 1000);
     return () => window.clearInterval(t);
   }, [streaming]);
 
@@ -873,6 +839,15 @@ export default function ChatView() {
     if (streaming && reasoningText && !streamText) setThinkOpen(true);
     if (streamText) setThinkOpen(false);
   }, [reasoningText, streamText, streaming]);
+
+  // a stream finished (or a title landed) while we were mounted — or before we
+  // mounted: refresh the session list so titles/order/counters are current.
+  useEffect(() => {
+    if (sessionsVersion > 0) void refreshSessions();
+  }, [sessionsVersion, refreshSessions]);
+
+  // returning to the Chat section with a stream still running elsewhere:
+  // nothing to do — the store already holds the live state.
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -905,8 +880,6 @@ export default function ChatView() {
       deepSearch?: boolean;
       systemPrompt?: string;
     }) => {
-      viewTokenRef.current += 1;
-      abortRef.current?.abort();
       try {
         const created = await apiSend<ChatSessionMeta>("/api/chat/sessions", "POST", {
           persona: overrides?.persona ?? persona,
@@ -917,14 +890,8 @@ export default function ChatView() {
         });
         setSessions((prev) => [created, ...prev]);
         setActiveId(created.id);
-        setMessages([]);
-        setStreaming(false);
-        setStreamText("");
-        streamRef.current = "";
-        setPhase(null);
-        setLiveSources([]);
-        setErrorText(null);
-        setToolActivity([]);
+        useChatStream.getState().setActiveChat(created.id);
+        useChatStream.getState().setMessages(created.id, []);
         return created;
       } catch {
         toast.error("Could not start a new chat");
@@ -1011,16 +978,11 @@ export default function ChatView() {
     if (!window.confirm(`Delete “${s.title}”? This cannot be undone.`)) return;
     try {
       await apiSend(`/api/chat/sessions/${s.id}`, "DELETE");
+      // Kill any stream still running in that session, then drop its state.
+      if (useChatStream.getState().live[s.id]?.running) useChatStream.getState().stopStream(s.id);
+      useChatStream.getState().dropSession(s.id);
       setSessions((prev) => prev.filter((x) => x.id !== s.id));
-      if (s.id === activeIdRef.current) {
-        viewTokenRef.current += 1;
-        abortRef.current?.abort();
-        setActiveId(null);
-        setMessages([]);
-        setStreaming(false);
-        setStreamText("");
-        setPhase(null);
-      }
+      if (s.id === activeIdRef.current) setActiveId(null);
       toast.success("Conversation deleted");
     } catch {
       toast.error("Delete failed");
@@ -1076,17 +1038,8 @@ export default function ChatView() {
   // ---------- streaming send ----------
 
   const stop = () => {
-    abortRef.current?.abort();
-    // Also tell the server to break the agent loop — with "infinite" effort
-    // the server would otherwise keep working through tool rounds.
-    const sid = streamSidRef.current;
-    if (sid) {
-      void fetch("/api/chat/stop", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: sid }),
-      }).catch(() => {});
-    }
+    // Aborts the SSE fetch AND tells the server to break the agent loop.
+    if (activeId) useChatStream.getState().stopStream(activeId);
   };
 
   // ---------- run code in chat (interactive: streamed output + live stdin) ----------
@@ -1276,7 +1229,6 @@ export default function ChatView() {
   const send = async () => {
     const content = input.trim();
     if ((!content && pending.length === 0) || streaming) return;
-    setErrorText(null);
 
     let sessionId = activeId;
     if (!sessionId) {
@@ -1285,8 +1237,6 @@ export default function ChatView() {
       sessionId = created.id;
     }
     const sid = sessionId;
-    const token = viewTokenRef.current;
-    streamSidRef.current = sid;
 
     setInput("");
     const ta = taRef.current;
@@ -1304,197 +1254,18 @@ export default function ChatView() {
       attachments: sentAttachments.length ? sentAttachments : undefined,
       createdAt: new Date().toISOString(),
     };
-    setMessages((prev) => [...prev, userMsg]);
-    streamRef.current = "";
-    setStreamText("");
-    setLiveSources([]);
-    setToolActivity([]);
-    setPhase("thinking");
-    setStatusDetail(null);
-    reasoningRef.current = "";
-    setReasoningText("");
     setThinkOpen(false);
-    setStreaming(true);
     setAtBottom(true);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    const handleEvent = (block: string) => {
-      let event = "message";
-      const dataLines: string[] = [];
-      for (const line of block.split("\n")) {
-        if (line.startsWith("event: ")) event = line.slice(7).trim();
-        else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
-      }
-      if (!dataLines.length) return;
-      let payload: unknown;
-      try {
-        payload = JSON.parse(dataLines.join("\n"));
-      } catch {
-        return;
-      }
-      if (typeof payload !== "object" || payload === null) return;
-      const obj = payload as Record<string, unknown>;
-
-      if (event === "status") {
-        if (typeof obj.phase === "string") setPhase(obj.phase);
-        setStatusDetail(typeof obj.detail === "string" && obj.detail ? obj.detail : null);
-      } else if (event === "title") {
-        if (typeof obj.title === "string") {
-          const title = obj.title;
-          setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, title } : s)));
-        }
-      } else if (event === "thinking") {
-        if (typeof obj.text === "string" && obj.text) {
-          reasoningRef.current += obj.text;
-          setReasoningText(reasoningRef.current);
-        }
-      } else if (event === "replace") {
-        if (typeof obj.text === "string") {
-          streamRef.current = obj.text;
-          setStreamText(obj.text);
-        }
-      } else if (event === "sources") {
-        if (Array.isArray(obj.results)) {
-          const refs = obj.results as SourceRef[];
-          setLiveSources((prev) => {
-            const seen = new Set(prev.map((s) => `${s.ref ?? ""}|${s.url}|${s.title}`));
-            const next = [...prev];
-            for (const r of refs) {
-              const key = `${r.ref ?? ""}|${r.url}|${r.title}`;
-              if (!seen.has(key)) {
-                seen.add(key);
-                next.push(r);
-              }
-            }
-            return next;
-          });
-        }
-      } else if (event === "tool") {
-        if (typeof obj.id === "string" && typeof obj.name === "string") {
-          const id = obj.id;
-          const name = obj.name;
-          const detail = toolArgsDetail(name, obj.args);
-          setToolActivity((prev) => [
-            ...prev.filter((t) => t.id !== id),
-            { id, name, status: "running", detail },
-          ]);
-        }
-      } else if (event === "tool_result") {
-        if (typeof obj.id === "string") {
-          const id = obj.id;
-          const status = obj.ok ? "done" : "error";
-          const summary = typeof obj.summary === "string" ? obj.summary : "";
-          setToolActivity((prev) =>
-            prev.map((t) => (t.id === id ? { ...t, status: status as ToolActivity["status"], summary } : t))
-          );
-        }
-      } else if (event === "delta") {
-        if (typeof obj.text === "string") {
-          streamRef.current += obj.text;
-          setStreamText(streamRef.current);
-        }
-      } else if (event === "done") {
-        const doneSources = Array.isArray(obj.sources) ? (obj.sources as SourceRef[]) : [];
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: typeof obj.messageId === "string" ? obj.messageId : crypto.randomUUID(),
-            sessionId: sid,
-            role: "assistant",
-            content: typeof obj.content === "string" ? obj.content : streamRef.current,
-            model: typeof obj.model === "string" ? obj.model : model,
-            sources: JSON.stringify(doneSources.length ? doneSources : liveSourcesRef.current),
-            createdAt: new Date().toISOString(),
-          },
-        ]);
-        streamRef.current = "";
-        setStreamText("");
-      } else if (event === "error") {
-        const msg = typeof obj.message === "string" ? obj.message : "Generation failed";
-        setErrorText(msg);
-        toast.error(msg);
-      }
-    };
-
-    const finalize = async (aborted: boolean) => {
-      setStreaming(false);
-      setPhase(null);
-      abortRef.current = null;
-      void refreshSessions();
-      if (aborted && viewTokenRef.current === token) {
-        // The server may still persist the (full) answer — reconcile shortly after.
-        window.setTimeout(async () => {
-          if (viewTokenRef.current !== token) return;
-          try {
-            const s = await apiGet<FullSession>(`/api/chat/sessions/${sid}`);
-            setMessages((prev) =>
-              viewTokenRef.current === token && s.messages.length >= prev.length
-                ? s.messages
-                : prev
-            );
-          } catch {
-            /* ignore */
-          }
-        }, 2500);
-      }
-    };
-
-    try {
-      const res = await fetch("/api/chat/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: sid,
-          content,
-          attachmentIds: sentAttachments.map((a) => a.id),
-        }),
-        signal: controller.signal,
-      });
-      if (!res.ok || !res.body) throw new Error(`Request failed (${res.status})`);
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split("\n\n");
-        buffer = blocks.pop() ?? "";
-        for (const block of blocks) handleEvent(block);
-      }
-      await finalize(false);
-    } catch (err) {
-      const aborted = err instanceof DOMException && err.name === "AbortError";
-      const stillCurrent = viewTokenRef.current === token;
-      if (aborted) {
-        if (stillCurrent) {
-          const partial = streamRef.current;
-          if (partial.trim()) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: crypto.randomUUID(),
-                sessionId: sid,
-                role: "assistant",
-                content: partial,
-                model,
-                createdAt: new Date().toISOString(),
-              },
-            ]);
-          }
-          toast("Generation stopped");
-        }
-        streamRef.current = "";
-        setStreamText("");
-      } else {
-        const msg = err instanceof Error ? err.message : "Generation failed";
-        if (stillCurrent) setErrorText(msg);
-        toast.error(msg);
-      }
-      await finalize(aborted);
-    }
+    // The SSE loop lives in the global store: it keeps running (and updating)
+    // while the user switches to any other section and comes back.
+    useChatStream.getState().startStream({
+      sessionId: sid,
+      content,
+      attachmentIds: sentAttachments.map((a) => a.id),
+      userMessage: userMsg,
+      model,
+    });
   };
 
   const onComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {

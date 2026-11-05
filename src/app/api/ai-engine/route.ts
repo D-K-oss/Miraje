@@ -1,5 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getProviderSettings, saveProviderSettings, openaiListModels, openaiComplete, DEFAULT_PROVIDER } from "@/lib/miraje/providers";
+import {
+  getProviderSettings,
+  saveProviderSettings,
+  openaiListModels,
+  openaiComplete,
+  DEFAULT_PROVIDER,
+  listProviderProfiles,
+  activeProviderProfileId,
+} from "@/lib/miraje/providers";
 import { getSearchConfig } from "@/lib/miraje/search";
 import { learningEnabled } from "@/lib/miraje/learning";
 import { getAgentEffort, setAgentEffort } from "@/lib/miraje/agent-config";
@@ -18,6 +26,10 @@ export async function GET() {
     openaiModels = await openaiListModels(provider.baseUrl, provider.apiKey);
   }
   const lastLearning = (await db.setting.findUnique({ where: { key: "learning.lastAction" } }))?.value ?? "";
+  const [providers, activeProviderId] = await Promise.all([
+    listProviderProfiles(),
+    activeProviderProfileId(),
+  ]);
   return NextResponse.json({
     provider: {
       mode: provider.mode,
@@ -29,6 +41,8 @@ export async function GET() {
       hasKey: Boolean(provider.apiKey),
       openaiModels,
     },
+    providers,
+    activeProviderId,
     search,
     learning,
     lastLearning,
@@ -52,8 +66,9 @@ export async function PUT(req: NextRequest) {
     if (typeof p.localFile === "string") patch.localFile = p.localFile;
     if (typeof p.contextSize === "number") patch.contextSize = p.contextSize;
     if (typeof p.maxTokens === "number") patch.maxTokens = p.maxTokens;
-    // Only overwrite the key when a new value was actually typed (UI never sends the masked one back)
-    if (typeof p.apiKey === "string" && p.apiKey !== "••••••••") patch.apiKey = p.apiKey;
+    // Only overwrite the key when a NEW value was actually typed — the empty
+    // string the masked UI field sends must never wipe a saved key.
+    if (typeof p.apiKey === "string" && p.apiKey !== "" && p.apiKey !== "••••••••") patch.apiKey = p.apiKey;
     await saveProviderSettings(patch);
   }
 
@@ -94,12 +109,24 @@ export async function PUT(req: NextRequest) {
   return NextResponse.json({ ok: true });
 }
 
-/** Quick connectivity test for an OpenAI-compatible endpoint. */
+/** Quick connectivity test for an OpenAI-compatible endpoint. Accepts
+ *  providerId so a SAVED engine can be tested with its stored key (the client
+ *  never sees the key itself). */
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
   const baseUrl = (body?.baseUrl as string | undefined)?.trim();
   if (!baseUrl) return NextResponse.json({ error: "baseUrl is required" }, { status: 400 });
-  const apiKey = typeof body?.apiKey === "string" && body.apiKey !== "••••••••" ? body.apiKey : (await getProviderSettings()).apiKey;
+
+  let apiKey = "";
+  if (typeof body?.apiKey === "string" && body.apiKey !== "" && body.apiKey !== "••••••••") {
+    apiKey = body.apiKey;
+  } else if (typeof body?.providerId === "string" && body.providerId) {
+    // Use the stored key of the engine being edited (not the active one).
+    const prof = await db.providerProfile.findUnique({ where: { id: body.providerId } }).catch(() => null);
+    apiKey = prof?.apiKey ?? "";
+  } else {
+    apiKey = (await getProviderSettings()).apiKey;
+  }
   const model = (body?.model as string | undefined)?.trim() || "gpt-4o-mini";
 
   const [models, ping] = await Promise.all([

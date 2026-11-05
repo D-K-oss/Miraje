@@ -34,9 +34,49 @@ export const MODEL_CONFIGS: Record<
 
 export const DEFAULT_MODEL = "miraje-core";
 
+/** One content part of a multimodal message (OpenAI chat format). */
+export type LlmContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
 export interface LlmMessage {
   role: "user" | "assistant" | "system";
-  content: string;
+  /**
+   * Plain string for text-only turns; an array of parts when the turn carries
+   * images (vision models). Non-vision engines flatten this via messageText().
+   */
+  content: string | LlmContentPart[];
+}
+
+/** True when any part of the message is an image (i.e. it is multimodal). */
+export function messageHasImages(m: LlmMessage): boolean {
+  return (
+    Array.isArray(m.content) &&
+    m.content.some((p) => p.type === "image_url")
+  );
+}
+
+/** Flatten a message's content to plain text (images become a short note). */
+export function messageText(m: LlmMessage): string {
+  if (typeof m.content === "string") return m.content;
+  return m.content
+    .map((p) => (p.type === "text" ? p.text : "[image attached]"))
+    .join("\n");
+}
+
+/** Strip image parts, replacing them with a text placeholder — used when a
+ *  provider rejects multimodal input so the request can be retried as text. */
+export function stripImages(
+  messages: LlmMessage[],
+  note = "[the image could not be attached to this model — rely on its text description above]"
+): LlmMessage[] {
+  return messages.map((m) => {
+    if (!Array.isArray(m.content)) return m;
+    const texts = m.content.filter((p): p is { type: "text"; text: string } => p.type === "text");
+    const hadImages = texts.length !== m.content.length;
+    if (!hadImages) return m;
+    return { ...m, content: [...texts.map((p) => p.text), note].join("\n") };
+  });
 }
 
 /**

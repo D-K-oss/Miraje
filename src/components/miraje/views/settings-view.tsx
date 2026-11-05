@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { loadSettings, saveSettings, DEFAULT_SETTINGS, useMiraje, type MirajeSettings } from "@/lib/miraje/store";
 import { apiGet, apiSend, downloadText, relativeTime } from "@/lib/miraje/api";
-import type { AiEngineInfo, LocalModel, PersonaDef, PersonasResponse } from "@/lib/miraje/types";
+import type { AiEngineInfo, LocalModel, PersonaDef, PersonasResponse, ProviderEngineInfo } from "@/lib/miraje/types";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
@@ -128,13 +128,30 @@ export function SettingsView() {
   // ---- AI engine ----
   const [engine, setEngine] = useState<AiEngineInfo | null>(null);
   const [localModels, setLocalModels] = useState<LocalModel[]>([]);
-  const [baseUrl, setBaseUrl] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [openaiModel, setOpenaiModel] = useState("");
-  const [discovered, setDiscovered] = useState<string[]>([]);
-  const [testing, setTesting] = useState(false);
+  // saved engines (multiple providers, switchable anytime)
+  const [providers, setProviders] = useState<ProviderEngineInfo[]>([]);
+  const [activeProviderId, setActiveProviderId] = useState("");
+  // engine editor (null = closed, "new" = creating, otherwise the engine being edited)
+  const [editing, setEditing] = useState<ProviderEngineInfo | "new" | null>(null);
+  const [form, setForm] = useState({ name: "", baseUrl: "", apiKey: "", model: "" });
+  const [formModels, setFormModels] = useState<string[]>([]);
+  const [formTesting, setFormTesting] = useState(false);
+  const [formSaving, setFormSaving] = useState(false);
+  const [formTest, setFormTest] = useState<{ ok: boolean; message: string } | null>(null);
   const [searchTesting, setSearchTesting] = useState(false);
   const [searchTest, setSearchTest] = useState<SearchTestResult | null>(null);
+
+  /** One fetch for everything engine-related (provider mirror + saved engines). */
+  const fetchEngine = async () => {
+    try {
+      const info = await apiGet<AiEngineInfo>("api/ai-engine");
+      setEngine(info);
+      setProviders(info.providers ?? []);
+      setActiveProviderId(info.activeProviderId ?? "");
+    } catch {
+      /* keep the last known state */
+    }
+  };
 
   // ---- SearXNG managed instance ----
   const [sxStatus, setSxStatus] = useState<SearxngStatus | null>(null);
@@ -288,14 +305,7 @@ export function SettingsView() {
   useEffect(() => {
     setSettings(loadSettings());
     setHydrated(true);
-    void apiGet<AiEngineInfo>("api/ai-engine")
-      .then((info) => {
-        setEngine(info);
-        setBaseUrl(info.provider.baseUrl);
-        setOpenaiModel(info.provider.model);
-        setDiscovered(info.provider.openaiModels);
-      })
-      .catch(() => {});
+    void fetchEngine();
     void apiGet<{ models: LocalModel[] }>("api/cookbook/models")
       .then((d) => setLocalModels(d.models ?? []))
       .catch(() => {});
@@ -487,32 +497,116 @@ export function SettingsView() {
     }
   };
 
-  const saveOpenAi = async (thenMode: boolean) => {
-    setTesting(true);
+  // ---- engine editor: add / edit / test / activate / delete ----
+
+  const openAddEngine = () => {
+    setEditing("new");
+    setForm({ name: "", baseUrl: "", apiKey: "", model: "" });
+    setFormModels([]);
+    setFormTest(null);
+  };
+
+  const openEditEngine = (p: ProviderEngineInfo) => {
+    setEditing(p);
+    setForm({ name: p.name, baseUrl: p.baseUrl, apiKey: "", model: p.model });
+    // models of the ACTIVE engine come free with the engine fetch; otherwise
+    // discover them on demand via Test.
+    setFormModels(p.id === activeProviderId ? engine?.provider.openaiModels ?? [] : []);
+    setFormTest(null);
+  };
+
+  const closeEditor = () => {
+    setEditing(null);
+    setFormTest(null);
+  };
+
+  /** Test the endpoint in the form + fetch its model catalog into the combobox. */
+  const testEngine = async () => {
+    if (!form.baseUrl.trim()) {
+      setFormTest({ ok: false, message: "Enter a base URL first" });
+      return;
+    }
+    setFormTesting(true);
+    setFormTest(null);
     try {
-      const res = await apiSend<{ ok: boolean; models: string[]; message: string }>("api/ai-engine", "POST", {
-        baseUrl,
-        apiKey: apiKey || undefined,
-        model: openaiModel || undefined,
+      const res = await apiSend<{ ok: boolean; models?: string[]; message: string }>("api/ai-engine", "POST", {
+        baseUrl: form.baseUrl,
+        apiKey: form.apiKey || undefined,
+        ...(editing !== "new" ? { providerId: (editing as ProviderEngineInfo).id } : {}),
+        ...(form.model ? { model: form.model } : {}),
       });
-      setDiscovered(res.models ?? []);
-      if (thenMode) {
-        const model = openaiModel || res.models?.[0] || openaiModel;
-        if (!openaiModel && model) {
-          setOpenaiModel(model);
-          await apiSend("api/ai-engine", "PUT", { provider: { mode: "openai", baseUrl, model } });
-        } else {
-          await apiSend("api/ai-engine", "PUT", { provider: { mode: "openai", baseUrl, apiKey, model } });
-        }
-        setEngine((e) => (e ? { ...e, provider: { ...e.provider, mode: "openai", baseUrl, model } } : e));
-        toast.success("Endpoint saved as the active engine");
-      } else {
-        toast.success(res.message || "Connection works");
-      }
+      if (res.models?.length) setFormModels(res.models);
+      setFormTest({ ok: res.ok, message: res.message });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Connection failed");
+      setFormTest({ ok: false, message: err instanceof Error ? err.message : "Connection failed" });
     } finally {
-      setTesting(false);
+      setFormTesting(false);
+    }
+  };
+
+  /** Create or update the engine; optionally activate it. */
+  const saveEngine = async (activate: boolean) => {
+    if (!form.name.trim()) {
+      toast.error("Give the engine a name");
+      return;
+    }
+    if (!form.baseUrl.trim()) {
+      toast.error("Enter the base URL of the endpoint");
+      return;
+    }
+    setFormSaving(true);
+    try {
+      if (editing === "new") {
+        await apiSend("api/providers", "POST", {
+          name: form.name,
+          baseUrl: form.baseUrl,
+          apiKey: form.apiKey || undefined,
+          model: form.model || undefined,
+          // the FIRST engine saved becomes the active one automatically
+          activate: activate || providers.length === 0,
+        });
+        toast.success(`Engine “${form.name.trim()}” saved${activate || providers.length === 0 ? " and activated" : ""}`);
+      } else {
+        await apiSend(`api/providers/${(editing as ProviderEngineInfo).id}`, "PATCH", {
+          name: form.name,
+          baseUrl: form.baseUrl,
+          apiKey: form.apiKey || undefined,
+          model: form.model || undefined,
+          activate,
+        });
+        toast.success(`Engine “${form.name.trim()}” updated`);
+      }
+      closeEditor();
+      await fetchEngine();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save the engine");
+    } finally {
+      setFormSaving(false);
+    }
+  };
+
+  /** Switch the active engine (mirrors it into the live provider settings). */
+  const activateEngine = async (id: string) => {
+    if (id === activeProviderId) return;
+    try {
+      await apiSend("api/providers", "PUT", { id });
+      await fetchEngine();
+      const p = providers.find((x) => x.id === id);
+      toast.success(`“${p?.name ?? "Engine"}” is now the active AI engine`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not activate the engine");
+    }
+  };
+
+  const deleteEngine = async (p: ProviderEngineInfo) => {
+    if (!window.confirm(`Delete engine “${p.name}”? Its saved API key is removed too.`)) return;
+    try {
+      await apiSend(`api/providers/${p.id}`, "DELETE");
+      if (editing !== null && editing !== "new" && (editing as ProviderEngineInfo).id === p.id) closeEditor();
+      await fetchEngine();
+      toast.success(`Engine “${p.name}” deleted`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not delete the engine");
     }
   };
 
@@ -673,66 +767,205 @@ export function SettingsView() {
 
             {mode === "openai" && (
               <div className="space-y-3 rounded-lg border border-border p-4">
+                {/* Saved engines */}
                 <div className="space-y-2">
-                  <Label htmlFor="baseUrl" className="text-xs text-muted-foreground">Base URL (OpenAI-compatible /v1)</Label>
-                  <Input
-                    id="baseUrl"
-                    placeholder="https://api.openai.com/v1 · http://127.0.0.1:11434/v1 (Ollama)"
-                    value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
-                  />
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-2">
-                    <Label htmlFor="apiKey" className="text-xs text-muted-foreground">API key {engine?.provider.hasKey ? "(saved)" : "(optional)"}</Label>
-                    <Input
-                      id="apiKey"
-                      type="password"
-                      placeholder={engine?.provider.hasKey ? "•••••••• (leave blank to keep)" : "sk-…"}
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                    />
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs text-muted-foreground">
+                      Saved engines <span className="ml-1 opacity-70">click one to use it</span>
+                    </Label>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1.5 rounded-lg text-xs"
+                      onClick={openAddEngine}
+                    >
+                      <Plus className="size-3.5" /> Add engine
+                    </Button>
                   </div>
-                  <div className="space-y-2">
-                    {discovered.length > 0 ? (
-                      <>
-                        <Label className="text-xs text-muted-foreground">Model</Label>
-                        <Select value={openaiModel} onValueChange={setOpenaiModel}>
-                          <SelectTrigger className="h-9" aria-label="Model">
-                            <SelectValue placeholder="Pick a model" />
-                          </SelectTrigger>
-                          <SelectContent className="max-h-64">
-                            {discovered.map((m) => (
-                              <SelectItem key={m} value={m} className="text-xs font-mono">{m}</SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </>
-                    ) : (
-                      <>
-                        <Label htmlFor="openaiModel" className="text-xs text-muted-foreground">Model name</Label>
+                  {providers.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
+                      No engines saved yet — add your first OpenAI-compatible endpoint (OpenAI, OpenRouter,
+                      Groq, Ollama, LM Studio…).
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5" role="radiogroup" aria-label="Saved engines">
+                      {providers.map((p) => {
+                        const active = p.id === activeProviderId;
+                        return (
+                          <div
+                            key={p.id}
+                            className={cn(
+                              "group flex items-center gap-2 rounded-lg border px-3 py-2 transition-colors",
+                              active ? "border-primary/50 bg-primary/10" : "border-border hover:bg-accent/60"
+                            )}
+                          >
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => void activateEngine(p.id)}
+                              className="flex min-w-0 flex-1 flex-col items-start text-left"
+                            >
+                              <span className="flex w-full items-center gap-1.5 text-sm font-medium">
+                                {p.name}
+                                {active && (
+                                  <Badge className="rounded-full px-1.5 py-0 text-[10px] font-medium">Active</Badge>
+                                )}
+                              </span>
+                              <span className="w-full truncate font-mono text-[11px] text-muted-foreground">
+                                {p.baseUrl}
+                                {p.model ? ` · ${p.model}` : ""}
+                                {p.hasKey ? " · key saved" : ""}
+                              </span>
+                            </button>
+                            <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                aria-label={`Edit ${p.name}`}
+                                className="size-7 rounded-md"
+                                onClick={() => openEditEngine(p)}
+                              >
+                                <Pencil className="size-3.5" />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                aria-label={`Delete ${p.name}`}
+                                className="size-7 rounded-md text-muted-foreground hover:text-destructive"
+                                onClick={() => void deleteEngine(p)}
+                              >
+                                <Trash2 className="size-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Engine editor */}
+                {editing !== null && (
+                  <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/[0.04] p-4">
+                    <p className="text-xs font-semibold">
+                      {editing === "new" ? "New engine" : `Edit “${form.name}”`}
+                    </p>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label htmlFor="eng-name" className="text-xs text-muted-foreground">Name</Label>
                         <Input
-                          id="openaiModel"
-                          placeholder="e.g. llama3.2, gpt-4o-mini, qwen2.5:7b"
-                          value={openaiModel}
-                          onChange={(e) => setOpenaiModel(e.target.value)}
+                          id="eng-name"
+                          placeholder="e.g. Groq, OpenRouter, Ollama"
+                          value={form.name}
+                          onChange={(e) => setForm({ ...form, name: e.target.value })}
                         />
-                      </>
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="eng-url" className="text-xs text-muted-foreground">
+                          Base URL (OpenAI-compatible /v1)
+                        </Label>
+                        <Input
+                          id="eng-url"
+                          placeholder="https://api.openai.com/v1 · http://127.0.0.1:11434/v1"
+                          value={form.baseUrl}
+                          onChange={(e) => setForm({ ...form, baseUrl: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label htmlFor="eng-key" className="text-xs text-muted-foreground">
+                          API key{" "}
+                          {editing !== "new" && (editing as ProviderEngineInfo).hasKey
+                            ? "(saved — leave blank to keep)"
+                            : "(optional)"}
+                        </Label>
+                        <Input
+                          id="eng-key"
+                          type="password"
+                          autoComplete="off"
+                          placeholder={editing !== "new" && (editing as ProviderEngineInfo).hasKey ? "••••••••" : "sk-…"}
+                          value={form.apiKey}
+                          onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="eng-model" className="text-xs text-muted-foreground">
+                          Model — pick from the list or type any name
+                        </Label>
+                        <div className="flex gap-2">
+                          <Input
+                            id="eng-model"
+                            list="engine-model-options"
+                            placeholder="e.g. llama3.2, gpt-4o-mini, qwen2.5:7b"
+                            value={form.model}
+                            onChange={(e) => setForm({ ...form, model: e.target.value })}
+                            className="font-mono"
+                          />
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="shrink-0 gap-1.5 rounded-lg"
+                            onClick={() => void testEngine()}
+                            disabled={formTesting || !form.baseUrl.trim()}
+                          >
+                            {formTesting ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="size-3.5" />
+                            )}
+                            <span className="hidden sm:inline">{formTesting ? "Testing…" : "Test"}</span>
+                          </Button>
+                        </div>
+                        <datalist id="engine-model-options">
+                          {formModels.map((m) => (
+                            <option key={m} value={m} />
+                          ))}
+                        </datalist>
+                        {formModels.length > 0 && (
+                          <p className="text-[11px] text-muted-foreground">
+                            {formModels.length} models found — start typing to filter, or enter any name
+                            manually.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    {formTest && (
+                      <p className={cn("text-xs", formTest.ok ? "text-primary" : "text-destructive")}>
+                        {formTest.message}
+                      </p>
                     )}
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        onClick={() => void saveEngine(false)}
+                        disabled={formSaving}
+                        className="gap-2 rounded-lg"
+                      >
+                        {formSaving && <Loader2 className="size-3.5 animate-spin" />}
+                        {editing === "new" ? "Save engine" : "Save changes"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void saveEngine(true)}
+                        disabled={formSaving}
+                        className="gap-2 rounded-lg"
+                      >
+                        <CheckCircle2 className="size-3.5" /> Save & use
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={closeEditor} disabled={formSaving} className="rounded-lg">
+                        Cancel
+                      </Button>
+                    </div>
                   </div>
-                </div>
-                <div className="flex gap-2">
-                  <Button size="sm" variant="outline" onClick={() => void saveOpenAi(false)} disabled={testing || !baseUrl.trim()} className="gap-2 rounded-lg">
-                    {testing ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />}
-                    Test connection
-                  </Button>
-                  <Button size="sm" onClick={() => void saveOpenAi(true)} disabled={testing || !baseUrl.trim()} className="gap-2 rounded-lg">
-                    Use this endpoint
-                  </Button>
-                </div>
+                )}
+
                 <p className="text-xs text-muted-foreground">
-                  Works with OpenAI, OpenRouter, Groq, Together, Ollama, LM Studio, llama.cpp server, vLLM — anything
-                  speaking the OpenAI chat format. Skills and web search keep working through the tool protocol.
+                  Works with OpenAI, OpenRouter, Groq, Together, Ollama, LM Studio, llama.cpp server, vLLM —
+                  anything speaking the OpenAI chat format. Save as many engines as you like and switch
+                  between them anytime — images attached in Chat go straight to vision-capable models.
                 </p>
               </div>
             )}

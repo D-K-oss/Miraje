@@ -1,15 +1,18 @@
 import { NextRequest } from "next/server";
+import fsp from "node:fs/promises";
 import { db } from "@/lib/db";
 import {
   MODEL_CONFIGS,
   DEFAULT_MODEL,
   buildSystemPrompt,
   type LlmMessage,
+  type LlmContentPart,
   type WebSearchResult,
 } from "@/lib/miraje/server";
 import {
   llmCompleteUnified,
   llmStreamUnified,
+  getProviderSettings,
   type StreamHandlers,
   type StreamResult,
 } from "@/lib/miraje/providers";
@@ -291,7 +294,40 @@ export async function POST(req: NextRequest) {
 
         // Files attached to this very message: full text (or vision
         // description) goes into the prompt with [An] citation labels.
+        // Images additionally travel as REAL image parts on the user message
+        // (below) whenever the active engine can accept them — the model sees
+        // the actual pixels, not just a second-hand description.
+        const providerCfg = await getProviderSettings();
+        const visionCapable = providerCfg.mode === "openai";
+        const imageParts: LlmContentPart[] = [];
+        let imageBudget = 8 * 1024 * 1024; // base64 chars (~6 MB of raw images)
+        let imagesSkipped = 0;
+        if (visionCapable) {
+          for (const a of attRows) {
+            if (a.kind !== "image" || !a.path) continue;
+            try {
+              const b64 = (await fsp.readFile(a.path)).toString("base64");
+              if (b64.length > imageBudget) {
+                imagesSkipped++;
+                continue;
+              }
+              imageBudget -= b64.length;
+              imageParts.push({
+                type: "image_url",
+                image_url: { url: `data:${a.mime || "image/png"};base64,${b64}` },
+              });
+            } catch {
+              /* unreadable file — the text description still applies */
+            }
+          }
+        }
         let attachmentContext = "";
+        if (imagesSkipped > 0) {
+          push("status", {
+            phase: "thinking",
+            detail: `${imagesSkipped} image${imagesSkipped > 1 ? "s" : ""} too large to attach — using descriptions`,
+          });
+        }
         if (attRows.length) {
           const parts: string[] = [];
           let budget = 50_000;
@@ -299,6 +335,7 @@ export async function POST(req: NextRequest) {
             const a = attRows[i];
             const ref = `A${i + 1}`;
             let body = (a.text ?? "").trim();
+            const attached = imageParts.length > 0 && a.kind === "image";
             if (!body && a.kind === "image" && a.path) {
               body = await describeImage(a.path, a.mime).catch(() => "");
               if (body) void db.attachment.update({ where: { id: a.id }, data: { text: body } });
@@ -306,7 +343,7 @@ export async function POST(req: NextRequest) {
             collectedSources.push({
               title: a.name,
               url: a.kind === "image" ? `/api/attachments/${a.id}/file` : "",
-              snippet: body.slice(0, 180) || "(no readable text)",
+              snippet: body.slice(0, 180) || "(image)",
               host: "",
               date: "",
               kind: "attachment",
@@ -314,12 +351,21 @@ export async function POST(req: NextRequest) {
             });
             const capped = body.slice(0, Math.min(10_000, Math.max(0, budget)));
             budget -= capped.length;
-            parts.push(
-              capped
-                ? `[${ref}] ${a.name} (${a.kind}):
+            if (attached) {
+              parts.push(
+                capped
+                  ? `[${ref}] ${a.name} (image — the actual image is attached to this message; below is an auxiliary description):
 ${capped}`
-                : `[${ref}] ${a.name} (${a.kind}) — saved to the workspace, but no readable text could be extracted from it.`
-            );
+                  : `[${ref}] ${a.name} (image — the actual image is attached to this message)`
+              );
+            } else {
+              parts.push(
+                capped
+                  ? `[${ref}] ${a.name} (${a.kind}):
+${capped}`
+                  : `[${ref}] ${a.name} (${a.kind}) — saved to the workspace, but no readable text could be extracted from it.`
+              );
+            }
           }
           attachmentContext =
             "Files the user attached to this message (cite inline as [A1], [A2], … when you use them):\n\n" +
@@ -346,9 +392,15 @@ ${capped}`
         if (regenerate) {
           while (history.length && history[history.length - 1].role === "assistant") history.pop();
         } else {
+          const finalText =
+            content || "(the user sent only file attachments — they are listed in the attached-file context above)";
           history.push({
             role: "user",
-            content: content || "(the user sent only file attachments — they are listed in the attached-file context above)",
+            // Multimodal: the images ride ON the user message itself so any
+            // vision-capable model sees the actual pixels.
+            content: imageParts.length
+              ? [{ type: "text", text: finalText }, ...imageParts]
+              : finalText,
           });
         }
 
@@ -373,7 +425,11 @@ ${capped}`
             : []),
           ...(skillContext ? [{ role: "system" as const, content: skillContext }] : []),
           { role: "system" as const, content: toolsPrompt },
-          ...history.slice(-cfg.maxHistory),
+          // Keep the newest turn (it may carry the images) even when the
+          // history is longer than the profile's window.
+          ...(history.length > cfg.maxHistory
+            ? [...history.slice(-(cfg.maxHistory - 1)), history[history.length - 1]]
+            : history),
         ];
 
         /* ------------------------- agent loop ------------------------- */
