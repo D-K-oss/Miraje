@@ -20,6 +20,7 @@ import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
+import { setGithubChatContext } from "@/lib/miraje/github";
 import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
@@ -86,6 +87,41 @@ function looksLikeGiveUp(reply: string, userTask: string): boolean {
    so raw tool JSON never reaches the user's screen. */
 const TOOL_FENCE_MARK = "```tool";
 const FENCE_HOLD_BACK = 8; // chars withheld until they are provably not the marker
+
+/* ------------------------------------------------------------------ */
+/* Process trace — everything the agent did on the way to the answer  */
+/* (phases, tool calls, thinking). Persisted on the assistant message */
+/* so the "Process" panel survives chat switches and page reloads.    */
+/* ------------------------------------------------------------------ */
+
+export interface TracePhase {
+  phase: string;
+  detail?: string;
+  at: number;
+}
+
+export interface TraceTool {
+  id: string;
+  name: string;
+  detail?: string;
+  ok?: boolean;
+  summary?: string;
+  at: number;
+}
+
+export interface AgentTrace {
+  startedAt: number;
+  durationMs: number;
+  rounds: number;
+  stopped: boolean;
+  phases: TracePhase[];
+  tools: TraceTool[];
+  reasoning: string;
+}
+
+const TRACE_PHASE_CAP = 240;
+const TRACE_TOOL_CAP = 120;
+const TRACE_REASONING_CAP = 24_000;
 
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
@@ -154,6 +190,43 @@ export async function POST(req: NextRequest) {
 
       type SourceRef = WebSearchResult & { kind?: "web" | "doc" | "attachment"; ref?: string };
       const collectedSources: SourceRef[] = [];
+
+      // GitHub activity rows link back to the chat that triggered them.
+      setGithubChatContext(sessionId);
+
+      // ---- process trace (persisted with the assistant message) ----
+      const runStartedAt = Date.now();
+      const tracePhases: TracePhase[] = [];
+      const traceTools: TraceTool[] = [];
+      let reasoningAccum = "";
+      const notePhase = (phase: string, detail?: string) => {
+        if (tracePhases.length < TRACE_PHASE_CAP) {
+          tracePhases.push({ phase, detail: detail || undefined, at: Date.now() });
+        }
+      };
+      const noteToolStart = (id: string, name: string, args: unknown) => {
+        let detail = "";
+        try {
+          detail = JSON.stringify(args ?? {}).slice(0, 140);
+        } catch {
+          detail = "";
+        }
+        if (traceTools.length < TRACE_TOOL_CAP) {
+          traceTools.push({ id, name, detail: detail || undefined, at: Date.now() });
+        }
+      };
+      const noteToolEnd = (id: string, ok: boolean, summary: string) => {
+        const t = traceTools.find((x) => x.id === id && x.ok === undefined);
+        if (t) {
+          t.ok = ok;
+          t.summary = summary.slice(0, 200);
+        }
+      };
+      /** status push that ALSO lands in the persisted trace */
+      const pushStatus = (payload: { phase: string; detail?: string; deep?: boolean }) => {
+        notePhase(payload.phase, payload.detail);
+        push("status", payload);
+      };
       const attachmentNames = attRows.map((a) => a.name).join(", ");
       const finalUserContent =
         content ??
@@ -194,7 +267,7 @@ export async function POST(req: NextRequest) {
         // Deep Search mode supersedes it with a multi-angle sweep.
         let searchContext = "";
         if (session.deepSearch && finalUserContent) {
-          push("status", { phase: "search", detail: finalUserContent.slice(0, 70), deep: true });
+          pushStatus({ phase: "search", detail: finalUserContent.slice(0, 70), deep: true });
           try {
             const angles = [
               finalUserContent,
@@ -205,7 +278,7 @@ export async function POST(req: NextRequest) {
             const deepResults: WebSearchResult[] = [];
             for (let a = 0; a < angles.length; a++) {
               if (deepResults.length >= 12) break;
-              push("status", { phase: "search", detail: `sweep ${a + 1}/${angles.length} — ${finalUserContent.slice(0, 50)}`, deep: true });
+              pushStatus({ phase: "search", detail: `sweep ${a + 1}/${angles.length} — ${finalUserContent.slice(0, 50)}`, deep: true });
               try {
                 const { results } = await searchWeb(angles[a], 5);
                 for (const r of results) {
@@ -219,7 +292,7 @@ export async function POST(req: NextRequest) {
               }
             }
             if (deepResults.length) {
-              push("status", { phase: "search", detail: `${deepResults.length} results found`, deep: true });
+              pushStatus({ phase: "search", detail: `${deepResults.length} results found`, deep: true });
               searchContext =
                 `Deep Search — multi-angle web results for the user's question (cite each as [n] when used):\n` +
                 deepResults.map((r, i) => `[${i + 1}] ${r.title} (${r.host})\n${r.snippet}`).join("\n\n");
@@ -230,17 +303,17 @@ export async function POST(req: NextRequest) {
                 results: deepResults.map((r, i) => ({ ...r, kind: "web", ref: String(i + 1) })),
               });
             } else {
-              push("status", { phase: "search-failed", detail: "no results" });
+              pushStatus({ phase: "search-failed", detail: "no results" });
             }
           } catch {
-            push("status", { phase: "search-failed" });
+            pushStatus({ phase: "search-failed" });
           }
         } else if (session.webSearch && finalUserContent) {
-          push("status", { phase: "search", detail: finalUserContent.slice(0, 70) });
+          pushStatus({ phase: "search", detail: finalUserContent.slice(0, 70) });
           try {
             const { results, engine } = await searchWeb(finalUserContent, 6);
             if (results.length) {
-              push("status", { phase: "search", detail: `${results.length} results via ${engine}` });
+              pushStatus({ phase: "search", detail: `${results.length} results via ${engine}` });
               searchContext =
                 `Web search results (${engine}) for the user's question (cite naturally as [n] when used):\n` +
                 results
@@ -249,10 +322,10 @@ export async function POST(req: NextRequest) {
               results.forEach((r, i) => collectedSources.push({ ...r, kind: "web", ref: String(i + 1) }));
               push("sources", { results: results.map((r, i) => ({ ...r, kind: "web", ref: String(i + 1) })) });
             } else {
-              push("status", { phase: "search-failed", detail: "no results" });
+              pushStatus({ phase: "search-failed", detail: "no results" });
             }
           } catch {
-            push("status", { phase: "search-failed" });
+            pushStatus({ phase: "search-failed" });
           }
         }
 
@@ -323,7 +396,7 @@ export async function POST(req: NextRequest) {
         }
         let attachmentContext = "";
         if (imagesSkipped > 0) {
-          push("status", {
+          pushStatus({
             phase: "thinking",
             detail: `${imagesSkipped} image${imagesSkipped > 1 ? "s" : ""} too large to attach — using descriptions`,
           });
@@ -377,7 +450,7 @@ ${capped}`
         // full instructions — so the RIGHT skill is used, not a guessed one.
         let skillContext = "";
         if (toolsEnabled && finalUserContent) {
-          push("status", { phase: "skills", detail: "matching workspace skills" });
+          pushStatus({ phase: "skills", detail: "matching workspace skills" });
           try {
             skillContext = await buildAutoSkillContext(finalUserContent);
           } catch {
@@ -504,7 +577,10 @@ ${capped}`
               sent = safe;
             }
           };
-          const onReasoning = (d: string) => push("thinking", { text: d });
+          const onReasoning = (d: string) => {
+            if (reasoningAccum.length < TRACE_REASONING_CAP) reasoningAccum += d;
+            push("thinking", { text: d });
+          };
 
           try {
             const res = await streamResilient(
@@ -534,7 +610,7 @@ ${capped}`
             stoppedByUser = true;
             break;
           }
-          push("status", {
+          pushStatus({
             phase: "thinking",
             detail: roundsUsed > 0 ? `step ${roundsUsed + 1}` : undefined,
           });
@@ -557,7 +633,7 @@ ${capped}`
                   `The provider failed to answer (${err instanceof Error ? err.message.slice(0, 200) : "unknown error"}). ` +
                   `If you already have enough information, write your final answer NOW from what you have; otherwise try a simpler approach.`,
               });
-              push("status", { phase: "thinking", detail: "provider hiccup — retrying" });
+              pushStatus({ phase: "thinking", detail: "provider hiccup — retrying" });
               continue;
             }
             throw err;
@@ -575,7 +651,7 @@ ${capped}`
                 `You have reached the tool-round limit (${roundLimit}) for this task. Stop calling tools and write your final answer now: ` +
                 `report what was completed, and clearly list anything that remains unfinished. No tool blocks.`,
             });
-            push("status", { phase: "thinking", detail: "wrapping up" });
+            pushStatus({ phase: "thinking", detail: "wrapping up" });
             const wrap = await streamRound();
             if (wrap.stopped) {
               stoppedByUser = true;
@@ -612,6 +688,7 @@ ${capped}`
                   const url = urls[0];
                   const toolName = KNOWN_FILE_EXT_RE.test(url.split("?")[0]) ? "download_file" : "webfetch";
                   push("tool", { id: "auto", name: `${toolName} (auto-rescue)`, args: { url } });
+                  noteToolStart("auto", `${toolName} (auto-rescue)`, { url });
                   let outcome: ToolOutcome;
                   try {
                     outcome = await runToolCall({ name: toolName, args: { url }, raw: "" });
@@ -621,6 +698,7 @@ ${capped}`
                   roundsUsed++;
                   usedTools = roundsUsed;
                   consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
+                  noteToolEnd("auto", outcome.ok, outcome.summary);
                   push("tool_result", { id: "auto", ok: outcome.ok, summary: outcome.summary, source: toolName });
                   llmMessages.push({
                     role: "user",
@@ -629,7 +707,7 @@ ${capped}`
                       `Answer the user in Markdown based on this result — no tool block unless another call is truly necessary.`,
                   });
                   pushReplace(""); // the refusal text is noise — clear the bubble
-                  push("status", { phase: "thinking", detail: "rescue done — retrying" });
+                  pushStatus({ phase: "thinking", detail: "rescue done — retrying" });
                   continue;
                 }
               }
@@ -643,7 +721,7 @@ ${capped}`
                   `Use the right tool NOW and complete the user's request.`,
               });
               pushReplace(""); // the refusal text is noise — clear the bubble
-              push("status", { phase: "thinking", detail: "correcting course" });
+              pushStatus({ phase: "thinking", detail: "correcting course" });
               continue;
             }
             finalAnswer = clean || reply;
@@ -653,6 +731,7 @@ ${capped}`
           const call: ToolCall = calls[0];
 
           push("tool", { id: `${roundsUsed}`, name: call.name, args: call.args });
+          noteToolStart(`${roundsUsed}`, call.name, call.args);
           llmMessages.push({ role: "assistant", content: reply });
 
           let outcome: ToolOutcome;
@@ -668,6 +747,7 @@ ${capped}`
           roundsUsed++;
           usedTools = roundsUsed;
           consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
+          noteToolEnd(`${roundsUsed - 1}`, outcome.ok, outcome.summary);
           if (outcome.sources?.length) {
             collectedSources.push(
               ...outcome.sources
@@ -692,7 +772,7 @@ ${capped}`
               `If the result is an error, fix the cause and retry rather than giving up (rounds used: ${roundsUsed}/${effort.value === "infinite" ? "∞" : roundLimit}).` +
               (consecutiveFailures >= 2 ? `\n\n${STUCK_NUDGE}` : ""),
           });
-          push("status", { phase: "thinking", detail: `step ${roundsUsed + 1}` });
+          pushStatus({ phase: "thinking", detail: `step ${roundsUsed + 1}` });
         }
 
         if (isChatStopRequested(sessionId)) stoppedByUser = true;
@@ -707,6 +787,20 @@ ${capped}`
 
         if (!finalAnswer) finalAnswer = "I could not produce a final answer — please try again.";
 
+        // The full process trace rides WITH the persisted answer, so the
+        // thinking box / tool steps / search phases survive chat switches,
+        // reloads and come back with the message forever.
+        const trace: AgentTrace = {
+          startedAt: runStartedAt,
+          durationMs: Date.now() - runStartedAt,
+          rounds: roundsUsed,
+          stopped: stoppedByUser,
+          phases: tracePhases,
+          tools: traceTools,
+          reasoning: reasoningAccum.slice(0, TRACE_REASONING_CAP),
+        };
+        const traceJson = JSON.stringify(trace);
+
         const saved = await db.message.create({
           data: {
             sessionId,
@@ -714,6 +808,7 @@ ${capped}`
             content: finalAnswer,
             model: profile,
             sources: JSON.stringify(collectedSources.slice(0, 40)),
+            trace: traceJson,
           },
         });
 
@@ -729,6 +824,7 @@ ${capped}`
           model: profile,
           toolsUsed: usedTools,
           sources: collectedSources.slice(0, 40),
+          trace: traceJson,
         });
 
         // Passive learning (fire-and-forget, never blocks the response).

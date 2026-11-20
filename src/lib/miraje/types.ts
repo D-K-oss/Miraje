@@ -7,6 +7,7 @@ export type ViewId =
   | "chat"
   | "research"
   | "documents"
+  | "github"
   | "notes"
   | "tasks"
   | "calendar"
@@ -260,8 +261,48 @@ export interface ChatMessage {
   content: string;
   model: string;
   sources?: string; // JSON string of SourceRef[] (assistant messages)
+  /** JSON string of AgentTrace — the full process behind the answer */
+  trace?: string;
   attachments?: AttachmentMeta[]; // user messages
   createdAt: string;
+}
+
+/* ---- Agent process trace (persisted with assistant messages) ---- */
+
+export interface TracePhase {
+  phase: string;
+  detail?: string;
+  at: number;
+}
+
+export interface TraceTool {
+  id: string;
+  name: string;
+  detail?: string;
+  ok?: boolean;
+  summary?: string;
+  at: number;
+}
+
+export interface AgentTrace {
+  startedAt: number;
+  durationMs: number;
+  rounds: number;
+  stopped: boolean;
+  phases: TracePhase[];
+  tools: TraceTool[];
+  reasoning: string;
+}
+
+export function parseTrace(json?: string): AgentTrace | null {
+  if (!json) return null;
+  try {
+    const t = JSON.parse(json) as AgentTrace;
+    if (!t || typeof t !== "object" || !Array.isArray(t.phases) || !Array.isArray(t.tools)) return null;
+    return { ...t, reasoning: t.reasoning ?? "", rounds: t.rounds ?? 0, durationMs: t.durationMs ?? 0 };
+  } catch {
+    return null;
+  }
 }
 
 export interface DocumentItem {
@@ -444,6 +485,107 @@ export interface PromptItem {
   content: string;
   category: string;
   createdAt: string;
+}
+
+/* ---- GitHub ---- */
+
+export interface GithubAccountInfo {
+  id: string;
+  login: string;
+  name: string;
+  email: string;
+  avatarUrl: string;
+  htmlUrl: string;
+  plan: string;
+  createdAt: string;
+}
+
+export interface GithubRepoItem {
+  id: string;
+  owner: string;
+  name: string;
+  fullName: string;
+  private: boolean;
+  fork: boolean;
+  role: string;
+  description: string;
+  htmlUrl: string;
+  defaultBranch: string;
+  pushedAt: string;
+  lastSyncedAt: string;
+  activityCount: number;
+  openTasks: number;
+}
+
+export interface GithubActivityItem {
+  id: string;
+  repoId: string;
+  kind: string; // commit | branch | pull_request | merge | fork | changelog | review | sync
+  title: string;
+  detail: string;
+  status: "pending" | "running" | "done" | "failed" | string;
+  refUrl: string;
+  payload: string;
+  sessionId: string;
+  createdAt: string;
+}
+
+export interface GithubBranch {
+  name: string;
+  protected: boolean;
+}
+
+export interface GithubTreeEntry {
+  name: string;
+  path: string;
+  type: "file" | "dir";
+  size: number;
+}
+
+export interface GithubCommit {
+  sha: string;
+  message: string;
+  author: string;
+  date: string;
+  url: string;
+}
+
+export interface GithubPullRequest {
+  number: number;
+  title: string;
+  state: "open" | "closed" | string;
+  user: string;
+  head: string;
+  base: string;
+  url: string;
+  createdAt: string;
+  draft: boolean;
+  merged: boolean;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  checks?: GithubCheckStatus[];
+}
+
+export interface GithubCheckStatus {
+  name: string;
+  status: "queued" | "in_progress" | "success" | "failure" | "neutral" | string;
+  conclusion: string | null;
+}
+
+export interface GithubStatusResponse {
+  connected: boolean;
+  account: GithubAccountInfo | null;
+  repos: GithubRepoItem[];
+  recentActivity: GithubActivityItem[];
+}
+
+export interface GithubRepoDetail {
+  repo: GithubRepoItem;
+  activity: GithubActivityItem[];
+  branches: GithubBranch[];
+  commits: GithubCommit[];
+  pulls: GithubPullRequest[];
 }
 
 export interface AppStats {

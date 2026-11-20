@@ -1,0 +1,1058 @@
+"use client";
+
+/**
+ * Miraje — GitHub section (under Documents).
+ *
+ * Connect the GitHub account (Personal Access Token — GitHub removed password
+ * auth in 2021 and has no Google sign-in, so a PAT is the only real path for
+ * self-hosted tools). Once connected the AI manages the repositories (owned +
+ * collaborator): code, commits, branches, PRs, merges, forks, changelogs —
+ * and everything it did is shown here per repository with status, links and
+ * per-repo task lists.
+ */
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+import {
+  ArrowLeft,
+  BookText,
+  GitBranch,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  FileText,
+  Folder,
+  GitCommitHorizontal,
+  GitFork,
+  GitPullRequest,
+  Github,
+  Loader2,
+  MessageSquare,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+  XCircle,
+} from "lucide-react";
+
+import { apiGet, apiSend, relativeTime } from "@/lib/miraje/api";
+import { useMiraje } from "@/lib/miraje/store";
+import type {
+  GithubAccountInfo,
+  GithubActivityItem,
+  GithubBranch,
+  GithubCommit,
+  GithubPullRequest,
+  GithubRepoDetail,
+  GithubRepoItem,
+  GithubStatusResponse,
+  GithubTreeEntry,
+  TaskItem,
+} from "@/lib/miraje/types";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { cn } from "@/lib/utils";
+
+/* ------------------------------- helpers -------------------------------- */
+
+function KindIcon({ kind }: { kind: string }) {
+  const cls = "size-3.5 shrink-0";
+  switch (kind) {
+    case "commit":
+      return <GitCommitHorizontal className={cls} />;
+    case "branch":
+      return <GitBranch className={cls} />;
+    case "pull_request":
+      return <GitPullRequest className={cls} />;
+    case "merge":
+      return <GitPullRequest className={cls} />;
+    case "fork":
+      return <GitFork className={cls} />;
+    case "changelog":
+      return <BookText className={cls} />;
+    default:
+      return <Github className={cls} />;
+  }
+}
+
+function StatusBadge({ status }: { status: string }) {
+  if (status === "done")
+    return (
+      <Badge className="gap-1 border-emerald-500/30 bg-emerald-500/10 font-normal text-emerald-600 dark:text-emerald-400">
+        <Check className="size-2.5" /> done
+      </Badge>
+    );
+  if (status === "failed")
+    return <Badge className="gap-1 border-destructive/30 bg-destructive/10 font-normal text-destructive">failed</Badge>;
+  if (status === "running" || status === "pending")
+    return (
+      <Badge variant="outline" className="gap-1 font-normal text-amber-600 dark:text-amber-400">
+        <Loader2 className="size-2.5 animate-spin" /> {status}
+      </Badge>
+    );
+  return <Badge variant="outline" className="font-normal text-muted-foreground">{status}</Badge>;
+}
+
+function CheckDot({ status, conclusion }: { status: string; conclusion: string | null }) {
+  const ok = conclusion === "success" || conclusion === "skipped";
+  const bad = conclusion === "failure" || conclusion === "cancelled" || conclusion === "timed_out";
+  const running = status === "in_progress" || status === "queued";
+  if (ok) return <CheckCircle2 className="size-3.5 shrink-0 text-emerald-500" />;
+  if (bad) return <XCircle className="size-3.5 shrink-0 text-destructive" />;
+  if (running) return <Loader2 className="size-3.5 shrink-0 animate-spin text-amber-500" />;
+  return <Clock className="size-3.5 shrink-0 text-muted-foreground" />;
+}
+
+/* ---------------------------- connect screen ---------------------------- */
+
+function ConnectCard({ onConnected }: { onConnected: () => void }) {
+  const [token, setToken] = useState("");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const connect = async () => {
+    if (!token.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/github/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: token.trim(), name: name.trim(), email: email.trim() }),
+      });
+      const data = (await res.json().catch(() => null)) as { error?: string; repos?: number } | null;
+      if (!res.ok) throw new Error(data?.error ?? `Connection failed (${res.status})`);
+      toast.success(`GitHub connected — ${data?.repos ?? 0} repositories synced`);
+      onConnected();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Connection failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto flex w-full max-w-xl flex-col gap-5 px-4 py-10 sm:py-16">
+      <div className="flex flex-col items-center gap-3 text-center">
+        <div className="flex size-14 items-center justify-center rounded-2xl border border-border bg-card shadow-xs">
+          <Github className="size-7" />
+        </div>
+        <div>
+          <h1 className="text-lg font-medium tracking-tight">Connect your GitHub account</h1>
+          <p className="mx-auto mt-1 max-w-md text-sm text-muted-foreground">
+            Miraje then manages your repositories itself — coding, commits, branches, pull
+            requests, merges, forks and changelogs — including every repository the account
+            is a collaborator on.
+          </p>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-border bg-card p-5 shadow-xs">
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <label htmlFor="gh-token" className="text-xs font-medium text-muted-foreground">
+              Personal Access Token
+            </label>
+            <Input
+              id="gh-token"
+              type="password"
+              autoComplete="off"
+              placeholder="ghp_… or github_pat_…"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && void connect()}
+            />
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              GitHub removed account <em>password</em> login for API access in August 2021 and
+              offers no Google sign-in for external tools — a token is the secure one-click
+              path. Create one at{" "}
+              <a
+                href="https://github.com/settings/tokens?type=beta"
+                target="_blank"
+                rel="noreferrer"
+                className="text-primary underline underline-offset-2"
+              >
+                github.com/settings/tokens
+              </a>{" "}
+              with <span className="font-mono">repo</span> access (Contents + Pull requests,
+              read &amp; write).
+            </p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label htmlFor="gh-name" className="text-xs font-medium text-muted-foreground">
+                Display name <span className="opacity-60">(optional)</span>
+              </label>
+              <Input id="gh-name" placeholder="e.g. Alex" value={name} onChange={(e) => setName(e.target.value)} />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="gh-email" className="text-xs font-medium text-muted-foreground">
+                Commit email <span className="opacity-60">(optional)</span>
+              </label>
+              <Input id="gh-email" type="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+            </div>
+          </div>
+          {error && (
+            <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {error}
+            </p>
+          )}
+          <Button onClick={() => void connect()} disabled={busy || !token.trim()} className="w-full rounded-lg">
+            {busy ? <Loader2 className="size-4 animate-spin" /> : <Github className="size-4" />}
+            {busy ? "Verifying & syncing repositories…" : "Connect GitHub"}
+          </Button>
+          <p className="text-center text-[11px] text-muted-foreground">
+            The token is stored locally on your machine and is only ever sent to api.github.com.
+          </p>
+        </div>
+      </div>
+
+      <div className="grid gap-2 text-xs text-muted-foreground sm:grid-cols-2">
+        {[
+          "Full repository management: push, commit, PR, merge, fork",
+          "Owned repos and everything you collaborate on",
+          "Changelog generation from real commit history",
+          "CI verifications shown per pull request",
+        ].map((t) => (
+          <p key={t} className="flex items-start gap-2 rounded-lg border border-border/70 bg-card/50 px-3 py-2">
+            <Check className="mt-0.5 size-3.5 shrink-0 text-primary" />
+            {t}
+          </p>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------ repo detail ----------------------------- */
+
+function FileBrowser({ repoId, defaultBranch, branches }: { repoId: string; defaultBranch: string; branches: GithubBranch[] }) {
+  const [branch, setBranch] = useState(defaultBranch);
+  const [path, setPath] = useState("");
+  const [entries, setEntries] = useState<GithubTreeEntry[] | null>(null);
+  const [file, setFile] = useState<{ path: string; content: string; truncated: boolean } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Fetch a directory listing. State updates happen after the await, so the
+  // effect below never triggers synchronous setState (React Compiler lint).
+  const load = useCallback(
+    async (b: string, p: string) => {
+      try {
+        const res = await apiGet<{ entries: GithubTreeEntry[] }>(
+          `/api/github/repos/${repoId}/browse?branch=${encodeURIComponent(b)}&path=${encodeURIComponent(p)}`
+        );
+        setEntries(res.entries);
+        setFile(null);
+        setError(null);
+      } catch (err) {
+        setEntries([]);
+        setError(err instanceof Error ? err.message : "Could not browse the repository");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [repoId]
+  );
+
+  useEffect(() => {
+    void load(branch, "");
+  }, [branch, load]);
+
+  const changeBranch = (b: string) => {
+    setLoading(true);
+    setPath("");
+    setBranch(b);
+  };
+
+  const openEntry = (e: GithubTreeEntry) => {
+    if (e.type === "dir") {
+      setLoading(true);
+      setPath(e.path);
+      void load(branch, e.path);
+    } else {
+      setLoading(true);
+      setError(null);
+      void (async () => {
+        try {
+          const res = await apiGet<{ file: { path: string; content: string; truncated: boolean } }>(
+            `/api/github/repos/${repoId}/browse?branch=${encodeURIComponent(branch)}&path=${encodeURIComponent(e.path)}&file=1`
+          );
+          setFile(res.file);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : "Could not read the file");
+        } finally {
+          setLoading(false);
+        }
+      })();
+    }
+  };
+
+  const crumbs = path ? path.split("/") : [];
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Select value={branch} onValueChange={changeBranch}>
+          <SelectTrigger size="sm" aria-label="Branch" className="h-8 w-44 rounded-lg border-border/70 text-xs">
+            <GitBranch className="size-3.5 text-muted-foreground" />
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {(branches.length ? branches.map((b) => b.name) : [defaultBranch]).slice(0, 100).map((b) => (
+              <SelectItem key={b} value={b} className="text-xs font-mono">
+                {b}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto text-xs text-muted-foreground">
+          <button
+            type="button"
+            onClick={() => {
+              setPath("");
+              void load(branch, "");
+            }}
+            className="shrink-0 rounded px-1 py-0.5 font-mono hover:bg-accent hover:text-foreground"
+          >
+            {defaultBranch}
+          </button>
+          {crumbs.map((c, i) => (
+            <span key={`${c}-${i}`} className="flex shrink-0 items-center gap-1">
+              <ChevronRight className="size-3 opacity-50" />
+              <button
+                type="button"
+                onClick={() => {
+                  const p = crumbs.slice(0, i + 1).join("/");
+                  setPath(p);
+                  void load(branch, p);
+                }}
+                className="rounded px-1 py-0.5 font-mono hover:bg-accent hover:text-foreground"
+              >
+                {c}
+              </button>
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {loading && (
+        <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+          <Loader2 className="size-4 animate-spin" /> Loading…
+        </div>
+      )}
+      {error && !loading && (
+        <p className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p>
+      )}
+
+      {file ? (
+        <div className="overflow-hidden rounded-xl border border-border bg-card">
+          <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5">
+            <FileText className="size-3.5 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate font-mono text-xs">{file.path}</span>
+            {file.truncated && (
+              <Badge variant="outline" className="font-normal text-amber-600 dark:text-amber-400">
+                truncated
+              </Badge>
+            )}
+            <Button variant="ghost" size="icon" aria-label="Close file" onClick={() => setFile(null)} className="size-7 rounded-md">
+              <X className="size-3.5" />
+            </Button>
+          </div>
+          <ScrollArea className="max-h-[60vh]">
+            <pre className="whitespace-pre p-3 font-mono text-[11px] leading-relaxed">{file.content}</pre>
+          </ScrollArea>
+        </div>
+      ) : (
+        !loading &&
+        entries && (
+          <div className="overflow-hidden rounded-xl border border-border bg-card">
+            {entries.length === 0 ? (
+              <p className="px-4 py-8 text-center text-sm text-muted-foreground">Empty directory.</p>
+            ) : (
+              <ul className="max-h-[60vh] divide-y divide-border/60 overflow-y-auto">
+                {entries.map((e) => (
+                  <li key={e.path}>
+                    <button
+                      type="button"
+                      onClick={() => openEntry(e)}
+                      className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-sm transition-colors hover:bg-accent/50"
+                    >
+                      {e.type === "dir" ? (
+                        <Folder className="size-4 shrink-0 text-primary/70" />
+                      ) : (
+                        <FileText className="size-4 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="min-w-0 flex-1 truncate font-mono text-[13px]">{e.name}</span>
+                      {e.type === "file" && e.size > 0 && (
+                        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                          {e.size > 1024 ? `${Math.ceil(e.size / 1024)} KB` : `${e.size} B`}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )
+      )}
+    </div>
+  );
+}
+
+function RepoTasks({ list }: { list: string }) {
+  const [tasks, setTasks] = useState<TaskItem[] | null>(null);
+  const [title, setTitle] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    apiGet<TaskItem[]>("/api/tasks")
+      .then((all) => {
+        if (!cancelled) setTasks(all.filter((t) => t.list === list));
+      })
+      .catch(() => {
+        if (!cancelled) setTasks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [list]);
+
+  const add = async () => {
+    const t = title.trim();
+    if (!t) return;
+    setTitle("");
+    try {
+      const created = await apiSend<TaskItem>("/api/tasks", "POST", { title: t, list });
+      setTasks((prev) => [created, ...(prev ?? [])]);
+    } catch {
+      toast.error("Could not add the task");
+    }
+  };
+
+  const toggle = async (t: TaskItem) => {
+    try {
+      const updated = await apiSend<TaskItem>(`/api/tasks/${t.id}`, "PATCH", { done: !t.done });
+      setTasks((prev) => (prev ?? []).map((x) => (x.id === t.id ? updated : x)));
+    } catch {
+      toast.error("Could not update the task");
+    }
+  };
+
+  const remove = async (t: TaskItem) => {
+    try {
+      await apiSend(`/api/tasks/${t.id}`, "DELETE");
+      setTasks((prev) => (prev ?? []).filter((x) => x.id !== t.id));
+    } catch {
+      toast.error("Could not delete the task");
+    }
+  };
+
+  const open = (tasks ?? []).filter((t) => !t.done);
+  const done = (tasks ?? []).filter((t) => t.done);
+
+  return (
+    <div className="space-y-4">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void add();
+        }}
+        className="flex gap-2"
+      >
+        <Input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="Add a task for the AI to do on this repository…"
+          aria-label="New repository task"
+          className="h-9 rounded-lg text-sm"
+        />
+        <Button type="submit" size="sm" variant="outline" disabled={!title.trim()} className="h-9 rounded-lg px-3">
+          <Plus className="size-4" /> Add
+        </Button>
+      </form>
+
+      {tasks === null ? (
+        <div className="space-y-2 py-2">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-10 animate-pulse rounded-lg bg-muted" />
+          ))}
+        </div>
+      ) : tasks.length === 0 ? (
+        <p className="py-6 text-center text-sm text-muted-foreground">
+          No tasks yet — add what needs to be done, then ask the AI in chat to work on them.
+        </p>
+      ) : (
+        <div className="space-y-4">
+          {open.length > 0 && (
+            <ul className="space-y-1.5">
+              {open.map((t) => (
+                <li key={t.id} className="flex items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2">
+                  <button
+                    type="button"
+                    onClick={() => void toggle(t)}
+                    aria-label={`Complete "${t.title}"`}
+                    className="size-4 shrink-0 rounded border border-border transition-colors hover:border-primary"
+                  />
+                  <span className="min-w-0 flex-1 truncate text-sm">{t.title}</span>
+                  <button
+                    type="button"
+                    onClick={() => void remove(t)}
+                    aria-label={`Delete "${t.title}"`}
+                    className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-destructive"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {done.length > 0 && (
+            <div>
+              <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                Completed
+              </p>
+              <ul className="space-y-1.5">
+                {done.map((t) => (
+                  <li key={t.id} className="flex items-center gap-2.5 rounded-lg border border-border/60 bg-card/50 px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => void toggle(t)}
+                      aria-label={`Reopen "${t.title}"`}
+                      className="flex size-4 shrink-0 items-center justify-center rounded border border-primary bg-primary text-primary-foreground"
+                    >
+                      <Check className="size-3" />
+                    </button>
+                    <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground line-through">{t.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => void remove(t)}
+                      aria-label={`Delete "${t.title}"`}
+                      className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-destructive"
+                    >
+                      <Trash2 className="size-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RepoDetail({
+  repoId,
+  onBack,
+  initial,
+}: {
+  repoId: string;
+  onBack: () => void;
+  initial: GithubRepoItem;
+}) {
+  const { setChatPrefill, openChat } = useMiraje();
+  const [data, setData] = useState<GithubRepoDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const res = await apiGet<GithubRepoDetail>(`/api/github/repos/${repoId}`);
+        if (alive) setData(res);
+      } catch (err) {
+        if (alive) setError(err instanceof Error ? err.message : "Could not load the repository");
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [repoId]);
+
+  const repo = data?.repo ?? initial;
+
+  const askAi = () => {
+    setChatPrefill(
+      `Work on the GitHub repository ${repo.fullName} (default branch: ${repo.defaultBranch}): `
+    );
+    openChat(null);
+  };
+
+  return (
+    <div className="mx-auto w-full max-w-4xl px-4 py-5 sm:px-6">
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <Button variant="ghost" size="sm" onClick={onBack} className="h-8 rounded-lg px-2 text-xs text-muted-foreground">
+          <ArrowLeft className="size-3.5" /> All repositories
+        </Button>
+        <div className="flex-1" />
+        <Button variant="outline" size="sm" onClick={askAi} className="h-8 rounded-lg text-xs">
+          <MessageSquare className="size-3.5" /> Ask AI to work on this
+        </Button>
+        <a href={repo.htmlUrl} target="_blank" rel="noreferrer">
+          <Button variant="outline" size="sm" className="h-8 rounded-lg text-xs">
+            <ExternalLink className="size-3.5" /> GitHub
+          </Button>
+        </a>
+      </div>
+
+      <div className="mb-4">
+        <h1 className="flex flex-wrap items-center gap-2 font-mono text-lg font-medium tracking-tight">
+          {repo.fullName}
+          {repo.private && <Badge variant="outline" className="font-normal text-amber-600 dark:text-amber-400">private</Badge>}
+          {repo.fork && (
+            <Badge variant="outline" className="gap-1 font-normal text-muted-foreground">
+              <GitFork className="size-2.5" /> fork
+            </Badge>
+          )}
+          <Badge variant="outline" className="font-normal text-muted-foreground">{repo.role}</Badge>
+        </h1>
+        {repo.description && <p className="mt-1 text-sm text-muted-foreground">{repo.description}</p>}
+      </div>
+
+      {error && (
+        <p className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
+      )}
+      {!data && !error && (
+        <div className="space-y-3 py-4">
+          <div className="h-24 animate-pulse rounded-xl bg-muted" />
+          <div className="h-24 animate-pulse rounded-xl bg-muted" />
+        </div>
+      )}
+
+      {data && (
+        <Tabs defaultValue="overview" className="gap-4">
+          <TabsList className="h-9 rounded-lg">
+            <TabsTrigger value="overview" className="rounded-md text-xs">Overview</TabsTrigger>
+            <TabsTrigger value="code" className="rounded-md text-xs">Code</TabsTrigger>
+            <TabsTrigger value="pulls" className="rounded-md text-xs">
+              Pull requests
+              {data.pulls.filter((p) => p.state === "open").length > 0 && (
+                <span className="ml-1.5 rounded-full bg-primary/15 px-1.5 text-[10px] font-medium text-primary">
+                  {data.pulls.filter((p) => p.state === "open").length}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="tasks" className="rounded-md text-xs">
+              Tasks
+              {repo.openTasks > 0 && (
+                <span className="ml-1.5 rounded-full bg-primary/15 px-1.5 text-[10px] font-medium text-primary">
+                  {repo.openTasks}
+                </span>
+              )}
+            </TabsTrigger>
+          </TabsList>
+
+          {/* Overview — what the AI worked on + recent commits */}
+          <TabsContent value="overview" className="space-y-5">
+            <section aria-label="AI activity">
+              <h2 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                AI activity
+              </h2>
+              {data.activity.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
+                  Nothing yet. Ask the AI in chat to code, commit, open a PR or update the
+                  changelog on this repository — everything it does shows up here.
+                </p>
+              ) : (
+                <ul className="max-h-96 space-y-1.5 overflow-y-auto pr-1">
+                  {data.activity.map((a) => (
+                    <li key={a.id} className="flex items-start gap-2.5 rounded-xl border border-border bg-card px-3.5 py-2.5">
+                      <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-secondary/70">
+                        <KindIcon kind={a.kind} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium">
+                          {a.refUrl ? (
+                            <a href={a.refUrl} target="_blank" rel="noreferrer" className="hover:text-primary hover:underline">
+                              {a.title}
+                            </a>
+                          ) : (
+                            a.title
+                          )}
+                        </p>
+                        <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                          <span className="capitalize">{a.kind.replace("_", " ")}</span>
+                          {a.detail && <span className="truncate">· {a.detail}</span>}
+                          <span>· {relativeTime(a.createdAt)}</span>
+                          {a.sessionId && (
+                            <button
+                              type="button"
+                              onClick={() => useMiraje.getState().openChat(a.sessionId)}
+                              className="text-primary hover:underline"
+                            >
+                              from chat
+                            </button>
+                          )}
+                        </p>
+                      </div>
+                      <StatusBadge status={a.status} />
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            <section aria-label="Recent commits">
+              <h2 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Recent commits
+              </h2>
+              {data.commits.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No commits found.</p>
+              ) : (
+                <ul className="max-h-80 space-y-1 overflow-y-auto pr-1">
+                  {data.commits.map((c: GithubCommit) => (
+                    <li key={c.sha} className="flex items-center gap-2.5 rounded-lg border border-border/70 bg-card/60 px-3 py-2">
+                      <GitCommitHorizontal className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate text-sm">{c.message}</span>
+                      <span className="hidden shrink-0 text-[11px] text-muted-foreground sm:inline">{c.author}</span>
+                      <a
+                        href={c.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="shrink-0 rounded bg-secondary/70 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
+                        title="Open commit on GitHub"
+                      >
+                        {c.sha.slice(0, 7)}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </TabsContent>
+
+          {/* Code — branch + file browser */}
+          <TabsContent value="code">
+            <FileBrowser repoId={repoId} defaultBranch={repo.defaultBranch} branches={data.branches} />
+          </TabsContent>
+
+          {/* Pull requests + verifications */}
+          <TabsContent value="pulls">
+            {data.pulls.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
+                No pull requests yet.
+              </p>
+            ) : (
+              <ul className="max-h-[60vh] space-y-1.5 overflow-y-auto pr-1">
+                {data.pulls.map((p) => (
+                  <li key={p.number} className="rounded-xl border border-border bg-card px-3.5 py-3">
+                    <div className="flex items-start gap-2.5">
+                      <GitPullRequest
+                        className={cn(
+                          "mt-0.5 size-4 shrink-0",
+                          p.state === "open" ? "text-emerald-500" : p.merged ? "text-violet-500" : "text-muted-foreground"
+                        )}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <a
+                          href={p.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="block truncate text-sm font-medium hover:text-primary hover:underline"
+                        >
+                          <span className="font-mono text-xs text-muted-foreground">#{p.number}</span> {p.title}
+                        </a>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          <span className="font-mono">{p.head}</span> → <span className="font-mono">{p.base}</span>
+                          {p.user && ` · by ${p.user}`} · {relativeTime(p.createdAt)}
+                          {p.draft && " · draft"}
+                          {p.merged && " · merged"}
+                        </p>
+                        {p.checks && p.checks.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                            {p.checks.map((c) => (
+                              <span
+                                key={c.name}
+                                title={`${c.name}: ${c.conclusion ?? c.status}`}
+                                className="inline-flex items-center gap-1 rounded-full border border-border bg-secondary/50 px-2 py-0.5 text-[11px] text-muted-foreground"
+                              >
+                                <CheckDot status={c.status} conclusion={c.conclusion} />
+                                {c.name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      {p.state === "open" && !p.merged && (
+                        <Badge className="border-emerald-500/30 bg-emerald-500/10 font-normal text-emerald-600 dark:text-emerald-400">
+                          open
+                        </Badge>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </TabsContent>
+
+          {/* Tasks — per repository (reuses the Tasks model) */}
+          <TabsContent value="tasks">
+            <RepoTasks list={`github:${repo.fullName}`} />
+          </TabsContent>
+        </Tabs>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------ main view ------------------------------- */
+
+export default function GithubView() {
+  const [status, setStatus] = useState<GithubStatusResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [query, setQuery] = useState("");
+  const [openRepoId, setOpenRepoId] = useState<string | null>(null);
+  const openRepoRef = useRef<string | null>(null);
+  openRepoRef.current = openRepoId;
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await apiGet<GithubStatusResponse>("/api/github");
+      setStatus(res);
+      // If the open repo vanished (disconnect), drop back to the list.
+      if (openRepoRef.current && !res.repos.some((r) => r.id === openRepoRef.current)) {
+        setOpenRepoId(null);
+      }
+    } catch {
+      /* keep the last known state */
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  // Keep activity fresh while the section is open (AI may be working in chat).
+  useEffect(() => {
+    if (!status?.connected) return;
+    const t = window.setInterval(() => void refresh(), 15_000);
+    return () => window.clearInterval(t);
+  }, [status?.connected, refresh]);
+
+  const sync = async () => {
+    setSyncing(true);
+    try {
+      const res = await apiSend<{ count: number }>("/api/github/sync", "POST");
+      toast.success(`${res.count} repositories in sync`);
+      await refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const disconnect = async () => {
+    if (!window.confirm("Disconnect the GitHub account? Repositories and activity records are removed from Miraje (nothing is deleted on GitHub).")) return;
+    try {
+      await apiSend("/api/github", "DELETE");
+      setOpenRepoId(null);
+      await refresh();
+      toast.success("GitHub disconnected");
+    } catch {
+      toast.error("Could not disconnect");
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
+        <Loader2 className="size-4 animate-spin" /> Loading GitHub…
+      </div>
+    );
+  }
+
+  if (!status?.connected) {
+    return <ConnectCard onConnected={() => void refresh()} />;
+  }
+
+  const account = status.account as GithubAccountInfo;
+
+  // Repo detail sub-page
+  if (openRepoId) {
+    const initial = status.repos.find((r) => r.id === openRepoId);
+    if (initial) {
+      return <RepoDetail key={openRepoId} repoId={openRepoId} initial={initial} onBack={() => setOpenRepoId(null)} />;
+    }
+  }
+
+  const q = query.trim().toLowerCase();
+  const repos = status.repos.filter(
+    (r) => !q || r.fullName.toLowerCase().includes(q) || r.description.toLowerCase().includes(q)
+  );
+  const totalActivity = status.repos.reduce((n, r) => n + r.activityCount, 0);
+
+  return (
+    <div className="mx-auto w-full max-w-4xl px-4 py-5 sm:px-6">
+      {/* Account header */}
+      <div className="mb-5 flex flex-wrap items-center gap-3">
+        {account.avatarUrl ? (
+          <img src={account.avatarUrl} alt={account.login} className="size-11 rounded-full border border-border bg-card" />
+        ) : (
+          <div className="flex size-11 items-center justify-center rounded-full border border-border bg-card">
+            <Github className="size-5" />
+          </div>
+        )}
+        <div className="min-w-0">
+          <p className="flex items-center gap-1.5 text-sm font-medium">
+            {account.name || account.login}
+            <a
+              href={account.htmlUrl || `https://github.com/${account.login}`}
+              target="_blank"
+              rel="noreferrer"
+              className="font-mono text-xs text-muted-foreground hover:text-primary"
+            >
+              @{account.login}
+            </a>
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {status.repos.length} repositories · {totalActivity} AI actions
+            {account.plan ? ` · ${account.plan} plan` : ""}
+          </p>
+        </div>
+        <div className="flex-1" />
+        <Button variant="outline" size="sm" onClick={() => void sync()} disabled={syncing} className="h-8 rounded-lg text-xs">
+          {syncing ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+          Sync
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void disconnect()}
+          className="h-8 rounded-lg text-xs text-destructive hover:text-destructive"
+        >
+          Disconnect
+        </Button>
+      </div>
+
+      {/* Recent global activity */}
+      {status.recentActivity.length > 0 && (
+        <section aria-label="Recent AI activity" className="mb-5">
+          <h2 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            Latest AI work
+          </h2>
+          <ul className="flex gap-2 overflow-x-auto pb-1">
+            {status.recentActivity.slice(0, 8).map((a) => {
+              const repo = status.repos.find((r) => r.id === a.repoId);
+              return (
+                <li
+                  key={a.id}
+                  className="flex w-64 shrink-0 items-start gap-2 rounded-xl border border-border bg-card px-3 py-2"
+                >
+                  <KindIcon kind={a.kind} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-medium">{a.title}</p>
+                    <p className="truncate text-[11px] text-muted-foreground">
+                      {repo ? repo.fullName : a.kind} · {relativeTime(a.createdAt)}
+                    </p>
+                  </div>
+                  <StatusBadge status={a.status} />
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      <Separator className="mb-5" />
+
+      {/* Repo list */}
+      <div className="mb-3 flex items-center gap-2">
+        <h2 className="text-sm font-semibold">Repositories</h2>
+        <div className="flex-1" />
+        <div className="relative w-56">
+          <Search className="absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search repositories"
+            aria-label="Search repositories"
+            className="h-8 rounded-lg border-border/70 pl-8 text-xs"
+          />
+        </div>
+      </div>
+
+      {repos.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-border px-4 py-12 text-center">
+          <p className="text-sm text-muted-foreground">
+            {status.repos.length === 0
+              ? "No repositories found for this account — press Sync, or check the token's access."
+              : "No matches."}
+          </p>
+        </div>
+      ) : (
+        <ul className="grid gap-2 sm:grid-cols-2">
+          {repos.map((r) => (
+            <li key={r.id}>
+              <button
+                type="button"
+                onClick={() => setOpenRepoId(r.id)}
+                className="flex h-full w-full flex-col gap-1.5 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/40"
+              >
+                <span className="flex w-full items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate font-mono text-sm font-medium">{r.fullName}</span>
+                  {r.private ? (
+                    <Badge variant="outline" className="shrink-0 font-normal text-amber-600 dark:text-amber-400">
+                      private
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
+                      public
+                    </Badge>
+                  )}
+                  {r.role !== "owner" && (
+                    <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
+                      {r.role}
+                    </Badge>
+                  )}
+                </span>
+                {r.description && (
+                  <span className="line-clamp-2 min-h-8 text-xs text-muted-foreground">{r.description}</span>
+                )}
+                <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                  <span className="flex items-center gap-1">
+                    <GitBranch className="size-3" /> {r.defaultBranch}
+                  </span>
+                  {r.activityCount > 0 && (
+                    <span className="flex items-center gap-1 text-primary">
+                      <Github className="size-3" /> {r.activityCount} AI actions
+                    </span>
+                  )}
+                  {r.openTasks > 0 && (
+                    <span className="flex items-center gap-1">
+                      <CheckCircle2 className="size-3" /> {r.openTasks} open tasks
+                    </span>
+                  )}
+                  {r.pushedAt && <span>· pushed {relativeTime(r.pushedAt)}</span>}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}

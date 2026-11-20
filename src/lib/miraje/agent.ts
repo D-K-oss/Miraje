@@ -53,6 +53,7 @@ Rules:
 - When you have everything you need, write the final answer to the user in plain Markdown with NO tool block.
 - Never invent tool results. Never call a tool that does not exist.
 - When the user asks you to draft or write an email for them to review, ALWAYS call draft_email so the draft is saved to the Mail tab — do not merely print the email in chat. When the user asks you to actually SEND an email ("send a mail to…", "reply by email…"), call send_email with the full content — it sends for real from the user's connected mail account. draft_email saves for review; send_email delivers.
+- When the user asks you to do anything with their GitHub repositories (push code, fix a bug, commit, open/merge a PR, fork, changelog, review), use the github_* tools — they operate on the real connected account. Read first, branch, commit, PR.
 - When the user asks to download / fetch a file from the web (documents, videos, images, 3D models, datasets…), use webfetch on the page URL (or download_file on a known direct link) — never just describe where the file lives.
 - When the question might be answered by the user's own documents (files they uploaded, notes, reports), call search_documents — excerpts come back with [D1]-style citation labels you must use when quoting them.
 - Use tools when they genuinely help (current facts, calculations, running skills, saving things); otherwise just answer.
@@ -94,6 +95,11 @@ type Handler = (args: Record<string, unknown>) => Promise<ToolOutcome>;
 function argStr(args: Record<string, unknown>, key: string, fallback = ""): string {
   const v = args[key];
   return typeof v === "string" ? v : typeof v === "number" ? String(v) : fallback;
+}
+
+function argInt(args: Record<string, unknown>, key: string, fallback: number): number {
+  const v = Number(args[key]);
+  return Number.isFinite(v) && v > 0 ? Math.trunc(v) : fallback;
 }
 
 /* ----------------------- skill-file helpers (safe) ------------------------ */
@@ -197,7 +203,7 @@ function findSimilarSkills(name: string, description: string, skills: Skill[]): 
   return hits.slice(0, 4);
 }
 
-export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler }> = {
+export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; requires?: "github" }> = {
   web_search: {
     desc: "web_search {query} — search the web (DuckDuckGo by default) and return top results with snippets.",
     handler: async (args) => {
@@ -694,7 +700,405 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler }> =
       };
     },
   },
+
+  /* ------------------------- GitHub (AI-managed repos) ------------------------- */
+
+  github_list_repos: {
+    desc: "github_list_repos {} — list every repository the connected GitHub account can manage (owned + collaborator), with role, description and default branch.",
+    requires: "github",
+    handler: async () => {
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const account = (await gh.getGithubAccount())!;
+        const repos = await db.githubRepo.findMany({
+          where: { accountId: account.id },
+          orderBy: { fullName: "asc" },
+        });
+        if (!repos.length) {
+          return {
+            ok: true,
+            summary: "no repositories synced yet",
+            payload: "The GitHub account is connected but no repositories are synced. The user can press Sync in the GitHub section.",
+          };
+        }
+        return {
+          ok: true,
+          summary: `${repos.length} repositories`,
+          payload:
+            `GitHub repositories for @${account.login} (${repos.length}):\n` +
+            repos
+              .map(
+                (r) =>
+                  `- ${r.fullName} [${r.private ? "private" : "public"}, ${r.role}, default: ${r.defaultBranch}]${r.description ? ` — ${r.description.slice(0, 80)}` : ""}`
+              )
+              .join("\n") +
+            `\nUse the fullName (owner/name) as "repo" in the other github_* tools.`,
+        };
+      });
+    },
+  },
+  github_repo_info: {
+    desc: "github_repo_info {\"repo\": \"owner/name\"} — details of one repository: description, branches count hint, recent AI activity and the latest commits.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const [commits, pulls, activity] = await Promise.all([
+          gh.listCommits(repo.fullName, account.token, undefined, 10).catch(() => []),
+          gh.listPulls(repo.fullName, account.token, "open").catch(() => []),
+          db.githubActivity.findMany({ where: { repoId: repo.id }, orderBy: { createdAt: "desc" }, take: 10 }),
+        ]);
+        return {
+          ok: true,
+          summary: `${repo.fullName}: ${commits.length} commits, ${pulls.length} open PRs`,
+          payload:
+            `Repository ${repo.fullName} (${repo.private ? "private" : "public"}, role: ${repo.role}, default branch: ${repo.defaultBranch})\n` +
+            `${repo.description ? `Description: ${repo.description}\n` : ""}` +
+            `\nLatest commits:\n${commits.map((c) => `- ${c.sha.slice(0, 7)} ${c.commit.message.split("\n")[0].slice(0, 80)}`).join("\n") || "(none)"}\n` +
+            `\nOpen pull requests:\n${pulls.map((p) => `#${p.number} ${p.title} (${p.head.ref} → ${p.base.ref})`).join("\n") || "(none)"}\n` +
+            (activity.length
+              ? `\nRecent AI activity on this repo:\n${activity.map((a) => `- [${a.kind}/${a.status}] ${a.title}`).join("\n")}`
+              : ""),
+        };
+      });
+    },
+  },
+  github_list_branches: {
+    desc: "github_list_branches {\"repo\": \"owner/name\"} — all branches of the repository.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const branches = await gh.listBranches(repo.fullName, account.token);
+        return {
+          ok: true,
+          summary: `${branches.length} branches`,
+          payload: `Branches of ${repo.fullName}:\n${branches.map((b) => `- ${b.name}${b.protected ? " (protected)" : ""}`).join("\n")}`,
+        };
+      });
+    },
+  },
+  github_list_files: {
+    desc: "github_list_files {\"repo\": \"owner/name\", \"branch\": \"main\", \"path\": \"src\"} — list one directory of the repository (omit path for the root).",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const branch = argStr(args, "branch") || repo.defaultBranch;
+        const dir = argStr(args, "path") || argStr(args, "dir");
+        const entries = await gh.listTree(repo.fullName, account.token, branch, dir);
+        return {
+          ok: true,
+          summary: `${entries.length} entries in ${dir || "root"}`,
+          payload:
+            `Contents of ${dir || "/"} on ${repo.fullName}@${branch}:\n` +
+            entries.map((e) => `${e.type === "dir" ? "d" : "-"} ${e.path}${e.type === "file" ? ` (${e.size} B)` : "/"}`).join("\n"),
+        };
+      });
+    },
+  },
+  github_read_file: {
+    desc: "github_read_file {\"repo\": \"owner/name\", \"path\": \"src/index.ts\", \"branch\": \"main\"} — read a file's content from the repository.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const branch = argStr(args, "branch") || repo.defaultBranch;
+        const path = argStr(args, "path") || argStr(args, "file");
+        if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the file 'path'." };
+        const f = await gh.readFile(repo.fullName, account.token, path, branch);
+        return {
+          ok: true,
+          summary: `${path} (${f.size} B)`,
+          payload:
+            `File ${path} @ ${repo.fullName}:${branch}${f.truncated ? " (TRUNCATED — ask for specific line ranges by re-reading after narrowing)" : ""}:\n\n` +
+            "```\n" + f.content + "\n```",
+        };
+      });
+    },
+  },
+  github_create_branch: {
+    desc: "github_create_branch {\"repo\": \"owner/name\", \"branch\": \"feature/x\", \"from\": \"main\"} — create a new branch (from defaults to the default branch).",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const branch = argStr(args, "branch") || argStr(args, "name");
+        if (!branch) return { ok: false, summary: "missing branch name", payload: "Error: provide the new 'branch' name." };
+        const from = argStr(args, "from") || argStr(args, "base") || repo.defaultBranch;
+        await gh.createBranch(repo.fullName, account.token, branch, from);
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "branch",
+          title: `Created branch ${branch} from ${from}`,
+          refUrl: `${repo.htmlUrl}/tree/${branch}`,
+        });
+        return {
+          ok: true,
+          summary: `branch ${branch} created`,
+          payload: `Branch "${branch}" created on ${repo.fullName} from "${from}". You can now github_write_file onto it and open a pull request.`,
+        };
+      });
+    },
+  },
+  github_write_file: {
+    desc: "github_write_file {\"repo\": \"owner/name\", \"path\": \"src/x.ts\", \"content\": \"...\", \"message\": \"why\", \"branch\": \"feature/x\"} — create or update ONE file as a commit (this is how you write code). ALWAYS work on a feature branch, never the default branch.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const path = argStr(args, "path") || argStr(args, "file");
+        const content = argStr(args, "content");
+        const message = argStr(args, "message") || `update ${path}`;
+        const branch = argStr(args, "branch");
+        if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the target 'path'." };
+        if (!content) return { ok: false, summary: "empty content", payload: "Error: provide the full file 'content'." };
+        if (!branch || branch === repo.defaultBranch) {
+          return {
+            ok: false,
+            summary: "refusing to write to the default branch",
+            payload: `Create a feature branch first (github_create_branch) and pass its name as "branch" — writing directly to ${repo.defaultBranch} is not allowed. Then open a pull request with github_create_pr.`,
+          };
+        }
+        const res = await gh.writeFile({ fullName: repo.fullName, token: account.token, path, content, message, branch });
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "commit",
+          title: message.split("\n")[0],
+          detail: `${path} on ${branch}`,
+          refUrl: res.url || `${repo.htmlUrl}/commit/${res.commitSha}`,
+          payload: { path, branch, sha: res.commitSha },
+        });
+        return {
+          ok: true,
+          summary: `committed ${path}`,
+          payload: `Committed "${message}" to ${repo.fullName}:${branch} (${res.commitSha.slice(0, 7)}). File: ${path}. Continue with more files, or open a pull request with github_create_pr.`,
+        };
+      });
+    },
+  },
+  github_create_pr: {
+    desc: "github_create_pr {\"repo\": \"owner/name\", \"title\": \"...\", \"head\": \"feature/x\", \"base\": \"main\", \"body\": \"description of the change\"} — open a pull request.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const title = argStr(args, "title");
+        const head = argStr(args, "head") || argStr(args, "branch");
+        const base = argStr(args, "base") || repo.defaultBranch;
+        const body = argStr(args, "body") || argStr(args, "description");
+        if (!title || !head) {
+          return { ok: false, summary: "missing title/head", payload: "Error: github_create_pr needs 'title' and 'head' (the feature branch)." };
+        }
+        const pr = await gh.createPull({ fullName: repo.fullName, token: account.token, title, head, base, body });
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "pull_request",
+          title: `PR #${pr.number}: ${title}`,
+          detail: `${head} → ${base}`,
+          refUrl: pr.html_url,
+          payload: { number: pr.number, head, base },
+        });
+        return {
+          ok: true,
+          summary: `PR #${pr.number} opened`,
+          payload: `Pull request #${pr.number} opened: ${pr.html_url}\n(${head} → ${base}). The user can review and merge it, or you can merge with github_merge_pr once checks pass.`,
+        };
+      });
+    },
+  },
+  github_merge_pr: {
+    desc: "github_merge_pr {\"repo\": \"owner/name\", \"pr\": 12, \"method\": \"squash\"} — merge a pull request (method: squash | merge | rebase, default squash).",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const num = argInt(args, "pr", argInt(args, "number", 0));
+        if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number to merge." };
+        const method = (argStr(args, "method") || "squash") as "squash" | "merge" | "rebase";
+        const pr = await gh.getPull(repo.fullName, account.token, num);
+        if (pr.merged) return { ok: true, summary: `PR #${num} already merged`, payload: `PR #${num} was already merged.` };
+        await gh.mergePull({ fullName: repo.fullName, token: account.token, number: num, method });
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "merge",
+          title: `Merged PR #${num}: ${pr.title}`,
+          detail: `method: ${method}`,
+          refUrl: pr.html_url,
+          payload: { number: num, method },
+        });
+        return {
+          ok: true,
+          summary: `PR #${num} merged`,
+          payload: `Pull request #${num} ("${pr.title}") was merged into ${repo.fullName} using ${method}. The changes are now on ${pr.base.ref}.`,
+        };
+      });
+    },
+  },
+  github_list_prs: {
+    desc: "github_list_prs {\"repo\": \"owner/name\", \"state\": \"open\"} — list pull requests (state: open | closed | all, default open).",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const state = (argStr(args, "state") || "open") as "open" | "closed" | "all";
+        const pulls = await gh.listPulls(repo.fullName, account.token, state);
+        if (!pulls.length) return { ok: true, summary: `no ${state} PRs`, payload: `No ${state} pull requests on ${repo.fullName}.` };
+        return {
+          ok: true,
+          summary: `${pulls.length} ${state} PRs`,
+          payload:
+            `Pull requests (${state}) on ${repo.fullName}:\n` +
+            pulls.map((p) => `#${p.number} [${p.merged ? "merged" : p.state}${p.draft ? ", draft" : ""}] ${p.title} (${p.head.ref} → ${p.base.ref}, by ${p.user?.login ?? "?"})`).join("\n"),
+        };
+      });
+    },
+  },
+  github_pr_checks: {
+    desc: "github_pr_checks {\"repo\": \"owner/name\", \"pr\": 12} — CI verifications (check runs) of a pull request or branch.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const num = argInt(args, "pr", argInt(args, "number", 0));
+        let ref = argStr(args, "branch");
+        if (num) {
+          const pr = await gh.getPull(repo.fullName, account.token, num);
+          ref = pr.head.ref;
+        }
+        if (!ref) return { ok: false, summary: "missing pr/branch", payload: "Error: provide either 'pr' (number) or 'branch'." };
+        const checks = await gh.checkRuns(repo.fullName, account.token, ref);
+        if (!checks.length) {
+          return { ok: true, summary: "no checks configured", payload: `No CI checks run on ${repo.fullName}@${ref} (no workflows configured, or none triggered).` };
+        }
+        return {
+          ok: true,
+          summary: `${checks.length} checks on ${ref}`,
+          payload:
+            `Checks for ${repo.fullName}@${ref}:\n` +
+            checks.map((c) => `- ${c.name}: ${c.conclusion ?? c.status}`).join("\n") +
+            `\nAll green = safe to merge; any failure = read the logs on GitHub before merging.`,
+        };
+      });
+    },
+  },
+  github_list_commits: {
+    desc: "github_list_commits {\"repo\": \"owner/name\", \"branch\": \"main\", \"limit\": 30} — recent commits of the repository.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const branch = argStr(args, "branch") || undefined;
+        const limit = argInt(args, "limit", 30);
+        const commits = await gh.listCommits(repo.fullName, account.token, branch, limit);
+        return {
+          ok: true,
+          summary: `${commits.length} commits`,
+          payload:
+            `Recent commits on ${repo.fullName}${branch ? `@${branch}` : ""}:\n` +
+            commits.map((c) => `- ${c.sha.slice(0, 7)} ${c.commit.message.split("\n")[0].slice(0, 90)} (${c.commit.author?.name ?? "?"}, ${c.commit.author?.date?.slice(0, 10) ?? "?"})`).join("\n"),
+        };
+      });
+    },
+  },
+  github_fork: {
+    desc: "github_fork {\"repo\": \"owner/name\"} — fork a repository into the connected account, then work on the fork.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const account = (await gh.getGithubAccount())!;
+        // Fork any repo the user names (it need not be in the synced set).
+        const target = repoArg.includes("/")
+          ? repoArg.trim()
+          : (await gh.resolveRepo(repoArg)).repo.fullName;
+        const fork = await gh.forkRepo(target, account.token);
+        await gh.recordActivity({
+          repoId: (await db.githubRepo.findFirst({ where: { fullName: target } }))?.id ?? "",
+          kind: "fork",
+          title: `Forked ${target} → ${fork.fullName}`,
+          refUrl: fork.url,
+          payload: { source: target, fork: fork.fullName },
+        });
+        // The fork appears after a short delay — sync again soon.
+        setTimeout(() => void gh.syncGithubRepos().catch(() => {}), 5000);
+        return {
+          ok: true,
+          summary: `forked to ${fork.fullName}`,
+          payload: `Forked ${target} into ${fork.fullName} (${fork.url}). The fork takes a few seconds to appear — after that, use "${fork.fullName}" as the repo for branch/commit/PR tools.`,
+        };
+      });
+    },
+  },
+  github_update_changelog: {
+    desc: "github_update_changelog {\"repo\": \"owner/name\", \"branch\": \"main\"} — regenerate CHANGELOG.md from recent commits and commit it (full flow, done for you).",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = argStr(args, "repo");
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg);
+        const branch = argStr(args, "branch") || repo.defaultBranch;
+        const res = await gh.updateChangelog(repo.fullName, account.token, branch);
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "changelog",
+          title: "Updated CHANGELOG.md",
+          detail: res.entry.split("\n")[0],
+          refUrl: res.url,
+          payload: { branch, sha: res.commitSha },
+        });
+        return {
+          ok: true,
+          summary: "changelog updated",
+          payload: `CHANGELOG.md updated and committed on ${repo.fullName}:${branch} (${res.commitSha.slice(0, 7)}).\n\nNew entry:\n${res.entry}`,
+        };
+      });
+    },
+  },
 };
+
+/** Wrap a GitHub tool body: friendly errors when not connected / API failures. */
+async function ghGuard(fn: () => Promise<ToolOutcome>): Promise<ToolOutcome> {
+  const gh = await import("./github");
+  if (!(await gh.isGithubConnected())) {
+    return {
+      ok: false,
+      summary: "github not connected",
+      payload:
+        "No GitHub account is connected yet. Tell the user to open the GitHub section (under Documents), connect their account with a Personal Access Token (github.com/settings/tokens, 'repo' scope), and then ask again.",
+    };
+  }
+  try {
+    return await fn();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, summary: "github error", payload: `GitHub error: ${msg}` };
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* Parsing                                                             */
@@ -775,7 +1179,17 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
   if (!enabled) {
     return "Tool use is disabled in this session. Answer directly from your knowledge.";
   }
-  const lines = Object.entries(BUILTIN_TOOLS).map(([name, t]) => `- ${t.desc}`);
+  // GitHub tools only appear when an account is connected.
+  let githubConnected = false;
+  try {
+    const gh = await import("./github");
+    githubConnected = await gh.isGithubConnected();
+  } catch {
+    /* github lib unavailable */
+  }
+  const lines = Object.entries(BUILTIN_TOOLS)
+    .filter(([, t]) => !t.requires || (t.requires === "github" && githubConnected))
+    .map(([, t]) => `- ${t.desc}`);
   let catalog = "";
   try {
     const { buildSkillCatalog } = await import("./skills");
@@ -784,10 +1198,26 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
   } catch {
     /* skills dir unavailable */
   }
+  const githubBlock = githubConnected
+    ? [
+        "",
+        "# GitHub — how to work on repositories",
+        "",
+        "You manage the user's REAL GitHub repositories (owned and collaborated): reading and writing code, branches, commits, pull requests, merges, forks and changelogs.",
+        "1. Start with github_list_repos or github_repo_info to see what exists.",
+        "2. READ before writing: github_list_files → github_read_file until you fully understand the affected code.",
+        "3. NEVER commit to the default branch. Create a feature branch (github_create_branch), write files there (github_write_file, one commit per file), then open a PR (github_create_pr) with a clear description of what and why.",
+        "4. Check CI with github_pr_checks before merging; merge with github_merge_pr only when the user asked for it or approved.",
+        "5. When asked for a changelog, github_update_changelog does the whole flow.",
+        "6. Multi-file change = multiple github_write_file calls on the same branch — keep going round by round until the task is complete.",
+        "",
+      ].join("\n")
+    : "";
   return [
     TOOL_PROTOCOL,
     "Built-in tools:",
     ...lines,
+    githubBlock,
     catalog ? "\n" + catalog : "",
     "\nTo see what a skill does and how to use it, call use_skill with its id first.",
   ]
@@ -841,6 +1271,27 @@ const TOOL_ALIASES: Record<string, string> = {
   google: "web_search",
   internet_search: "web_search",
   search: "web_search",
+  github: "github_list_repos",
+  gh: "github_list_repos",
+  github_repos: "github_list_repos",
+  list_repos: "github_list_repos",
+  github_branches: "github_list_branches",
+  github_files: "github_list_files",
+  github_ls: "github_list_files",
+  github_read: "github_read_file",
+  github_cat: "github_read_file",
+  github_branch: "github_create_branch",
+  github_write: "github_write_file",
+  github_commit: "github_write_file",
+  github_pr: "github_create_pr",
+  github_pull_request: "github_create_pr",
+  create_pr: "github_create_pr",
+  github_merge: "github_merge_pr",
+  merge_pr: "github_merge_pr",
+  github_prs: "github_list_prs",
+  github_checks: "github_pr_checks",
+  github_commits: "github_list_commits",
+  github_changelog: "github_update_changelog",
 };
 
 export async function runToolCall(call: ToolCall): Promise<ToolOutcome> {

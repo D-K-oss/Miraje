@@ -68,6 +68,24 @@ const ACCENTS: { name: string; oklch: string; preview: string }[] = [
   { name: "Rosewood", oklch: "oklch(0.65 0.12 20)", preview: "#c46a5e" },
 ];
 
+const FONT_FAMILIES: { id: "sans" | "serif" | "mono"; label: string; css: string }[] = [
+  { id: "sans", label: "Sans", css: "system-ui, sans-serif" },
+  { id: "serif", label: "Serif", css: "Georgia, serif" },
+  { id: "mono", label: "Mono", css: "ui-monospace, monospace" },
+];
+
+const RADIUS_OPTS: { id: "sharp" | "soft" | "round"; label: string; px: string }[] = [
+  { id: "sharp", label: "Sharp", px: "6px" },
+  { id: "soft", label: "Soft", px: "12px" },
+  { id: "round", label: "Round", px: "16px" },
+];
+
+const CHAT_WIDTH_OPTS: { id: "narrow" | "medium" | "wide"; label: string }[] = [
+  { id: "narrow", label: "Narrow" },
+  { id: "medium", label: "Medium" },
+  { id: "wide", label: "Wide" },
+];
+
 const SEARCH_ENGINES = [
   { id: "duckduckgo", label: "DuckDuckGo (default — no key needed)" },
   { id: "searxng", label: "SearXNG (self-hosted instance)" },
@@ -124,6 +142,8 @@ export function SettingsView() {
   const [settings, setSettings] = useState<MirajeSettings>(DEFAULT_SETTINGS);
   const [hydrated, setHydrated] = useState(false);
   const [importing, setImporting] = useState(false);
+  // Custom accent (hex) — kept in sync with a non-preset settings.accent value.
+  const [customAccent, setCustomAccent] = useState("");
 
   // ---- AI engine ----
   const [engine, setEngine] = useState<AiEngineInfo | null>(null);
@@ -303,7 +323,10 @@ export function SettingsView() {
   const handledJobAt = useRef<number | null>(null);
 
   useEffect(() => {
-    setSettings(loadSettings());
+    const s = loadSettings();
+    setSettings(s);
+    // A custom accent is any accent that isn't one of the presets.
+    if (s.accent && !ACCENTS.some((a) => a.oklch === s.accent)) setCustomAccent(s.accent);
     setHydrated(true);
     void fetchEngine();
     void apiGet<{ models: LocalModel[] }>("api/cookbook/models")
@@ -1659,6 +1682,32 @@ export function SettingsView() {
                     </button>
                   );
                 })}
+                {/* Custom accent — any color the user wants */}
+                <div
+                  className={cn(
+                    "flex h-8 items-center gap-1.5 rounded-full border-2 px-1.5 transition-transform hover:scale-105",
+                    hydrated && customAccent && !ACCENTS.some((a) => a.oklch === settings.accent)
+                      ? "border-foreground"
+                      : "border-border/60"
+                  )}
+                  title="Custom accent color"
+                >
+                  <label className="relative flex size-5 cursor-pointer items-center justify-center overflow-hidden rounded-full" style={{ backgroundColor: customAccent || "#d9a066" }}>
+                    <input
+                      type="color"
+                      aria-label="Custom accent color"
+                      value={customAccent || "#d9a066"}
+                      onChange={(e) => {
+                        setCustomAccent(e.target.value);
+                        applyAccent(e.target.value);
+                      }}
+                      className="absolute inset-0 size-full cursor-pointer opacity-0"
+                    />
+                  </label>
+                  {hydrated && customAccent && !ACCENTS.some((a) => a.oklch === settings.accent) && (
+                    <Check className="size-3 text-foreground" />
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1697,6 +1746,120 @@ export function SettingsView() {
                 })}
               </div>
               <p className="text-[11px] text-muted-foreground">Scales the whole interface — text, buttons and spacing.</p>
+            </div>
+
+            <div className="space-y-2">
+              <Label className="text-xs text-muted-foreground">Interface typeface</Label>
+              <div className="flex gap-2" role="radiogroup" aria-label="Interface typeface">
+                {FONT_FAMILIES.map((opt) => {
+                  const active = hydrated && (settings.fontFamily ?? "sans") === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => update({ fontFamily: opt.id })}
+                      style={{ fontFamily: opt.css }}
+                      className={cn(
+                        "flex h-9 items-center rounded-lg border px-4 text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring outline-none",
+                        active
+                          ? "border-primary/50 bg-primary/10 text-foreground"
+                          : "border-border text-muted-foreground hover:bg-accent/60"
+                      )}
+                    >
+                      {opt.label}
+                      {active && <Check className="ml-1.5 size-3 text-primary" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label className="text-xs text-muted-foreground">Corner radius</Label>
+              <div className="flex gap-2" role="radiogroup" aria-label="Corner radius">
+                {RADIUS_OPTS.map((opt) => {
+                  const active = hydrated && (settings.radius ?? "soft") === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => update({ radius: opt.id })}
+                      style={{ borderRadius: opt.px }}
+                      className={cn(
+                        "flex h-9 items-center gap-1.5 border px-4 text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring outline-none",
+                        active
+                          ? "border-primary/50 bg-primary/10 text-foreground"
+                          : "border-border text-muted-foreground hover:bg-accent/60"
+                      )}
+                    >
+                      {opt.label}
+                      {active && <Check className="size-3 text-primary" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-muted-foreground">How rounded cards, buttons and inputs are.</p>
+            </div>
+
+            <Separator />
+
+            <div className="space-y-2">
+              <Label className="text-xs text-muted-foreground">Chat width</Label>
+              <div className="flex gap-2" role="radiogroup" aria-label="Chat width">
+                {CHAT_WIDTH_OPTS.map((opt) => {
+                  const active = hydrated && (settings.chatWidth ?? "medium") === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => update({ chatWidth: opt.id })}
+                      className={cn(
+                        "flex h-9 items-center gap-1.5 rounded-lg border px-4 text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring outline-none",
+                        active
+                          ? "border-primary/50 bg-primary/10 text-foreground"
+                          : "border-border text-muted-foreground hover:bg-accent/60"
+                      )}
+                    >
+                      {opt.label}
+                      {active && <Check className="size-3 text-primary" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label className="text-xs text-muted-foreground">Message style</Label>
+              <div className="flex gap-2" role="radiogroup" aria-label="Message style">
+                {([
+                  { id: "bubble" as const, label: "Bubbles", hint: "Rounded bubbles" },
+                  { id: "flat" as const, label: "Flat", hint: "Minimal lines" },
+                ]).map((opt) => {
+                  const active = hydrated && (settings.bubbleStyle ?? "bubble") === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => update({ bubbleStyle: opt.id })}
+                      title={opt.hint}
+                      className={cn(
+                        "flex h-9 items-center gap-1.5 rounded-lg border px-4 text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring outline-none",
+                        active
+                          ? "border-primary/50 bg-primary/10 text-foreground"
+                          : "border-border text-muted-foreground hover:bg-accent/60"
+                      )}
+                    >
+                      {opt.label}
+                      {active && <Check className="size-3 text-primary" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-muted-foreground">How your own messages look in conversations.</p>
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
@@ -1761,6 +1924,17 @@ export function SettingsView() {
                     checked={settings.reduceMotion}
                     onCheckedChange={(v) => update({ reduceMotion: v })}
                     aria-label="Reduce motion"
+                  />
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label className="text-xs text-muted-foreground">Notifications</Label>
+                <div className="flex items-center justify-between rounded-lg border border-border px-3 h-9">
+                  <span className="text-sm">Task-complete popups</span>
+                  <Switch
+                    checked={settings.taskNotifications ?? true}
+                    onCheckedChange={(v) => update({ taskNotifications: v })}
+                    aria-label="Task complete notifications"
                   />
                 </div>
               </div>

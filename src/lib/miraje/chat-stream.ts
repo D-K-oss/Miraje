@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * Miraje — global chat stream state.
+ * Miraje — global chat stream state + task queue.
  *
  * Chat streaming state (thinking box, tool steps, live text, sources) lives in
  * this module-level Zustand store instead of the ChatView component, so it
@@ -9,6 +9,11 @@
  * updating the store while the user is anywhere else in the app. Coming back
  * to the Chat section re-renders the exact live state, and finished runs are
  * merged into the per-session message cache (plus persisted server-side).
+ *
+ * TASK QUEUE: agent tasks run ONE AT A TIME across the whole app. A send while
+ * another task is running (in any chat) is queued and starts automatically
+ * when the current one finishes. Completion pushes a bottom-right
+ * notification (see TaskNotifications) that deep-links back to the chat.
  */
 
 import { create } from "zustand";
@@ -24,10 +29,24 @@ export interface ToolActivity {
   detail?: string;
 }
 
+/** A bottom-right task notification (completion / failure of a run). */
+export interface TaskNotification {
+  id: string;
+  sessionId: string;
+  sessionTitle: string;
+  kind: "done" | "error";
+  preview: string;
+  at: number;
+}
+
 /** Live, in-flight state of one session's generation. */
 export interface ChatLiveState {
   sessionId: string;
   running: boolean;
+  /** waiting in the global queue — starts when the current task finishes */
+  queued: boolean;
+  /** display title of the session (used by notifications) */
+  sessionTitle: string;
   streamText: string;
   reasoningText: string;
   phase: string | null;
@@ -43,6 +62,14 @@ export interface ChatLiveState {
   stopped: boolean;
 }
 
+interface QueuedRun {
+  sessionId: string;
+  content: string;
+  attachmentIds: string[];
+  model: string;
+  sessionTitle: string;
+}
+
 interface ChatStreamState {
   /** live bubble per session id — persists across view switches */
   live: Record<string, ChatLiveState>;
@@ -52,26 +79,38 @@ interface ChatStreamState {
   activeChatId: string | null;
   /** bumped whenever a stream finishes / a title lands — views refetch lists */
   sessionsVersion: number;
+  /** bottom-right task notifications */
+  notifications: TaskNotification[];
 
   setActiveChat: (id: string | null) => void;
   setMessages: (sessionId: string, msgs: ChatMessage[]) => void;
   appendMessage: (sessionId: string, msg: ChatMessage) => void;
   dropSession: (sessionId: string) => void;
   isStreaming: (sessionId: string | null | undefined) => boolean;
+  /** true while a run is active or waiting in the queue (any session) */
+  isBusy: (sessionId?: string | null) => boolean;
   startStream: (input: {
     sessionId: string;
     content: string;
     attachmentIds: string[];
     userMessage: ChatMessage;
     model: string;
+    sessionTitle?: string;
   }) => void;
   stopStream: (sessionId: string) => void;
+  dismissNotification: (id: string) => void;
 }
 
 /** Abort controllers for in-flight streams (module scope, not React state). */
 const aborters = new Map<string, AbortController>();
 /** ids of locally-synthesized stop bubbles (reconciled against the server). */
 const synthIds = new Set<string>();
+
+/* ------------------------- the global task queue ------------------------- */
+
+/** FIFO of runs waiting for the active one to finish. */
+const runQueue: QueuedRun[] = [];
+let activeSessionId: string | null = null;
 
 /** Short human label for a tool call's arguments (url / query / id…). */
 export function toolArgsDetail(name: string, args: unknown): string {
@@ -98,10 +137,12 @@ export function toolArgsDetail(name: string, args: unknown): string {
   return name === "download_file" || name === "webfetch" || str(a.url) ? one : `“${one}”`;
 }
 
-function emptyLive(sessionId: string): ChatLiveState {
+function emptyLive(sessionId: string, sessionTitle = "Chat"): ChatLiveState {
   return {
     sessionId,
     running: true,
+    queued: false,
+    sessionTitle,
     streamText: "",
     reasoningText: "",
     phase: "thinking",
@@ -136,6 +177,20 @@ function appendMessageTo(sessionId: string, msg: ChatMessage): void {
     if (list.some((m) => m.id === msg.id)) return s; // idempotent
     return { messages: { ...s.messages, [sessionId]: [...list, msg] } };
   });
+}
+
+/** Push a bottom-right notification for a finished / failed run. */
+function pushNotification(sessionId: string, kind: "done" | "error", preview: string): void {
+  const live = useChatStream.getState().live[sessionId];
+  const note: TaskNotification = {
+    id: crypto.randomUUID(),
+    sessionId,
+    sessionTitle: live?.sessionTitle || "Chat",
+    kind,
+    preview: preview.slice(0, 140),
+    at: Date.now(),
+  };
+  useChatStream.setState((s) => ({ notifications: [note, ...s.notifications].slice(0, 8) }));
 }
 
 /** Merge server-persisted messages the local cache doesn't know about. */
@@ -188,7 +243,7 @@ function applyStreamEvent(sessionId: string, block: string): void {
     useChatStream.setState((s) => ({ sessionsVersion: s.sessionsVersion + 1 }));
   } else if (event === "thinking") {
     if (typeof obj.text === "string" && obj.text) {
-      patchLive(sessionId, (cur) => ({ reasoningText: cur.reasoningText + obj.text }));
+      patchLive(sessionId, (cur) => ({ reasoningText: (cur.reasoningText + obj.text).slice(0, 40_000) }));
     }
   } else if (event === "replace") {
     if (typeof obj.text === "string") patchLive(sessionId, { streamText: obj.text });
@@ -238,6 +293,7 @@ function applyStreamEvent(sessionId: string, block: string): void {
       content: typeof obj.content === "string" ? obj.content : "",
       model: typeof obj.model === "string" ? obj.model : "",
       sources: JSON.stringify(Array.isArray(obj.sources) ? (obj.sources as SourceRef[]) : []),
+      trace: typeof obj.trace === "string" ? obj.trace : "",
       createdAt: new Date().toISOString(),
     };
     appendMessageTo(sessionId, msg);
@@ -254,24 +310,30 @@ function applyStreamEvent(sessionId: string, block: string): void {
       },
       sessionsVersion: s.sessionsVersion + 1,
     }));
+    pushNotification(sessionId, "done", msg.content);
   } else if (event === "error") {
     const msg = typeof obj.message === "string" ? obj.message : "Generation failed";
     patchLive(sessionId, { running: false, error: msg, finishedAt: Date.now() });
     useChatStream.setState((s) => ({ sessionsVersion: s.sessionsVersion + 1 }));
+    pushNotification(sessionId, "error", msg);
     toast.error(msg);
   }
 }
 
-/** The SSE fetch loop — OUTSIDE React so unmounting the ChatView never kills it. */
-async function runStream(sessionId: string, content: string, attachmentIds: string[], model: string): Promise<void> {
-  const controller = new AbortController();
-  aborters.set(sessionId, controller);
+/**
+ * The SSE fetch loop — OUTSIDE React so unmounting the ChatView never kills it.
+ * When it finishes (done / error / stop / disconnect) the queue pumps the
+ * next waiting task, so runs execute strictly one after another.
+ */
+async function runStream(run: QueuedRun): Promise<void> {
+  const { sessionId, content, attachmentIds, model } = run;
+  activeSessionId = sessionId;
+  aborters.set(sessionId, new AbortController());
   try {
     const res = await fetch("/api/chat/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sessionId, content, attachmentIds }),
-      signal: controller.signal,
     });
     if (!res.ok || !res.body) throw new Error(`Request failed (${res.status})`);
     const reader = res.body.getReader();
@@ -330,11 +392,29 @@ async function runStream(sessionId: string, content: string, attachmentIds: stri
     } else if (live) {
       const msg = err instanceof Error ? err.message : "Generation failed";
       patchLive(sessionId, { running: false, error: msg, finishedAt: Date.now() });
+      pushNotification(sessionId, "error", msg);
       toast.error(msg);
     }
   } finally {
     aborters.delete(sessionId);
+    activeSessionId = null;
+    pumpQueue();
   }
+}
+
+/** Start the next queued run if no run is active. */
+function pumpQueue(): void {
+  if (activeSessionId) return;
+  const next = runQueue.shift();
+  if (!next) return;
+  patchLive(next.sessionId, {
+    queued: false,
+    running: true,
+    phase: "thinking",
+    startedAt: Date.now(),
+    statusDetail: null,
+  });
+  void runStream(next);
 }
 
 export const useChatStream = create<ChatStreamState>((set) => ({
@@ -342,6 +422,7 @@ export const useChatStream = create<ChatStreamState>((set) => ({
   messages: {},
   activeChatId: null,
   sessionsVersion: 0,
+  notifications: [],
 
   setActiveChat: (activeChatId) => set({ activeChatId }),
 
@@ -363,17 +444,57 @@ export const useChatStream = create<ChatStreamState>((set) => ({
 
   isStreaming: (sessionId) => (sessionId ? Boolean(useChatStream.getState().live[sessionId]?.running) : false),
 
-  startStream: ({ sessionId, content, attachmentIds, userMessage, model }) => {
-    if (useChatStream.getState().live[sessionId]?.running) return;
+  isBusy: (sessionId) => {
+    const st = useChatStream.getState();
+    if (sessionId && (st.live[sessionId]?.running || st.live[sessionId]?.queued)) return true;
+    return Boolean(activeSessionId) || runQueue.length > 0;
+  },
+
+  startStream: ({ sessionId, content, attachmentIds, userMessage, model, sessionTitle }) => {
+    const st = useChatStream.getState();
+    if (st.live[sessionId]?.running || st.live[sessionId]?.queued) return;
+    const title = sessionTitle || st.live[sessionId]?.sessionTitle || "Chat";
+    const run: QueuedRun = { sessionId, content, attachmentIds, model, sessionTitle: title };
+
+    if (activeSessionId || runQueue.length > 0) {
+      // Another task is working: queue this one — it starts automatically
+      // the moment the current run finishes (tasks run one by one).
+      runQueue.push(run);
+      set((s) => ({
+        messages: { ...s.messages, [sessionId]: [...(s.messages[sessionId] ?? []), userMessage] },
+        live: {
+          ...s.live,
+          [sessionId]: {
+            ...emptyLive(sessionId, title),
+            running: false,
+            queued: true,
+            phase: "queued",
+          },
+        },
+        activeChatId: sessionId,
+      }));
+      toast(`Queued — starts when the current task finishes`);
+      return;
+    }
+
     set((s) => ({
       messages: { ...s.messages, [sessionId]: [...(s.messages[sessionId] ?? []), userMessage] },
-      live: { ...s.live, [sessionId]: emptyLive(sessionId) },
+      live: { ...s.live, [sessionId]: emptyLive(sessionId, title) },
       activeChatId: sessionId,
     }));
-    void runStream(sessionId, content, attachmentIds, model);
+    void runStream(run);
   },
 
   stopStream: (sessionId) => {
+    const live = useChatStream.getState().live[sessionId];
+    // A queued run that hasn't started: just remove it from the queue.
+    if (live?.queued) {
+      const idx = runQueue.findIndex((r) => r.sessionId === sessionId);
+      if (idx >= 0) runQueue.splice(idx, 1);
+      patchLive(sessionId, { queued: false, running: false, stopped: true, finishedAt: Date.now() });
+      toast("Queued task cancelled");
+      return;
+    }
     aborters.get(sessionId)?.abort();
     // Also tell the server to break the agent loop — with "infinite" effort
     // it would otherwise keep working through tool rounds.
@@ -383,4 +504,7 @@ export const useChatStream = create<ChatStreamState>((set) => ({
       body: JSON.stringify({ sessionId }),
     }).catch(() => {});
   },
+
+  dismissNotification: (id) =>
+    set((s) => ({ notifications: s.notifications.filter((n) => n.id !== id) })),
 }));

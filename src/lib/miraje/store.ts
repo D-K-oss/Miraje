@@ -4,7 +4,7 @@ import { create } from "zustand";
 import type { AttachmentMeta, ViewId } from "./types";
 
 const VALID_VIEWS: ViewId[] = [
-  "home", "chat", "research", "documents", "notes", "tasks", "calendar",
+  "home", "chat", "research", "documents", "github", "notes", "tasks", "calendar",
   "gallery", "compare", "brain", "skills", "cookbook", "mail", "prompts", "settings",
 ];
 
@@ -32,6 +32,8 @@ interface MirajeState {
   mobileNavOpen: boolean;
   /** Gallery → chat: an attachment waiting to be picked up by the chat composer. */
   chatHandoff: AttachmentMeta | null;
+  /** Text dropped into the chat composer by other views (e.g. GitHub "Ask AI"). */
+  chatPrefill: string | null;
 
   setView: (v: ViewId) => void;
   toggleSidebar: () => void;
@@ -43,6 +45,7 @@ interface MirajeState {
   openResearch: (id: string | null) => void;
   setGlobalSearch: (q: string) => void;
   setMobileNavOpen: (v: boolean) => void;
+  setChatPrefill: (text: string | null) => void;
 }
 
 export const useMiraje = create<MirajeState>((set) => ({
@@ -55,6 +58,7 @@ export const useMiraje = create<MirajeState>((set) => ({
   globalSearch: "",
   mobileNavOpen: false,
   chatHandoff: null,
+  chatPrefill: null,
 
   setView: (view) => {
     hashFromView(view);
@@ -75,6 +79,7 @@ export const useMiraje = create<MirajeState>((set) => ({
   },
   setGlobalSearch: (globalSearch) => set({ globalSearch }),
   setMobileNavOpen: (mobileNavOpen) => set({ mobileNavOpen }),
+  setChatPrefill: (chatPrefill) => set({ chatPrefill }),
 }));
 
 // ---- settings (persisted in localStorage, synced to server) ----
@@ -89,6 +94,11 @@ export interface MirajeSettings {
   reduceMotion: boolean;
   fontScale: number; // 1 = default; scales the whole UI via html font-size
   showTimestamps: boolean;
+  fontFamily: "sans" | "serif" | "mono"; // interface typeface
+  radius: "sharp" | "soft" | "round"; // corner radius scale
+  chatWidth: "narrow" | "medium" | "wide"; // conversation column width
+  bubbleStyle: "bubble" | "flat"; // user message presentation
+  taskNotifications: boolean; // bottom-right task-complete notifications
 }
 
 export const DEFAULT_SETTINGS: MirajeSettings = {
@@ -102,6 +112,11 @@ export const DEFAULT_SETTINGS: MirajeSettings = {
   reduceMotion: false,
   fontScale: 1,
   showTimestamps: false,
+  fontFamily: "sans",
+  radius: "soft",
+  chatWidth: "medium",
+  bubbleStyle: "bubble",
+  taskNotifications: true,
 };
 
 export function loadSettings(): MirajeSettings {

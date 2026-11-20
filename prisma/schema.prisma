@@ -32,6 +32,9 @@ model Message {
   content   String
   model     String      @default("")
   sources   String      @default("[]")
+  // Full agent process trace (thinking, phases, tool calls) as JSON —
+  // rendered as the persistent "Process" panel under the assistant message.
+  trace     String      @default("")
   createdAt DateTime    @default(now())
   attachments Attachment[]
 }
@@ -202,4 +205,59 @@ model ProviderProfile {
   maxTokens   Int      @default(1024)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+}
+
+// Connected GitHub account (Personal Access Token — GitHub removed password
+// auth in 2021 and never offered Google login, so a PAT is the one real path).
+model GithubAccount {
+  id        String        @id @default(cuid())
+  login     String        @unique
+  name      String        @default("")
+  email     String        @default("") // commit author email (optional)
+  avatarUrl String        @default("")
+  htmlUrl   String        @default("")
+  plan      String        @default("")
+  token     String // stored locally, never leaves the machine
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+  repos     GithubRepo[]
+}
+
+// A repository visible to the connected account — owned, collaborated or
+// organization member. Synced from GET /user/repos.
+model GithubRepo {
+  id            String         @id @default(cuid())
+  accountId     String
+  account       GithubAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  owner         String
+  name          String
+  fullName      String         @unique
+  private       Boolean        @default(false)
+  fork          Boolean        @default(false)
+  role          String         @default("owner") // owner | collaborator | organization_member
+  description   String         @default("")
+  htmlUrl       String         @default("")
+  defaultBranch String         @default("main")
+  pushedAt      String         @default("")
+  lastSyncedAt  DateTime       @default(now())
+  activity      GithubActivity[]
+}
+
+// Everything the AI did on a repository: commits, branches, PRs, merges,
+// forks, changelogs — with status + link so the GitHub view shows the work.
+model GithubActivity {
+  id        String     @id @default(cuid())
+  repoId    String
+  repo      GithubRepo @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  kind      String // commit | branch | pull_request | merge | fork | changelog | review | sync
+  title     String
+  detail    String     @default("")
+  status    String     @default("done") // pending | running | done | failed
+  refUrl    String     @default("") // link to the commit / PR on github.com
+  payload   String     @default("{}") // JSON extras (files, additions, checks…)
+  sessionId String     @default("") // chat session that triggered it (if any)
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  @@index([repoId, createdAt])
 }

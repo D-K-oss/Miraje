@@ -22,6 +22,7 @@ import {
   Brain,
   Check,
   ChevronDown,
+  Clock,
   Cloud,
   Copy,
   CornerDownLeft,
@@ -55,6 +56,8 @@ import { loadSettings, useMiraje } from "@/lib/miraje/store";
 import { useChatStream } from "@/lib/miraje/chat-stream";
 import {
   PERSONAS,
+  parseTrace,
+  type AgentTrace,
   type AiEngineInfo,
   type AttachmentMeta,
   type ChatMessage,
@@ -100,6 +103,13 @@ const MODELS: { id: string; label: string }[] = [
   { id: "miraje-reason", label: "Miraje Reason — deep thinking" },
   { id: "miraje-swift", label: "Miraje Swift — fast" },
 ];
+
+// Conversation column width (Settings → Appearance → Chat width).
+const CHAT_WIDTHS: Record<"narrow" | "medium" | "wide", string> = {
+  narrow: "40rem",
+  medium: "48rem",
+  wide: "64rem",
+};
 
 const SUGGESTIONS = [
   "Search the web for today's top AI news",
@@ -219,11 +229,127 @@ function phaseLabel(phase: string | null): string | null {
       return "Working with tools…";
     case "thinking":
       return "Thinking…";
+    case "queued":
+      return "Queued — starts when the current task finishes…";
     case "streaming":
       return "Writing the answer…";
     default:
       return null;
   }
+}
+
+function phaseIcon(phase: string): typeof Globe {
+  if (phase.startsWith("search")) return Globe;
+  if (phase === "skills") return Wrench;
+  if (phase === "queued") return Clock;
+  return Brain;
+}
+
+function formatSecs(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Process panel — the persistent record of how an answer was made    */
+/* (thinking, web search, OCR/skills, every tool call). It lives with  */
+/* the assistant message in the DB, so it survives chat switches and   */
+/* page reloads and NEVER disappears.                                  */
+/* ------------------------------------------------------------------ */
+
+function ProcessTrace({ trace, defaultOpen = false }: { trace: AgentTrace; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [thinkOpen, setThinkOpen] = useState(false);
+
+  const steps = trace.tools.length;
+  const failed = trace.tools.filter((t) => t.ok === false).length;
+  const searched = trace.phases.some((p) => p.phase.startsWith("search"));
+
+  return (
+    <div className="mb-2 overflow-hidden rounded-lg border border-border/70 bg-secondary/30">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+      >
+        <Brain className="size-3" />
+        Process
+        <span className="font-normal opacity-70">
+          · {steps > 0 ? `${steps} step${steps > 1 ? "s" : ""}` : "direct"}
+          {trace.reasoning ? " · thinking" : ""}
+          {searched ? " · web search" : ""}
+          {failed > 0 ? ` · ${failed} failed` : ""}
+          {trace.durationMs > 0 ? ` · ${formatSecs(trace.durationMs)}` : ""}
+        </span>
+        {trace.stopped && (
+          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-1.5 py-px text-[10px] text-amber-600 dark:text-amber-400">
+            stopped
+          </span>
+        )}
+        <ChevronDown className={cn("ml-auto size-3 transition-transform", open && "rotate-180")} />
+      </button>
+      {open && (
+        <div className="max-h-72 space-y-2.5 overflow-y-auto border-t border-border/60 px-3 py-2.5">
+          {/* timeline of phases + tools, interleaved by time */}
+          <ul className="space-y-1">
+            {[...trace.phases.map((p) => ({ at: p.at, kind: "phase" as const, phase: p })),
+              ...trace.tools.map((t) => ({ at: t.at, kind: "tool" as const, tool: t }))]
+              .sort((a, b) => a.at - b.at)
+              .slice(0, 160)
+              .map((item, i) =>
+                item.kind === "phase" ? (
+                  <li key={`p${i}`} className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                    {(() => {
+                      const Icon = phaseIcon(item.phase.phase);
+                      return <Icon className="size-3 shrink-0" />;
+                    })()}
+                    <span>{phaseLabel(item.phase.phase) ?? item.phase.phase}</span>
+                    {item.phase.detail && (
+                      <span className="min-w-0 flex-1 truncate opacity-60">— {item.phase.detail}</span>
+                    )}
+                  </li>
+                ) : (
+                  <li key={`t${i}`} className="flex items-center gap-2 text-[11px]">
+                    {item.tool.ok === false ? (
+                      <X className="size-3 shrink-0 text-destructive" />
+                    ) : (
+                      <Check className="size-3 shrink-0 text-primary" />
+                    )}
+                    <Wrench className="size-3 shrink-0 text-muted-foreground" />
+                    <span className="shrink-0 font-mono">{item.tool.name}</span>
+                    {item.tool.summary && (
+                      <span className="min-w-0 flex-1 truncate text-muted-foreground">— {item.tool.summary}</span>
+                    )}
+                  </li>
+                )
+              )}
+          </ul>
+
+          {trace.reasoning && (
+            <div className="overflow-hidden rounded-lg border border-border/60">
+              <button
+                type="button"
+                onClick={() => setThinkOpen((v) => !v)}
+                aria-expanded={thinkOpen}
+                className="flex w-full items-center gap-1.5 bg-secondary/40 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <Brain className="size-3" /> Thinking process
+                <span className="font-normal opacity-60">({trace.reasoning.length.toLocaleString()} chars)</span>
+                <ChevronDown className={cn("ml-auto size-3 transition-transform", thinkOpen && "rotate-180")} />
+              </button>
+              {thinkOpen && (
+                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap border-t border-border/60 px-3 py-2 font-mono text-[11px] leading-relaxed text-muted-foreground">
+                  {trace.reasoning}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -722,6 +848,7 @@ export default function ChatView() {
   const messages = activeId ? storeMessages[activeId] ?? [] : [];
   const live = activeId ? liveMap[activeId] : undefined;
   const streaming = live?.running ?? false;
+  const queued = live?.queued ?? false;
   const liveSources = live?.sources ?? [];
   const streamText = live?.streamText ?? "";
   const phase = live?.phase ?? null;
@@ -739,6 +866,8 @@ export default function ChatView() {
   const [displayName, setDisplayName] = useState("");
   const [sendOnEnter, setSendOnEnter] = useState(true);
   const [showTimestamps, setShowTimestamps] = useState(false);
+  const [bubbleStyle, setBubbleStyle] = useState<"bubble" | "flat">("bubble");
+  const [chatWidth, setChatWidth] = useState<"narrow" | "medium" | "wide">("medium");
   const [atBottom, setAtBottom] = useState(true);
 
   const [promptsOpen, setPromptsOpen] = useState(false);
@@ -797,6 +926,8 @@ export default function ChatView() {
     setDisplayName(s.displayName);
     setSendOnEnter(s.sendOnEnter);
     setShowTimestamps(Boolean(s.showTimestamps));
+    setBubbleStyle(s.bubbleStyle ?? "bubble");
+    setChatWidth(s.chatWidth ?? "medium");
     void refreshSessions();
     // Restore the last open conversation so coming back to Chat feels native.
     const restore = chatSessionId ?? useChatStream.getState().activeChatId;
@@ -811,6 +942,30 @@ export default function ChatView() {
         if (!chatSessionId && data.default) setPersona(data.default);
       })
       .catch(() => {});
+    // Live-reload appearance while the Settings view is open in another tab.
+    const syncAppearance = () => {
+      const cur = loadSettings();
+      setBubbleStyle(cur.bubbleStyle ?? "bubble");
+      setChatWidth(cur.chatWidth ?? "medium");
+      setShowTimestamps(Boolean(cur.showTimestamps));
+    };
+    window.addEventListener("miraje-theme-change", syncAppearance);
+    return () => window.removeEventListener("miraje-theme-change", syncAppearance);
+  }, []);
+
+  // Prefill dropped by another view (e.g. GitHub "Ask AI to work on this").
+  useEffect(() => {
+    const prefill = useMiraje.getState().chatPrefill;
+    if (prefill) {
+      useMiraje.setState({ chatPrefill: null });
+      setInput(prefill);
+      const ta = taRef.current;
+      if (ta) {
+        ta.style.height = "auto";
+        ta.style.height = `${Math.min(ta.scrollHeight, 144)}px`;
+        ta.focus();
+      }
+    }
   }, []);
 
   // react to cross-view navigation (command palette, search, …)
@@ -1228,7 +1383,7 @@ export default function ChatView() {
 
   const send = async () => {
     const content = input.trim();
-    if ((!content && pending.length === 0) || streaming) return;
+    if ((!content && pending.length === 0) || streaming || queued) return;
 
     let sessionId = activeId;
     if (!sessionId) {
@@ -1258,13 +1413,16 @@ export default function ChatView() {
     setAtBottom(true);
 
     // The SSE loop lives in the global store: it keeps running (and updating)
-    // while the user switches to any other section and comes back.
+    // while the user switches to any other section and comes back. If another
+    // task is already running, this one is QUEUED and starts automatically
+    // when it finishes (tasks run one by one).
     useChatStream.getState().startStream({
       sessionId: sid,
       content,
       attachmentIds: sentAttachments.map((a) => a.id),
       userMessage: userMsg,
       model,
+      sessionTitle: sessions.find((x) => x.id === sid)?.title,
     });
   };
 
@@ -1570,7 +1728,10 @@ export default function ChatView() {
                 </div>
               </div>
             ) : (
-              <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6">
+              <div
+                className="mx-auto flex w-full flex-col gap-6 px-4 py-6"
+                style={{ maxWidth: CHAT_WIDTHS[chatWidth] }}
+              >
                 {messages.map((m) =>
                   m.role === "user" ? (
                     <div key={m.id} className="flex justify-end">
@@ -1583,7 +1744,14 @@ export default function ChatView() {
                           </div>
                         )}
                         {m.content && (
-                          <div className="whitespace-pre-wrap rounded-2xl bg-secondary px-4 py-2.5 text-sm">
+                          <div
+                            className={cn(
+                              "whitespace-pre-wrap text-sm",
+                              bubbleStyle === "flat"
+                                ? "border-l-2 border-border pl-3"
+                                : "rounded-2xl bg-secondary px-4 py-2.5"
+                            )}
+                          >
                             {m.content}
                           </div>
                         )}
@@ -1613,6 +1781,13 @@ export default function ChatView() {
                             </>
                           )}
                         </div>
+                        {/* The persistent process panel: every step the AI took
+                            (thinking, search, OCR/skills, tool calls) stays
+                            attached to this answer forever. */}
+                        {(() => {
+                          const tr = parseTrace(m.trace);
+                          return tr ? <ProcessTrace trace={tr} /> : null;
+                        })()}
                         <div className="md-body text-sm">
                           <MarkdownContent
                             content={m.content}
@@ -1629,7 +1804,7 @@ export default function ChatView() {
                   )
                 )}
 
-                {streaming && (
+                {(streaming || queued) && (
                   <div className="flex gap-3">
                     <img
                       src="/miraje-logo.png"
@@ -1637,18 +1812,35 @@ export default function ChatView() {
                       className="mt-0.5 size-6 shrink-0 rounded-md border border-border bg-card"
                     />
                     <div className="min-w-0 max-w-[85%]">
-                      {/* live activity line: phase + detail + elapsed seconds */}
-                      {phaseLabel(phase) && (
-                        <p className="anim-pulse-soft flex flex-wrap items-center gap-x-1.5 text-sm text-muted-foreground">
-                          <span>{phaseLabel(phase)}</span>
-                          {statusDetail && (
-                            <span className="max-w-[380px] truncate text-foreground/60">{statusDetail}</span>
+                      {queued && !streaming ? (
+                        <div className="flex items-center gap-2">
+                          <p className="anim-pulse-soft flex items-center gap-1.5 text-sm text-muted-foreground">
+                            <Clock className="size-3.5" />
+                            Queued — starts when the current task finishes…
+                          </p>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={stop}
+                            className="h-7 rounded-lg px-2 text-[11px] text-muted-foreground"
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      ) : (
+                        <>
+                          {/* live activity line: phase + detail + elapsed seconds */}
+                          {phaseLabel(phase) && (
+                            <p className="anim-pulse-soft flex flex-wrap items-center gap-x-1.5 text-sm text-muted-foreground">
+                              <span>{phaseLabel(phase)}</span>
+                              {statusDetail && (
+                                <span className="max-w-[380px] truncate text-foreground/60">{statusDetail}</span>
+                              )}
+                              {elapsedSec > 3 && (
+                                <span className="text-xs tabular-nums opacity-60">· {elapsedSec}s</span>
+                              )}
+                            </p>
                           )}
-                          {elapsedSec > 3 && (
-                            <span className="text-xs tabular-nums opacity-60">· {elapsedSec}s</span>
-                          )}
-                        </p>
-                      )}
                       {reasoningText && (
                         <div className="mt-2 overflow-hidden rounded-lg border border-border/70 bg-secondary/30">
                           <button
@@ -1722,6 +1914,8 @@ export default function ChatView() {
                           </p>
                         )
                       )}
+                        </>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1754,7 +1948,7 @@ export default function ChatView() {
 
         {/* Composer */}
         <div className="border-t border-border">
-          <div className="mx-auto w-full max-w-3xl px-4 py-3">
+          <div className="mx-auto w-full px-4 py-3" style={{ maxWidth: CHAT_WIDTHS[chatWidth] }}>
             <div className="rounded-2xl border border-border bg-card px-3 py-2 transition-shadow focus-within:ring-1 focus-within:ring-ring/40">
               {(pending.length > 0 || uploading) && (
                 <div className="mb-1.5 flex flex-wrap gap-1.5">
@@ -1817,10 +2011,11 @@ export default function ChatView() {
                   >
                     <BookOpen className="size-4" />
                   </Button>
-                  {streaming ? (
+                  {streaming || queued ? (
                     <Button
                       size="icon"
-                      aria-label="Stop generating"
+                      aria-label={queued ? "Cancel queued task" : "Stop generating"}
+                      title={queued ? "Cancel queued task" : "Stop generating"}
                       onClick={stop}
                       className="size-9 rounded-full"
                     >

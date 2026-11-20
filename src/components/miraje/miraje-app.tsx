@@ -17,12 +17,14 @@ import SkillsView from "@/components/miraje/views/skills-view";
 import CookbookView from "@/components/miraje/views/cookbook-view";
 import { PromptsView } from "@/components/miraje/views/prompts-view";
 import DocumentsView from "@/components/miraje/views/documents-view";
+import GithubView from "@/components/miraje/views/github-view";
 import NotesView from "@/components/miraje/views/notes-view";
 import TasksView from "@/components/miraje/views/tasks-view";
 import { CalendarView } from "@/components/miraje/views/calendar-view";
 import MailView from "@/components/miraje/views/mail-view";
 import GalleryView from "@/components/miraje/views/gallery-view";
 import { SettingsView } from "@/components/miraje/views/settings-view";
+import { TaskNotifications } from "@/components/miraje/task-notifications";
 
 const VIEWS = {
   home: HomeView,
@@ -34,6 +36,7 @@ const VIEWS = {
   cookbook: CookbookView,
   prompts: PromptsView,
   documents: DocumentsView,
+  github: GithubView,
   notes: NotesView,
   tasks: TasksView,
   calendar: CalendarView,
@@ -82,6 +85,7 @@ export function MirajeApp() {
       {!focusMode && <StatusFooter />}
       <CommandPalette />
       <MobileNav />
+      <TaskNotifications />
     </div>
   );
 }
