@@ -69,6 +69,48 @@ export async function setAgentEffort(value: unknown): Promise<EffortValue> {
   return v;
 }
 
+/* ------------------------------- API pacing ------------------------------- */
+
+/**
+ * Minimum pause between AI requests to the OpenAI-compatible endpoint.
+ * Rate-limited/free endpoints punish back-to-back calls; pacing keeps
+ * long multi-round tasks alive instead of tripping 429 after 429.
+ * 0 = off. Default 7s per user request; the provider request layer floors
+ * its learned adaptive spacing with this value.
+ */
+export const PACING_KEY = "agent.apiPacing";
+export const PACING_VALUES = ["0", "3000", "5000", "7000", "10000", "15000"] as const;
+export type PacingValue = (typeof PACING_VALUES)[number];
+export const DEFAULT_PACING: PacingValue = "7000";
+
+let pacingCache: { value: number; at: number } | null = null;
+
+export async function getApiPacingMs(): Promise<number> {
+  if (pacingCache && Date.now() - pacingCache.at < 15_000) return pacingCache.value;
+  let ms = Number(DEFAULT_PACING);
+  try {
+    const row = await db.setting.findUnique({ where: { key: PACING_KEY } });
+    if (row && (PACING_VALUES as readonly string[]).includes(row.value)) ms = Number(row.value);
+  } catch {
+    /* storage unavailable → default */
+  }
+  pacingCache = { value: ms, at: Date.now() };
+  return ms;
+}
+
+export async function setApiPacing(value: unknown): Promise<PacingValue> {
+  if (typeof value !== "string" || !(PACING_VALUES as readonly string[]).includes(value)) {
+    throw new Error(`Invalid pacing value. Allowed: ${PACING_VALUES.join(", ")} (milliseconds)`);
+  }
+  await db.setting.upsert({
+    where: { key: PACING_KEY },
+    update: { value },
+    create: { key: PACING_KEY, value },
+  });
+  pacingCache = { value: Number(value), at: Date.now() };
+  return value as PacingValue;
+}
+
 /* ------------------------------ stop registry ------------------------------ */
 
 function stopRegistry(): Set<string> {

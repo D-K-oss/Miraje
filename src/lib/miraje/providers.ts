@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { db } from "@/lib/db";
 import { messageHasImages, messageText, stripImages, type LlmMessage } from "./server";
 import { llmCompleteZai } from "./zai-engine";
+import { getApiPacingMs } from "./agent-config";
 import { modelsDir, ensureDir } from "./workspace";
 
 /* ------------------------------------------------------------------ */
@@ -444,8 +445,13 @@ async function openaiFetch(
   const st = rateStateFor(baseUrl);
 
   return enqueueOn(st, async () => {
+    // FAIL-SAFE: the user's configured pacing (Settings → Task effort → API
+    // pacing, default 7s) floors the learned spacing so back-to-back requests
+    // to rate-limited endpoints never happen in the first place.
+    const pacing = await getApiPacingMs().catch(() => 0);
+    const spacing = Math.max(st.minIntervalMs, pacing);
     // Hold the slot until this request's start respects the learned spacing.
-    const waitMs = Math.max(0, st.lastStartAt + st.minIntervalMs - Date.now());
+    const waitMs = Math.max(0, st.lastStartAt + spacing - Date.now());
     if (waitMs > 0) await sleep(waitMs, signal);
     st.lastStartAt = Date.now();
 
@@ -619,6 +625,8 @@ export interface StreamResult {
   reasoning: string;
   /** true when the provider actually streamed (vs a fallback chunk-feed). */
   streamed: boolean;
+  /** provider-reported finish reason ("length" = cut off mid-reply). */
+  finishReason?: string;
 }
 
 /**
@@ -673,8 +681,10 @@ async function openaiStreamInner(
   if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
   const st = rateStateFor(cfg.baseUrl);
 
-  // Respect the learned spacing without holding the queue.
-  const waitMs = Math.max(0, st.lastStartAt + st.minIntervalMs - Date.now());
+  // Respect the learned spacing + the user's configured pacing without
+  // holding the queue.
+  const pacing = await getApiPacingMs().catch(() => 0);
+  const waitMs = Math.max(0, st.lastStartAt + Math.max(st.minIntervalMs, pacing) - Date.now());
   if (waitMs > 0) await sleep(waitMs, signal);
 
   let attempt = 0;
@@ -733,10 +743,33 @@ async function openaiStreamInner(
     let text = "";
     let reasoning = "";
     let errorMsg = "";
+    let finishReason = "";
+
+    /** FAIL-SAFE — stall watchdog: a read that never resolves (dead socket,
+     *  provider froze mid-stream) breaks the wait after 90s of silence
+     *  instead of hanging the whole task forever. */
+    const STALL_MS = 90_000;
+    const readWithStall = (): Promise<ReadableStreamReadResult<Uint8Array>> =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`Stream stalled — no tokens for ${Math.round(STALL_MS / 1000)}s; the provider connection went silent mid-reply.`)),
+          STALL_MS
+        );
+        reader.read().then(
+          (v) => {
+            clearTimeout(timer);
+            resolve(v);
+          },
+          (e) => {
+            clearTimeout(timer);
+            reject(e);
+          }
+        );
+      });
 
     try {
       for (;;) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readWithStall();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
@@ -755,6 +788,8 @@ async function openaiStreamInner(
           }
           const errText = typeof evt.error === "string" ? evt.error : evt.error?.message;
           if (errText) errorMsg = errText;
+          const fr = evt.choices?.[0]?.finish_reason;
+          if (fr) finishReason = fr;
           const delta = evt.choices?.[0]?.delta;
           if (!delta) continue;
           const r = delta.reasoning_content;
@@ -784,7 +819,7 @@ async function openaiStreamInner(
       text = reasoning.trim();
       handlers.onContent(text);
     }
-    if (text.trim()) return { text, reasoning, streamed: true };
+    if (text.trim()) return { text, reasoning, streamed: true, finishReason: finishReason || undefined };
 
     // Empty stream — same recovery ladder as openaiComplete.
     if (attempt < 3) {

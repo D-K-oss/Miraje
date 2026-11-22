@@ -1921,8 +1921,21 @@ export default function ChatView() {
                 )}
 
                 {errorText && !streaming && (
-                  <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive">
-                    {errorText}
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive">
+                    <span className="min-w-0 flex-1 break-words">{errorText}</span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        useChatStream.getState().continueStream({
+                          sessionId: activeId!,
+                          sessionTitle: sessions.find((s) => s.id === activeId)?.title,
+                        })
+                      }
+                      className="h-8 shrink-0 rounded-lg border-destructive/40 bg-card px-2.5 text-xs font-normal text-destructive hover:bg-destructive/15 hover:text-destructive"
+                    >
+                      <Play className="size-3" /> Continue task
+                    </Button>
                   </div>
                 )}
               </div>

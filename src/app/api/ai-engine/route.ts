@@ -10,7 +10,7 @@ import {
 } from "@/lib/miraje/providers";
 import { getSearchConfig } from "@/lib/miraje/search";
 import { learningEnabled } from "@/lib/miraje/learning";
-import { getAgentEffort, setAgentEffort } from "@/lib/miraje/agent-config";
+import { getAgentEffort, setAgentEffort, getApiPacingMs, setApiPacing } from "@/lib/miraje/agent-config";
 import { db } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
@@ -26,6 +26,7 @@ export async function GET() {
     openaiModels = await openaiListModels(provider.baseUrl, provider.apiKey);
   }
   const lastLearning = (await db.setting.findUnique({ where: { key: "learning.lastAction" } }))?.value ?? "";
+  const apiPacingMs = await getApiPacingMs();
   const [providers, activeProviderId] = await Promise.all([
     listProviderProfiles(),
     activeProviderProfileId(),
@@ -46,7 +47,7 @@ export async function GET() {
     search,
     learning,
     lastLearning,
-    agent: { maxRounds: effort.value, label: effort.label },
+    agent: { maxRounds: effort.value, label: effort.label, apiPacing: String(apiPacingMs) },
   });
 }
 
@@ -103,6 +104,14 @@ export async function PUT(req: NextRequest) {
       await setAgentEffort((body.agent as Record<string, unknown>).maxRounds);
     } catch (err) {
       return NextResponse.json({ error: err instanceof Error ? err.message : "invalid effort" }, { status: 400 });
+    }
+  }
+
+  if (body.agent && typeof body.agent === "object" && typeof (body.agent as Record<string, unknown>).apiPacing === "string") {
+    try {
+      await setApiPacing((body.agent as Record<string, unknown>).apiPacing);
+    } catch (err) {
+      return NextResponse.json({ error: err instanceof Error ? err.message : "invalid pacing" }, { status: 400 });
     }
   }
 

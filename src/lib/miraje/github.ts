@@ -213,14 +213,40 @@ export async function recordActivity(input: {
 
 /* ------------------------------ repo lookup ----------------------------- */
 
+/**
+ * Normalize whatever the model passes as "repo" into a clean owner/name:
+ * accepts "owner/name", github.com URLs (with /tree/branch suffixes),
+ * git@github.com:owner/name.git — and rejects garbage early so a bad
+ * argument fails in milliseconds with a helpful message instead of
+ * producing a confusing 404 (or worse, an ambiguous lookup).
+ */
+export function normalizeRepoRef(raw: string): string {
+  let s = (raw ?? "").trim();
+  const url = s.match(/github\.com\/([^/\s?#]+)\/([^/\s?#]+)/i);
+  if (url) s = `${url[1]}/${url[2]}`;
+  else {
+    const scp = s.match(/git@github\.com:([^/\s]+)\/([^/\s]+)/i);
+    if (scp) s = `${scp[1]}/${scp[2]}`;
+  }
+  s = s.replace(/\.git$/i, "").replace(/\/+$/, "").replace(/\s+/g, "");
+  if (!/^[\w.-]+\/[\w.-]+$/.test(s)) {
+    throw new GithubError(
+      `"${raw.trim().slice(0, 60)}" is not a valid repository reference. Pass repo exactly as "owner/name" (e.g. "octocat/hello-world") — the same fullName github_list_repos shows. github.com URLs are also accepted.`,
+      400
+    );
+  }
+  return s;
+}
+
 export async function resolveRepo(nameOrFullName: string) {
   const account = await getGithubAccount();
   if (!account) throw new GithubError("No GitHub account connected — ask the user to connect one in the GitHub section first.", 400);
-  const key = nameOrFullName.trim().toLowerCase();
-  const byFull = await db.githubRepo.findFirst({ where: { fullName: { equals: nameOrFullName.trim() } } });
-  if (byFull) return { account, repo: byFull };
+  const clean = normalizeRepoRef(nameOrFullName);
+  const key = clean.toLowerCase();
   const all = await db.githubRepo.findMany({ where: { accountId: account.id } });
-  const byName = all.filter((r) => r.name.toLowerCase() === key || r.fullName.toLowerCase() === key);
+  const byFull = all.find((r) => r.fullName.toLowerCase() === key);
+  if (byFull) return { account, repo: byFull };
+  const byName = all.filter((r) => r.name.toLowerCase() === key);
   if (byName.length === 1) return { account, repo: byName[0] };
   if (byName.length > 1) {
     throw new GithubError(
@@ -346,7 +372,7 @@ export interface GhPull {
   merged: boolean;
   merged_at: string | null;
   user: { login: string } | null;
-  head: { ref: string };
+  head: { ref: string; sha?: string };
   base: { ref: string };
   html_url: string;
   created_at: string;
@@ -401,6 +427,9 @@ export interface CheckRun {
   status: string;
   conclusion: string | null;
   html_url?: string;
+  details_url?: string;
+  id?: number;
+  output?: { title?: string | null; summary?: string | null } | null;
 }
 
 /** CI checks for a ref (commit sha / branch / PR number). */
@@ -410,6 +439,315 @@ export async function checkRuns(fullName: string, token: string, ref: string): P
     `/repos/${fullName}/commits/${encodeURIComponent(ref)}/check-runs`
   );
   return checks.check_runs ?? [];
+}
+
+/** Raw-text GitHub GET (follows redirects, returns "" on any failure). */
+async function ghText(token: string, path: string, maxBytes = 16_000, timeoutMs = 20_000): Promise<string> {
+  try {
+    const res = await fetch(`${API}${path}`, {
+      headers: { ...GH_HEADERS, Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+      cache: "no-store",
+    });
+    if (!res.ok) return "";
+    const text = await res.text();
+    // Logs grow chronologically — the interesting part (the error) is the END.
+    return text.length > maxBytes ? text.slice(-maxBytes) : text;
+  } catch {
+    return "";
+  }
+}
+
+export interface GhJob {
+  id: number;
+  name: string;
+  conclusion: string | null;
+  html_url?: string;
+  steps?: Array<{ name: string; conclusion: string | null }> | null;
+}
+
+/**
+ * Fetch the useful tail of a failing CI check's log. Ladder:
+ * 1. GitHub Actions checks → details_url carries the run id → jobs API →
+ *    first failed job's plain-text log (no zip handling needed).
+ * 2. Checks-API apps (Travis, Circle, …) → check-run logs endpoint (302 → text).
+ * 3. Neither works → the check's output.summary digest still helps.
+ */
+export async function tailCheckLog(
+  fullName: string,
+  token: string,
+  check: CheckRun
+): Promise<string> {
+  // 1) GitHub Actions run → per-job logs.
+  const runId = check.details_url?.match(/\/actions\/runs\/(\d+)/)?.[1];
+  if (runId) {
+    try {
+      const jobs = await gh<{ jobs?: GhJob[] }>(
+        token,
+        `/repos/${fullName}/actions/runs/${runId}/jobs?per_page=20`,
+        { timeoutMs: 20_000 }
+      );
+      const list = jobs.jobs ?? [];
+      const failed =
+        list.find(
+          (j) => j.conclusion === "failure" || j.conclusion === "timed_out" || j.conclusion === "cancelled"
+        ) ?? list[0];
+      if (failed) {
+        const log = await ghText(token, `/repos/${fullName}/actions/jobs/${failed.id}/logs`, 16_000);
+        const steps = (failed.steps ?? [])
+          .filter((s) => s.conclusion && s.conclusion !== "success" && s.conclusion !== "skipped")
+          .map((s) => `${s.name}: ${s.conclusion}`)
+          .join(", ");
+        if (log) {
+          return `[Actions job ${failed.name}${steps ? ` — failed step: ${steps}` : ""}]\n${log}`;
+        }
+        if (steps) return `[Actions job ${failed.name}] failed steps: ${steps} (raw log not available — the token may need the Actions:read permission)`;
+      }
+    } catch {
+      /* fall through to check-run logs */
+    }
+  }
+  // 2) Checks-API log endpoint (302 → signed plain-text URL).
+  if (check.id) {
+    const log = await ghText(token, `/repos/${fullName}/check-runs/${check.id}/logs`, 16_000);
+    if (log) return log;
+  }
+  // 3) Digest only.
+  const digest = [check.output?.title, check.output?.summary].filter(Boolean).join(" — ");
+  return digest
+    ? `[${check.name}] ${digest.slice(0, 600)} (no raw log available — see ${check.html_url ?? "the check on GitHub"})`
+    : "";
+}
+
+/* ------------------------ compare / diff / commits ----------------------- */
+
+export interface GhCompareFile {
+  filename: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch?: string;
+}
+export interface GhCompareResult {
+  status: string;
+  aheadBy: number;
+  behindBy: number;
+  totalCommits: number;
+  commits: Array<{ sha: string; message: string; date: string; author: string }>;
+  files: GhCompareFile[];
+}
+
+/** Compare two refs (branches / shas) — the diff between them. */
+export async function compareRefs(
+  fullName: string,
+  token: string,
+  base: string,
+  head: string
+): Promise<GhCompareResult> {
+  const res = await gh<{
+    status: string;
+    ahead_by: number;
+    behind_by: number;
+    total_commits: number;
+    commits?: Array<{ sha: string; commit: { message: string; author?: { name?: string; date?: string } | null } }>;
+    files?: GhCompareFile[];
+  }>(
+    token,
+    `/repos/${fullName}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`,
+    { timeoutMs: 30_000 }
+  );
+  return {
+    status: res.status,
+    aheadBy: res.ahead_by ?? 0,
+    behindBy: res.behind_by ?? 0,
+    totalCommits: res.total_commits ?? 0,
+    commits: (res.commits ?? []).map((c) => ({
+      sha: c.sha,
+      message: c.commit.message.split("\n")[0],
+      date: c.commit.author?.date ?? "",
+      author: c.commit.author?.name ?? "?",
+    })),
+    files: res.files ?? [],
+  };
+}
+
+export interface GhCommitDetail {
+  sha: string;
+  message: string;
+  author: string;
+  date: string;
+  htmlUrl: string;
+  stats?: { additions?: number; deletions?: number; total?: number } | null;
+  files: GhCompareFile[];
+}
+
+/** One commit with its diff (files + patches). */
+export async function getCommit(
+  fullName: string,
+  token: string,
+  sha: string
+): Promise<GhCommitDetail> {
+  const res = await gh<{
+    sha: string;
+    html_url: string;
+    commit: { message: string; author?: { name?: string; date?: string } | null };
+    stats?: { additions?: number; deletions?: number; total?: number } | null;
+    files?: GhCompareFile[];
+  }>(token, `/repos/${fullName}/commits/${encodeURIComponent(sha)}`);
+  return {
+    sha: res.sha,
+    message: res.commit.message,
+    author: res.commit.author?.name ?? "?",
+    date: res.commit.author?.date ?? "",
+    htmlUrl: res.html_url,
+    stats: res.stats ?? null,
+    files: res.files ?? [],
+  };
+}
+
+/** Files (with patches) of a pull request. */
+export async function pullFiles(
+  fullName: string,
+  token: string,
+  number: number,
+  perPage = 30
+): Promise<GhCompareFile[]> {
+  return gh<GhCompareFile[]>(
+    token,
+    `/repos/${fullName}/pulls/${number}/files?per_page=${perPage}`
+  );
+}
+
+/* --------------------------- delete / close / issues --------------------------- */
+
+/** Delete a file via the Contents API (one commit, needs the file's sha). */
+export async function deleteFile(opts: {
+  fullName: string;
+  token: string;
+  path: string;
+  branch: string;
+  message: string;
+}): Promise<{ commitSha: string }> {
+  const clean = opts.path.replace(/^\/+/, "");
+  const apiPath = `/repos/${opts.fullName}/contents/${clean.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(opts.branch)}`;
+  const existing = await gh<{ sha?: string }>(opts.token, apiPath);
+  if (!existing || typeof existing.sha !== "string") {
+    throw new GithubError(`"${clean}" was not found on ${opts.branch} — nothing to delete.`, 404);
+  }
+  const res = await gh<{ commit: { sha: string } }>(
+    opts.token,
+    `/repos/${opts.fullName}/contents/${clean.split("/").map(encodeURIComponent).join("/")}`,
+    {
+      method: "DELETE",
+      body: JSON.stringify({
+        message: opts.message,
+        sha: existing.sha,
+        branch: opts.branch,
+      }),
+    }
+  );
+  return { commitSha: res.commit.sha };
+}
+
+/** Close a pull request without merging. */
+export async function closePull(fullName: string, token: string, number: number): Promise<GhPull> {
+  return gh<GhPull>(token, `/repos/${fullName}/pulls/${number}`, {
+    method: "PATCH",
+    body: JSON.stringify({ state: "closed" }),
+  });
+}
+
+export interface GhIssue {
+  number: number;
+  title: string;
+  state: string;
+  html_url: string;
+  user: { login: string } | null;
+  comments?: number;
+  labels?: Array<{ name: string }>;
+  pull_request?: unknown;
+}
+
+/** List repository issues (PRs excluded). */
+export async function listIssues(
+  fullName: string,
+  token: string,
+  state: "open" | "closed" | "all" = "open"
+): Promise<GhIssue[]> {
+  const issues = await gh<GhIssue[]>(
+    token,
+    `/repos/${fullName}/issues?state=${state}&per_page=30&sort=updated&direction=desc`
+  );
+  return issues.filter((i) => !i.pull_request);
+}
+
+export async function createIssue(opts: {
+  fullName: string;
+  token: string;
+  title: string;
+  body?: string;
+  labels?: string[];
+}): Promise<{ number: number; htmlUrl: string }> {
+  const res = await gh<{ number: number; html_url: string }>(
+    opts.token,
+    `/repos/${opts.fullName}/issues`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        title: opts.title,
+        body: opts.body ?? "",
+        ...(opts.labels?.length ? { labels: opts.labels } : {}),
+      }),
+    }
+  );
+  return { number: res.number, htmlUrl: res.html_url };
+}
+
+/** Comment on an issue OR pull request (same API). */
+export async function commentOnIssue(
+  fullName: string,
+  token: string,
+  number: number,
+  body: string
+): Promise<{ htmlUrl: string }> {
+  const res = await gh<{ html_url: string }>(
+    token,
+    `/repos/${fullName}/issues/${number}/comments`,
+    { method: "POST", body: JSON.stringify({ body }) }
+  );
+  return { htmlUrl: res.html_url };
+}
+
+/** Delete a branch (ref). Refuses to be used on the default branch at the call site. */
+export async function deleteBranch(fullName: string, token: string, branch: string): Promise<void> {
+  await gh(token, `/repos/${fullName}/git/refs/heads/${encodeURIComponent(branch)}`, {
+    method: "DELETE",
+  });
+}
+
+export interface GhCodeMatch {
+  path: string;
+  htmlUrl: string;
+  fragments: string[];
+}
+
+/** Search code inside one repository (names + content). */
+export async function searchCode(
+  fullName: string,
+  token: string,
+  query: string
+): Promise<GhCodeMatch[]> {
+  const q = encodeURIComponent(`repo:${fullName} ${query.trim()}`);
+  const res = await gh<{ items?: Array<{ path: string; html_url: string; text_matches?: Array<{ fragment?: string }> }> }>(
+    token,
+    `/search/code?q=${q}&per_page=20`,
+    { headers: { Accept: "application/vnd.github.text-match+json" }, timeoutMs: 25_000 }
+  );
+  return (res.items ?? []).map((i) => ({
+    path: i.path,
+    htmlUrl: i.html_url,
+    fragments: (i.text_matches ?? []).map((m) => m.fragment ?? "").filter(Boolean),
+  }));
 }
 
 export interface GhCommit {

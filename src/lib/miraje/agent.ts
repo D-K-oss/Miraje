@@ -49,6 +49,7 @@ Example — searching the web:
 Rules:
 - The block MUST contain exactly one JSON object with a "name" string and an "args" object. No commentary inside the block.
 - Emit AT MOST ONE tool block per reply, as the LAST thing in your reply. After the block, write nothing else and stop.
+- Keep the JSON COMPACT and emit it COMPLETE in one go — never split a tool call across turns; short string args; repo names as "owner/name".
 - After each call you will receive a message starting with "TOOL RESULT" — then continue.
 - When you have everything you need, write the final answer to the user in plain Markdown with NO tool block.
 - Never invent tool results. Never call a tool that does not exist.
@@ -100,6 +101,63 @@ function argStr(args: Record<string, unknown>, key: string, fallback = ""): stri
 function argInt(args: Record<string, unknown>, key: string, fallback: number): number {
   const v = Number(args[key]);
   return Number.isFinite(v) && v > 0 ? Math.trunc(v) : fallback;
+}
+
+/* --------------------------- tool fail-safes --------------------------- */
+
+/** Hard ceiling per tool execution — a stuck handler can never freeze the
+ *  agent loop: the call resolves with a friendly "timed out" outcome. */
+const TOOL_TIMEOUT_MS = 120_000;
+/** Generous ceiling for tools that legitimately take minutes (downloads,
+ *  skill scripts) while managing their own progress internally. */
+const LONG_TOOL_TIMEOUT_MS = 300_000;
+const LONG_TOOLS = new Set(["run_skill", "download_file"]);
+
+class ToolTimeout extends Error {
+  ms: number;
+  constructor(ms: number) {
+    super(`timed out after ${Math.round(ms / 1000)}s`);
+    this.name = "ToolTimeout";
+    this.ms = ms;
+  }
+}
+
+function withToolTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new ToolTimeout(ms)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
+/**
+ * Extract the "repo" argument every github_* tool needs (models also spell
+ * it "repository", "full_name" or paste a URL). Validation/normalization
+ * happens inside resolveRepo (normalizeRepoRef): garbage like "repolink hre"
+ * fails in milliseconds with guidance instead of a confusing 404.
+ */
+function ghRepoArg(args: Record<string, unknown>): { ok: boolean; value: string; outcome?: ToolOutcome } {
+  const raw = argStr(args, "repo") || argStr(args, "repository") || argStr(args, "full_name") || argStr(args, "url");
+  if (!raw.trim()) {
+    return {
+      ok: false,
+      value: "",
+      outcome: {
+        ok: false,
+        summary: "missing repo argument",
+        payload: `Error: the "repo" argument is required. Pass the full "owner/name" exactly as github_list_repos shows it (github.com URLs are also accepted).`,
+      },
+    };
+  }
+  return { ok: true, value: raw };
 }
 
 /* ----------------------- skill-file helpers (safe) ------------------------ */
@@ -741,10 +799,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_repo_info {\"repo\": \"owner/name\"} — details of one repository: description, branches count hint, recent AI activity and the latest commits.",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const [commits, pulls, activity] = await Promise.all([
           gh.listCommits(repo.fullName, account.token, undefined, 10).catch(() => []),
           gh.listPulls(repo.fullName, account.token, "open").catch(() => []),
@@ -769,10 +827,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_list_branches {\"repo\": \"owner/name\"} — all branches of the repository.",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const branches = await gh.listBranches(repo.fullName, account.token);
         return {
           ok: true,
@@ -786,10 +844,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_list_files {\"repo\": \"owner/name\", \"branch\": \"main\", \"path\": \"src\"} — list one directory of the repository (omit path for the root).",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const branch = argStr(args, "branch") || repo.defaultBranch;
         const dir = argStr(args, "path") || argStr(args, "dir");
         const entries = await gh.listTree(repo.fullName, account.token, branch, dir);
@@ -807,10 +865,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_read_file {\"repo\": \"owner/name\", \"path\": \"src/index.ts\", \"branch\": \"main\"} — read a file's content from the repository.",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const branch = argStr(args, "branch") || repo.defaultBranch;
         const path = argStr(args, "path") || argStr(args, "file");
         if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the file 'path'." };
@@ -829,10 +887,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_create_branch {\"repo\": \"owner/name\", \"branch\": \"feature/x\", \"from\": \"main\"} — create a new branch (from defaults to the default branch).",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const branch = argStr(args, "branch") || argStr(args, "name");
         if (!branch) return { ok: false, summary: "missing branch name", payload: "Error: provide the new 'branch' name." };
         const from = argStr(args, "from") || argStr(args, "base") || repo.defaultBranch;
@@ -855,10 +913,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_write_file {\"repo\": \"owner/name\", \"path\": \"src/x.ts\", \"content\": \"...\", \"message\": \"why\", \"branch\": \"feature/x\"} — create or update ONE file as a commit (this is how you write code). ALWAYS work on a feature branch, never the default branch.",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const path = argStr(args, "path") || argStr(args, "file");
         const content = argStr(args, "content");
         const message = argStr(args, "message") || `update ${path}`;
@@ -893,10 +951,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_create_pr {\"repo\": \"owner/name\", \"title\": \"...\", \"head\": \"feature/x\", \"base\": \"main\", \"body\": \"description of the change\"} — open a pull request.",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const title = argStr(args, "title");
         const head = argStr(args, "head") || argStr(args, "branch");
         const base = argStr(args, "base") || repo.defaultBranch;
@@ -905,18 +963,28 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
           return { ok: false, summary: "missing title/head", payload: "Error: github_create_pr needs 'title' and 'head' (the feature branch)." };
         }
         const pr = await gh.createPull({ fullName: repo.fullName, token: account.token, title, head, base, body });
+        // FAIL-SAFE — verify the PR actually exists before reporting success.
+        let verified: string;
+        try {
+          const check = await gh.getPull(repo.fullName, account.token, pr.number);
+          verified =
+            `VERIFIED: the PR exists — state ${check.state.toUpperCase()}, ${check.head.ref} → ${check.base.ref}` +
+            (check.draft ? " (draft)" : "") + ".";
+        } catch {
+          verified = `Created with number #${pr.number}, but the verification re-read failed — confirm with github_verify_pr before building on it.`;
+        }
         await gh.recordActivity({
           repoId: repo.id,
           kind: "pull_request",
           title: `PR #${pr.number}: ${title}`,
           detail: `${head} → ${base}`,
           refUrl: pr.html_url,
-          payload: { number: pr.number, head, base },
+          payload: { number: pr.number, head, base, verified: true },
         });
         return {
           ok: true,
           summary: `PR #${pr.number} opened`,
-          payload: `Pull request #${pr.number} opened: ${pr.html_url}\n(${head} → ${base}). The user can review and merge it, or you can merge with github_merge_pr once checks pass.`,
+          payload: `Pull request #${pr.number} opened: ${pr.html_url}\n(${head} → ${base}). ${verified}\nNext: review the change with github_pr_diff, then watch CI with github_pr_checks. The user can review and merge it, or you can merge with github_merge_pr once checks pass.`,
         };
       });
     },
@@ -925,28 +993,41 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_merge_pr {\"repo\": \"owner/name\", \"pr\": 12, \"method\": \"squash\"} — merge a pull request (method: squash | merge | rebase, default squash).",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const num = argInt(args, "pr", argInt(args, "number", 0));
         if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number to merge." };
         const method = (argStr(args, "method") || "squash") as "squash" | "merge" | "rebase";
         const pr = await gh.getPull(repo.fullName, account.token, num);
         if (pr.merged) return { ok: true, summary: `PR #${num} already merged`, payload: `PR #${num} was already merged.` };
         await gh.mergePull({ fullName: repo.fullName, token: account.token, number: num, method });
+        // FAIL-SAFE — re-read the PR and verify the merge actually landed.
+        const after = await gh.getPull(repo.fullName, account.token, num);
+        if (!after.merged) {
+          return {
+            ok: false,
+            summary: `PR #${num} NOT merged`,
+            payload:
+              `The merge request was accepted but the PR is still ${after.state.toUpperCase()} (mergeable: ${after.mergeable ?? "unknown"}). ` +
+              `A branch protection rule, review requirement or failing check may have blocked it. Check github_pr_checks, resolve the blocker, then retry.`,
+          };
+        }
         await gh.recordActivity({
           repoId: repo.id,
           kind: "merge",
           title: `Merged PR #${num}: ${pr.title}`,
           detail: `method: ${method}`,
           refUrl: pr.html_url,
-          payload: { number: num, method },
+          payload: { number: num, method, verified: true },
         });
         return {
           ok: true,
-          summary: `PR #${num} merged`,
-          payload: `Pull request #${num} ("${pr.title}") was merged into ${repo.fullName} using ${method}. The changes are now on ${pr.base.ref}.`,
+          summary: `PR #${num} merged ✓`,
+          payload:
+            `VERIFIED: Pull request #${num} ("${pr.title}") is now MERGED into ${repo.fullName}:${after.base.ref} (${method}). ` +
+            `The changes are live on ${after.base.ref}. Optional cleanup: delete the feature branch with github_delete_branch.`,
         };
       });
     },
@@ -955,10 +1036,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_list_prs {\"repo\": \"owner/name\", \"state\": \"open\"} — list pull requests (state: open | closed | all, default open).",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const state = (argStr(args, "state") || "open") as "open" | "closed" | "all";
         const pulls = await gh.listPulls(repo.fullName, account.token, state);
         if (!pulls.length) return { ok: true, summary: `no ${state} PRs`, payload: `No ${state} pull requests on ${repo.fullName}.` };
@@ -976,10 +1057,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_pr_checks {\"repo\": \"owner/name\", \"pr\": 12} — CI verifications (check runs) of a pull request or branch.",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const num = argInt(args, "pr", argInt(args, "number", 0));
         let ref = argStr(args, "branch");
         if (num) {
@@ -997,7 +1078,7 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
           payload:
             `Checks for ${repo.fullName}@${ref}:\n` +
             checks.map((c) => `- ${c.name}: ${c.conclusion ?? c.status}`).join("\n") +
-            `\nAll green = safe to merge; any failure = read the logs on GitHub before merging.`,
+            `\nAll green = safe to merge; any failure = call github_ci_logs on this PR to read the failing log before fixing it.`,
         };
       });
     },
@@ -1006,10 +1087,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_list_commits {\"repo\": \"owner/name\", \"branch\": \"main\", \"limit\": 30} — recent commits of the repository.",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const branch = argStr(args, "branch") || undefined;
         const limit = argInt(args, "limit", 30);
         const commits = await gh.listCommits(repo.fullName, account.token, branch, limit);
@@ -1027,14 +1108,12 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_fork {\"repo\": \"owner/name\"} — fork a repository into the connected account, then work on the fork.",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
         const account = (await gh.getGithubAccount())!;
         // Fork any repo the user names (it need not be in the synced set).
-        const target = repoArg.includes("/")
-          ? repoArg.trim()
-          : (await gh.resolveRepo(repoArg)).repo.fullName;
+        const target = gh.normalizeRepoRef(repoArg.value);
         const fork = await gh.forkRepo(target, account.token);
         await gh.recordActivity({
           repoId: (await db.githubRepo.findFirst({ where: { fullName: target } }))?.id ?? "",
@@ -1057,10 +1136,10 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     desc: "github_update_changelog {\"repo\": \"owner/name\", \"branch\": \"main\"} — regenerate CHANGELOG.md from recent commits and commit it (full flow, done for you).",
     requires: "github",
     handler: async (args) => {
-      const repoArg = argStr(args, "repo");
+      const repoArg = ghRepoArg(args);
       const gh = await import("./github");
       return ghGuard(async () => {
-        const { account, repo } = await gh.resolveRepo(repoArg);
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
         const branch = argStr(args, "branch") || repo.defaultBranch;
         const res = await gh.updateChangelog(repo.fullName, account.token, branch);
         await gh.recordActivity({
@@ -1075,6 +1154,396 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
           ok: true,
           summary: "changelog updated",
           payload: `CHANGELOG.md updated and committed on ${repo.fullName}:${branch} (${res.commitSha.slice(0, 7)}).\n\nNew entry:\n${res.entry}`,
+        };
+      });
+    },
+  },
+
+  /* -------- GitHub: diffing, verification, CI debugging, issues -------- */
+
+  github_compare: {
+    desc:
+      "github_compare {\"repo\": \"owner/name\", \"base\": \"main\", \"head\": \"feature/x\"} — compare two branches/commits: how far ahead/behind, the commits between them, and every changed file with its diff patch. Use it to review changes before opening a PR or to compare against a previous commit.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const base = argStr(args, "base") || repo.defaultBranch;
+        const head = argStr(args, "head") || argStr(args, "branch");
+        if (!head) return { ok: false, summary: "missing head", payload: "Error: provide 'head' (the branch/commit to compare against 'base')." };
+        const cmp = await gh.compareRefs(repo.fullName, account.token, base, head);
+        const adds = cmp.files.reduce((n, f) => n + f.additions, 0);
+        const dels = cmp.files.reduce((n, f) => n + f.deletions, 0);
+        return {
+          ok: true,
+          summary: `${base}...${head}: ${cmp.aheadBy} ahead, ${cmp.files.length} files`,
+          payload:
+            `Compare ${repo.fullName} ${base}...${head}: ${cmp.aheadBy} commits ahead, ${cmp.behindBy} behind (${cmp.status}).\n` +
+            `Commits:\n${cmp.commits.slice(0, 15).map((c) => `- ${c.sha.slice(0, 7)} ${c.message.slice(0, 80)} (${c.author})`).join("\n") || "(identical)"}\n\n` +
+            `Files changed (${cmp.files.length}, +${adds} −${dels}):\n` +
+            cmp.files
+              .slice(0, 10)
+              .map((f) => `- ${f.filename} (${f.status}, +${f.additions} −${f.deletions})${f.patch ? `\n  \`\`\`diff\n  ${f.patch.slice(0, 700).split("\n").join("\n  ")}\n  \`\`\`` : ""}`)
+              .join("\n") +
+            (cmp.files.length > 10 ? `\n(+${cmp.files.length - 10} more files — read specific ones with github_read_file)` : ""),
+        };
+      });
+    },
+  },
+  github_get_commit: {
+    desc:
+      "github_get_commit {\"repo\": \"owner/name\", \"sha\": \"abc1234\"} — one commit in full: message, author, stats and the diff of every file it touched. Short SHAs (7+ chars) work.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const sha = argStr(args, "sha") || argStr(args, "commit");
+        if (!sha) return { ok: false, summary: "missing sha", payload: "Error: provide the commit 'sha' (short is fine — get one from github_list_commits)." };
+        const c = await gh.getCommit(repo.fullName, account.token, sha);
+        return {
+          ok: true,
+          summary: `${c.sha.slice(0, 7)}: ${c.message.split("\n")[0].slice(0, 50)}`,
+          payload:
+            `Commit ${c.sha.slice(0, 7)} on ${repo.fullName}\n"${c.message.split("\n")[0]}" by ${c.author} (${c.date.slice(0, 10) || "?"})\n` +
+            `Link: ${c.htmlUrl}\n` +
+            (c.stats ? `Stats: +${c.stats.additions ?? 0} −${c.stats.deletions ?? 0} across ${c.files.length} file(s)\n` : "") +
+            `\nChanges:\n` +
+            c.files
+              .slice(0, 10)
+              .map((f) => `- ${f.filename} (${f.status}, +${f.additions} −${f.deletions})${f.patch ? `\n  \`\`\`diff\n  ${f.patch.slice(0, 700).split("\n").join("\n  ")}\n  \`\`\`` : ""}`)
+              .join("\n") +
+            (c.files.length > 10 ? `\n(+${c.files.length - 10} more — compare with github_compare for the full picture)` : ""),
+        };
+      });
+    },
+  },
+  github_pr_diff: {
+    desc:
+      "github_pr_diff {\"repo\": \"owner/name\", \"pr\": 12} — the full diff of a pull request: every changed file with its patch. Review your own work with it BEFORE asking for a merge.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const num = argInt(args, "pr", argInt(args, "number", 0));
+        if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number." };
+        const pr = await gh.getPull(repo.fullName, account.token, num);
+        const files = await gh.pullFiles(repo.fullName, account.token, num);
+        const adds = files.reduce((n, f) => n + f.additions, 0);
+        const dels = files.reduce((n, f) => n + f.deletions, 0);
+        return {
+          ok: true,
+          summary: `PR #${num}: ${files.length} files, +${adds} −${dels}`,
+          payload:
+            `Diff of PR #${num} "${pr.title}" (${pr.head.ref} → ${pr.base.ref}): ${files.length} files, +${adds} −${dels}.\n\n` +
+            files
+              .slice(0, 12)
+              .map((f) => `- ${f.filename} (${f.status}, +${f.additions} −${f.deletions})${f.patch ? `\n  \`\`\`diff\n  ${f.patch.slice(0, 800).split("\n").join("\n  ")}\n  \`\`\`` : ""}`)
+              .join("\n") +
+            (files.length > 12 ? `\n(+${files.length - 12} more files)` : ""),
+        };
+      });
+    },
+  },
+  github_verify_pr: {
+    desc:
+      "github_verify_pr {\"repo\": \"owner/name\", \"pr\": 12} — re-check a pull request against the GitHub API and report what is ACTUALLY true: state (open/closed/merged), mergeability, CI checks, changed files. Use it after creating or merging to make sure the PR is really done.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const num = argInt(args, "pr", argInt(args, "number", 0));
+        if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number to verify." };
+        const pr = await gh.getPull(repo.fullName, account.token, num);
+        const [checks, files] = await Promise.all([
+          gh.checkRuns(repo.fullName, account.token, pr.head.sha ?? pr.head.ref).catch(() => []),
+          gh.pullFiles(repo.fullName, account.token, num, 30).catch(() => []),
+        ]);
+        const passed = checks.filter((c) => c.conclusion === "success").length;
+        const failed = checks.filter((c) => c.conclusion && c.conclusion !== "success" && c.conclusion !== "skipped");
+        const running = checks.filter((c) => !c.conclusion);
+        const stateWord = pr.merged ? "MERGED" : pr.state.toUpperCase();
+        return {
+          ok: true,
+          summary: `PR #${num}: ${stateWord}${pr.merged ? " ✓" : ""}`,
+          payload:
+            `VERIFICATION of PR #${num} "${pr.title}" on ${repo.fullName}:\n` +
+            `- state: ${stateWord}${pr.merged ? ` (merged at ${pr.merged_at ?? "?"})` : pr.state === "closed" ? " (closed WITHOUT merging)" : ""}${pr.draft ? " [draft]" : ""}\n` +
+            `- branches: ${pr.head.ref} → ${pr.base.ref}\n` +
+            `- mergeable: ${pr.mergeable === null ? "unknown (still computing)" : pr.mergeable ? "yes — no conflicts" : "NO — conflicts with the base branch must be resolved first"}\n` +
+            `- CI checks: ${checks.length ? `${passed} passed, ${failed.length} failed, ${running.length} running` : "none configured"}${failed.length ? ` — failing: ${failed.map((c) => c.name).join(", ")}` : ""}\n` +
+            `- changed files: ${files.length}${files.length ? ` (+${files.reduce((n, f) => n + f.additions, 0)} −${files.reduce((n, f) => n + f.deletions, 0)})` : ""}\n` +
+            `- link: ${pr.html_url}\n\n` +
+            (pr.merged
+              ? `The PR is confirmed MERGED — the work is done.`
+              : pr.state === "closed"
+                ? `The PR is closed and NOT merged — nothing was merged into ${pr.base.ref}.`
+                : failed.length
+                  ? `The PR is open but CI is failing — read the logs with github_ci_logs before merging.`
+                  : running.length
+                    ? `The PR is open and CI is still running — check again with github_pr_checks in a moment.`
+                    : `The PR is open, green and mergeable — safe to merge with github_merge_pr once the user approves.`),
+        };
+      });
+    },
+  },
+  github_ci_logs: {
+    desc:
+      "github_ci_logs {\"repo\": \"owner/name\", \"pr\": 12, \"name\": \"build\", \"tail\": 40} — debugging: fetch the tail of the failing CI log (or of the check named 'name'; omit pr and pass \"branch\" for a branch). Returns the actual error lines — diagnose, fix, push, re-check.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const num = argInt(args, "pr", argInt(args, "number", 0));
+        let ref = argStr(args, "branch") || argStr(args, "ref");
+        if (num) ref = (await gh.getPull(repo.fullName, account.token, num)).head.sha ?? ref;
+        if (!ref && !num) ref = repo.defaultBranch;
+        if (!ref) return { ok: false, summary: "missing pr/branch", payload: "Error: provide either 'pr' (number) or 'branch'." };
+        const nameFilter = argStr(args, "name").toLowerCase();
+        const tailLines = Math.min(argInt(args, "tail", 40), 80);
+        const checks = await gh.checkRuns(repo.fullName, account.token, ref);
+        if (!checks.length) {
+          return { ok: true, summary: "no checks configured", payload: `No CI checks run on ${repo.fullName}@${ref} — there is nothing to debug (no workflows configured, or none triggered).` };
+        }
+        const failing = checks.filter((c) => c.conclusion && c.conclusion !== "success" && c.conclusion !== "skipped" && c.conclusion !== "neutral");
+        const nameMatch = nameFilter ? checks.filter((c) => c.name.toLowerCase().includes(nameFilter)) : [];
+        const targets = (failing.length ? failing : nameMatch.length ? nameMatch : checks.filter((c) => !c.conclusion)).slice(0, 2);
+        const chosen = targets.length ? targets : checks.slice(0, 2);
+        if (!failing.length && !nameMatch.length && checks.every((c) => c.conclusion === "success")) {
+          return {
+            ok: true,
+            summary: `all ${checks.length} checks green`,
+            payload: `All ${checks.length} checks on ${repo.fullName}@${ref} PASSED (${checks.map((c) => c.name).join(", ")}). Nothing to debug — the build is green.`,
+          };
+        }
+        const parts: string[] = [];
+        for (const c of chosen) {
+          const raw = await gh.tailCheckLog(repo.fullName, account.token, c);
+          const tailed = raw ? raw.split("\n").slice(-tailLines).join("\n") : "";
+          parts.push(
+            `Check "${c.name}": ${c.conclusion ?? c.status}\n` +
+            (tailed ? `\`\`\`\n${tailed}\n\`\`\`` : "(no log text available — open the check on GitHub or check the token's Actions read permission)") +
+            (c.html_url ? `\nDetails: ${c.html_url}` : "")
+          );
+        }
+        return {
+          ok: true,
+          summary: `${chosen.length} check log${chosen.length > 1 ? "s" : ""} on ${ref}`,
+          payload:
+            `CI logs for ${repo.fullName}@${ref} (checks: ${checks.map((c) => `${c.name}=${c.conclusion ?? c.status}`).join(", ")}).\n\n` +
+            parts.join("\n\n") +
+            `\n\nFix the cause, commit with github_write_file to the same branch, then re-check with github_pr_checks.`,
+        };
+      });
+    },
+  },
+  github_search_code: {
+    desc:
+      "github_search_code {\"repo\": \"owner/name\", \"query\": \"function parseConfig\"} — search code inside the repository (file paths + matching fragments). Fast way to find where something is defined or used.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const query = argStr(args, "query") || argStr(args, "q") || argStr(args, "search");
+        if (!query) return { ok: false, summary: "missing query", payload: "Error: provide the search 'query'." };
+        const hits = await gh.searchCode(repo.fullName, account.token, query);
+        if (!hits.length) return { ok: true, summary: `no matches for "${query.slice(0, 40)}"`, payload: `No code in ${repo.fullName} matches "${query}". Try different terms (a symbol name, a string literal, a filename).` };
+        return {
+          ok: true,
+          summary: `${hits.length} matches for "${query.slice(0, 40)}"`,
+          payload:
+            `Code search "${query}" in ${repo.fullName} (${hits.length} matches):\n` +
+            hits
+              .slice(0, 15)
+              .map((h) => `- ${h.path}${h.fragments.length ? `\n  ${h.fragments[0].split("\n").slice(0, 3).map((l) => l.trim().slice(0, 120)).join(" ⏎ ")}` : ""}`)
+              .join("\n") +
+            `\nOpen any of them with github_read_file {"path": "…"}.`,
+        };
+      });
+    },
+  },
+  github_delete_file: {
+    desc:
+      "github_delete_file {\"repo\": \"owner/name\", \"path\": \"old.ts\", \"branch\": \"feature/x\", \"message\": \"why\"} — delete a file as one commit. Feature branches only, never the default branch.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const path = argStr(args, "path") || argStr(args, "file");
+        const branch = argStr(args, "branch");
+        const message = argStr(args, "message") || `delete ${path}`;
+        if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the 'path' of the file to delete." };
+        if (!branch || branch === repo.defaultBranch) {
+          return {
+            ok: false,
+            summary: "refusing to delete on the default branch",
+            payload: `Do deletions on a feature branch (github_create_branch first) and pass its name as "branch" — deleting directly on ${repo.defaultBranch} is not allowed. Then open a pull request with github_create_pr.`,
+          };
+        }
+        const res = await gh.deleteFile({ fullName: repo.fullName, token: account.token, path, branch, message });
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "commit",
+          title: message.split("\n")[0],
+          detail: `deleted ${path} on ${branch}`,
+          refUrl: `${repo.htmlUrl}/commit/${res.commitSha}`,
+          payload: { path, branch, sha: res.commitSha, deleted: true },
+        });
+        return {
+          ok: true,
+          summary: `deleted ${path}`,
+          payload: `Deleted "${path}" from ${repo.fullName}:${branch} (commit ${res.commitSha.slice(0, 7)}). Continue with more changes or open a pull request with github_create_pr.`,
+        };
+      });
+    },
+  },
+  github_close_pr: {
+    desc: "github_close_pr {\"repo\": \"owner/name\", \"pr\": 12} — close a pull request WITHOUT merging (rejected/superseded work).",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const num = argInt(args, "pr", argInt(args, "number", 0));
+        if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number to close." };
+        const after = await gh.closePull(repo.fullName, account.token, num);
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "pull_request",
+          title: `Closed PR #${num}: ${after.title}`,
+          detail: "closed without merging",
+          refUrl: after.html_url,
+          payload: { number: num, closed: true },
+        });
+        return {
+          ok: true,
+          summary: `PR #${num} closed`,
+          payload: `VERIFIED: PR #${num} ("${after.title}") is now ${after.state.toUpperCase()}${after.merged ? " (but it shows as merged!)" : " — closed without merging"}. Link: ${after.html_url}`,
+        };
+      });
+    },
+  },
+  github_pr_comment: {
+    desc: "github_pr_comment {\"repo\": \"owner/name\", \"pr\": 12, \"body\": \"...\"} — post a comment on a pull request (e.g. your verification notes or an explanation of the fix).",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const num = argInt(args, "pr", argInt(args, "number", 0));
+        const body = argStr(args, "body") || argStr(args, "comment");
+        if (!num || !body) return { ok: false, summary: "missing pr/body", payload: "Error: github_pr_comment needs 'pr' (number) and 'body' (the comment text)." };
+        const res = await gh.commentOnIssue(repo.fullName, account.token, num, body);
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "pull_request",
+          title: `Commented on PR #${num}`,
+          detail: body.split("\n")[0].slice(0, 120),
+          refUrl: res.htmlUrl,
+          payload: { number: num, comment: true },
+        });
+        return {
+          ok: true,
+          summary: `commented on PR #${num}`,
+          payload: `Comment posted on PR #${num}: ${res.htmlUrl}`,
+        };
+      });
+    },
+  },
+  github_list_issues: {
+    desc: "github_list_issues {\"repo\": \"owner/name\", \"state\": \"open\"} — list the repository's issues (open by default; pull requests are excluded).",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const state = (argStr(args, "state") || "open") as "open" | "closed" | "all";
+        const issues = await gh.listIssues(repo.fullName, account.token, state);
+        if (!issues.length) return { ok: true, summary: `no ${state} issues`, payload: `No ${state} issues on ${repo.fullName}.` };
+        return {
+          ok: true,
+          summary: `${issues.length} ${state} issues`,
+          payload:
+            `Issues (${state}) on ${repo.fullName}:\n` +
+            issues.map((i) => `#${i.number} [${i.state}] ${i.title}${i.labels?.length ? ` (${i.labels.map((l) => l.name).join(", ")})` : ""} — by ${i.user?.login ?? "?"}${i.comments ? `, ${i.comments} comments` : ""}`).join("\n"),
+        };
+      });
+    },
+  },
+  github_create_issue: {
+    desc: "github_create_issue {\"repo\": \"owner/name\", \"title\": \"...\", \"body\": \"details\", \"labels\": \"bug,ci\"} — open an issue to record a bug, a failing check you cannot fix, or follow-up work.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const title = argStr(args, "title");
+        const body = argStr(args, "body") || argStr(args, "description");
+        const labelsRaw = args.labels;
+        const labels = Array.isArray(labelsRaw)
+          ? labelsRaw.filter((l): l is string => typeof l === "string").slice(0, 5)
+          : typeof labelsRaw === "string" && labelsRaw.trim()
+            ? labelsRaw.split(",").map((l) => l.trim()).filter(Boolean).slice(0, 5)
+            : [];
+        if (!title) return { ok: false, summary: "missing title", payload: "Error: github_create_issue needs a 'title'." };
+        const res = await gh.createIssue({ fullName: repo.fullName, token: account.token, title, body, labels });
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "issue",
+          title: `Issue #${res.number}: ${title}`,
+          refUrl: res.htmlUrl,
+          payload: { number: res.number, labels },
+        });
+        return {
+          ok: true,
+          summary: `issue #${res.number} created`,
+          payload: `Issue #${res.number} created on ${repo.fullName}: ${res.htmlUrl}${labels.length ? ` (labels: ${labels.join(", ")})` : ""}.`,
+        };
+      });
+    },
+  },
+  github_delete_branch: {
+    desc: "github_delete_branch {\"repo\": \"owner/name\", \"branch\": \"feature/x\"} — delete a feature branch (cleanup after a merge). The default branch can never be deleted.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const branch = argStr(args, "branch") || argStr(args, "name");
+        if (!branch) return { ok: false, summary: "missing branch name", payload: "Error: provide the 'branch' to delete." };
+        if (branch === repo.defaultBranch) {
+          return { ok: false, summary: "refusing to delete the default branch", payload: `"${branch}" is the default branch of ${repo.fullName} — it cannot be deleted.` };
+        }
+        await gh.deleteBranch(repo.fullName, account.token, branch);
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "branch",
+          title: `Deleted branch ${branch}`,
+          refUrl: `${repo.htmlUrl}/branches`,
+          payload: { branch, deleted: true },
+        });
+        return {
+          ok: true,
+          summary: `branch ${branch} deleted`,
+          payload: `Branch "${branch}" deleted from ${repo.fullName}.`,
         };
       });
     },
@@ -1127,7 +1596,7 @@ function tryParseLooseJson(text: string): Record<string, unknown> | null {
   }
 }
 
-export function extractToolCalls(text: string): { calls: ToolCall[]; clean: string } {
+export function extractToolCalls(text: string): { calls: ToolCall[]; clean: string; truncated: boolean } {
   const calls: ToolCall[] = [];
   const parseInner = (raw: string): ToolCall | null => {
     const trimmed = raw.trim();
@@ -1160,15 +1629,35 @@ export function extractToolCalls(text: string): { calls: ToolCall[]; clean: stri
   }
   if (calls.length) {
     clean = text.replace(TOOL_BLOCK_RE, "").trim();
-    return { calls: calls.slice(0, 1), clean }; // one call per turn keeps the loop predictable
+    return { calls: calls.slice(0, 1), clean, truncated: false }; // one call per turn keeps the loop predictable
   }
   // Fallback: a bare JSON object with "name"/"tool" as the whole reply
   const trimmed = text.trim();
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
     const call = parseInner(trimmed);
-    if (call) return { calls: [call], clean: "" };
+    if (call) return { calls: [call], clean: "", truncated: false };
   }
-  return { calls: [], clean };
+  // FAIL-SAFE: the model ATTEMPTED a tool call that could not be parsed.
+  // `truncated` lets the agent loop ask for a clean re-emit instead of
+  // ending the whole task with a garbled half-call as the "final answer":
+  //  - a ```tool fence opened but never closed (stream cut mid-JSON);
+  //  - complete fences whose JSON is broken (parsed into no call);
+  //  - a bare JSON tool object that is broken or cut mid-way.
+  const openIdx = text.indexOf("```tool");
+  const fenceClosed = openIdx < 0 || /```tool\s*\r?\n[\s\S]*?\r?\n?\s*```/.test(text.slice(openIdx));
+  const completeFenceUnparsed = openIdx >= 0 && /```tool[\s\S]*?```/.test(text);
+  const toolNameRe = /"name"\s*:\s*"[^"]*(?:github_|web_search|webfetch|fetch|read_page|download_file|send_email|use_skill|run_skill|create_skill)/i;
+  // A cut always happens at the END of the reply — only inspect the tail.
+  const tail = trimmed.slice(-300);
+  const bareJsonCut = toolNameRe.test(tail) && !trimmed.endsWith("}") && !trimmed.endsWith("```");
+  const bareJsonBroken = trimmed.startsWith("{") && trimmed.endsWith("}") && toolNameRe.test(trimmed);
+  const truncated = !fenceClosed || completeFenceUnparsed || bareJsonCut || bareJsonBroken;
+  // Strip complete-but-unparseable fences and any trailing partial fence
+  // from the clean text so half-written JSON never reaches the user.
+  clean = text.replace(TOOL_BLOCK_RE, "");
+  if (openIdx >= 0 && !fenceClosed) clean = clean.slice(0, Math.max(0, clean.indexOf("```tool")));
+  else if (bareJsonCut || bareJsonBroken) clean = clean.replace(/^\s*\{[\s\S]*$/, "").trim();
+  return { calls: [], clean: clean.trim(), truncated };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1203,13 +1692,19 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
         "",
         "# GitHub — how to work on repositories",
         "",
-        "You manage the user's REAL GitHub repositories (owned and collaborated): reading and writing code, branches, commits, pull requests, merges, forks and changelogs.",
-        "1. Start with github_list_repos or github_repo_info to see what exists.",
-        "2. READ before writing: github_list_files → github_read_file until you fully understand the affected code.",
-        "3. NEVER commit to the default branch. Create a feature branch (github_create_branch), write files there (github_write_file, one commit per file), then open a PR (github_create_pr) with a clear description of what and why.",
-        "4. Check CI with github_pr_checks before merging; merge with github_merge_pr only when the user asked for it or approved.",
-        "5. When asked for a changelog, github_update_changelog does the whole flow.",
-        "6. Multi-file change = multiple github_write_file calls on the same branch — keep going round by round until the task is complete.",
+        "You manage the user's REAL GitHub repositories (owned and collaborated): reading and writing code, branches, commits, pull requests, merges, forks, issues and changelogs.",
+        "1. Start with github_list_repos. The \"repo\" argument is ALWAYS the full \"owner/name\" exactly as listed (a github.com URL is also accepted) — never invent, abbreviate or guess names.",
+        "2. READ before writing: github_list_files → github_read_file until you fully understand the affected code. github_search_code locates symbols/strings fast.",
+        "3. NEVER commit to the default branch. Create a feature branch (github_create_branch), write files there (github_write_file, one commit per file), delete obsolete files with github_delete_file, then open a PR (github_create_pr).",
+        "4. REVIEW YOURSELF: before opening the PR (or after each push) use github_pr_diff, github_compare base...head or github_get_commit to see the exact changes — catch your own mistakes before the user does.",
+        "5. VERIFY every action completed: github_create_pr and github_merge_pr auto-verify; re-check any PR anytime with github_verify_pr (state, mergeable, CI, files). Never ASSUME — verify.",
+        "6. TESTING = CI checks: github_pr_checks lists them. When one fails, github_ci_logs reads the failing log tail — diagnose the error, fix the code, push another commit, re-check. NEVER merge with failing checks (unless the user explicitly insists).",
+        "7. Merge with github_merge_pr only when checks pass AND the user asked for it or approved.",
+        "8. Issues: github_list_issues reviews known bugs; github_create_issue records new ones (e.g. a failing check you cannot fix, follow-up work); github_pr_comment posts your verification notes on the PR.",
+        "9. Cleanup: github_delete_branch removes a merged feature branch (never the default); github_close_pr closes a rejected PR without merging.",
+        "10. Multi-file change = multiple github_write_file calls on the same branch — keep going round by round until the task is complete.",
+        "11. Keep tool calls COMPACT: one fenced block, valid JSON, short string args. If a call was cut off or came back malformed, re-emit the complete call — do not split it across turns.",
+        "12. When asked for a changelog, github_update_changelog does the whole flow.",
         "",
       ].join("\n")
     : "";
@@ -1292,15 +1787,71 @@ const TOOL_ALIASES: Record<string, string> = {
   github_checks: "github_pr_checks",
   github_commits: "github_list_commits",
   github_changelog: "github_update_changelog",
+  // Task-28 additions — compare/diff, verification, CI debugging, issues.
+  github_compare: "github_compare",
+  github_diff: "github_compare",
+  compare_commits: "github_compare",
+  compare: "github_compare",
+  diff_branches: "github_compare",
+  github_commit_info: "github_get_commit",
+  github_show_commit: "github_get_commit",
+  github_commit_diff: "github_get_commit",
+  github_pr_files: "github_pr_diff",
+  pr_diff: "github_pr_diff",
+  github_diff_pr: "github_pr_diff",
+  github_pr_verify: "github_verify_pr",
+  verify_pr: "github_verify_pr",
+  github_check_pr: "github_verify_pr",
+  github_pr_status: "github_verify_pr",
+  github_ci_logs: "github_ci_logs",
+  github_logs: "github_ci_logs",
+  ci_logs: "github_ci_logs",
+  github_action_logs: "github_ci_logs",
+  github_debug_ci: "github_ci_logs",
+  github_read_logs: "github_ci_logs",
+  github_test: "github_pr_checks",
+  github_search: "github_search_code",
+  search_code: "github_search_code",
+  github_find: "github_search_code",
+  github_grep: "github_search_code",
+  github_delete: "github_delete_file",
+  github_remove_file: "github_delete_file",
+  github_rm: "github_delete_file",
+  github_close_pull_request: "github_close_pr",
+  close_pr: "github_close_pr",
+  github_comment: "github_pr_comment",
+  comment_pr: "github_pr_comment",
+  github_review_comment: "github_pr_comment",
+  github_issues: "github_list_issues",
+  github_issue: "github_list_issues",
+  list_issues: "github_list_issues",
+  create_issue: "github_create_issue",
+  github_open_issue: "github_create_issue",
+  github_bug: "github_create_issue",
+  github_delete_branch: "github_delete_branch",
+  delete_branch: "github_delete_branch",
+  github_remove_branch: "github_delete_branch",
 };
 
 export async function runToolCall(call: ToolCall): Promise<ToolOutcome> {
   const name = TOOL_ALIASES[call.name.toLowerCase().replace(/[\s_]+/g, "_")] ?? call.name;
   const builtin = BUILTIN_TOOLS[name] ?? BUILTIN_TOOLS[call.name];
   if (builtin) {
+    // FAIL-SAFE: every tool gets a hard timeout so a stuck handler (hung
+    // socket, endless loop, oversized work) can never freeze the whole task.
+    const budget = LONG_TOOLS.has(name) ? LONG_TOOL_TIMEOUT_MS : TOOL_TIMEOUT_MS;
     try {
-      return await builtin.handler(call.args);
+      return await withToolTimeout(Promise.resolve(builtin.handler(call.args)), budget);
     } catch (err) {
+      if (err instanceof ToolTimeout) {
+        return {
+          ok: false,
+          summary: `${call.name} timed out`,
+          payload:
+            `Tool ${call.name} timed out after ${Math.round(err.ms / 1000)}s and was aborted. ` +
+            `Narrow the request and retry: smaller path/range, one file or step at a time, shorter content. Do not repeat the exact same oversized call.`,
+        };
+      }
       return {
         ok: false,
         summary: `${call.name} crashed`,
@@ -1314,7 +1865,10 @@ export async function runToolCall(call: ToolCall): Promise<ToolOutcome> {
     (s) => s.id === call.name || s.name.toLowerCase() === call.name.toLowerCase()
   );
   if (asSkill) {
-    return BUILTIN_TOOLS.run_skill.handler({ id: asSkill.id, ...call.args });
+    return withToolTimeout(
+      Promise.resolve(BUILTIN_TOOLS.run_skill.handler({ id: asSkill.id, ...call.args })),
+      LONG_TOOL_TIMEOUT_MS
+    );
   }
   return {
     ok: false,

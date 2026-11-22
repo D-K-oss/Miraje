@@ -682,7 +682,7 @@ export function SettingsView() {
   const setEffort = async (value: string) => {
     if (!engine) return;
     const prev = engine.agent?.maxRounds ?? "10";
-    setEngine({ ...engine, agent: { ...(engine.agent ?? { label: "" }), maxRounds: value } });
+    setEngine({ ...engine, agent: { ...(engine.agent ?? { label: "", apiPacing: "7000" }), maxRounds: value } });
     try {
       await apiSend("api/ai-engine", "PUT", { agent: { maxRounds: value } });
       const labels: Record<string, string> = {
@@ -694,8 +694,29 @@ export function SettingsView() {
       };
       toast.success(`Task effort: ${labels[value] ?? value}`);
     } catch {
-      setEngine({ ...engine, agent: { ...(engine.agent ?? { label: "" }), maxRounds: prev } });
+      setEngine({ ...engine, agent: { ...(engine.agent ?? { label: "", apiPacing: "7000" }), maxRounds: prev } });
       toast.error("Could not save the effort setting");
+    }
+  };
+
+  const setPacing = async (value: string) => {
+    if (!engine) return;
+    const prev = engine.agent?.apiPacing ?? "7000";
+    setEngine({ ...engine, agent: { ...(engine.agent ?? { label: "" }), apiPacing: value } });
+    try {
+      await apiSend("api/ai-engine", "PUT", { agent: { apiPacing: value } });
+      const labels: Record<string, string> = {
+        "0": "Off — no pause",
+        "3000": "3 seconds",
+        "5000": "5 seconds",
+        "7000": "7 seconds",
+        "10000": "10 seconds",
+        "15000": "15 seconds",
+      };
+      toast.success(`API pacing: ${labels[value] ?? value}`);
+    } catch {
+      setEngine({ ...engine, agent: { ...(engine.agent ?? { label: "" }), apiPacing: prev } });
+      toast.error("Could not save the pacing setting");
     }
   };
 
@@ -1451,6 +1472,32 @@ export function SettingsView() {
                 request before it must wrap up. <span className="font-medium">Infinite</span> keeps working — reading
                 skills, repairing broken scripts, retrying failures — until the task is fully complete or you press
                 Stop in the chat.
+              </p>
+            </div>
+            <Separator />
+            <div className="space-y-2">
+              <Label className="text-xs text-muted-foreground">API pacing — pause between AI requests</Label>
+              <Select
+                value={engine?.agent?.apiPacing ?? "7000"}
+                onValueChange={(v) => void setPacing(v)}
+              >
+                <SelectTrigger className="h-9 w-full max-w-sm rounded-lg" aria-label="API pacing">
+                  <SelectValue placeholder="7 seconds" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="0">Off — no pause (fast endpoints)</SelectItem>
+                  <SelectItem value="3000">3 seconds</SelectItem>
+                  <SelectItem value="5000">5 seconds</SelectItem>
+                  <SelectItem value="7000">7 seconds (recommended for free tiers)</SelectItem>
+                  <SelectItem value="10000">10 seconds</SelectItem>
+                  <SelectItem value="15000">15 seconds</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Minimum pause between requests to the AI endpoint. Free/rate-limited APIs reject back-to-back calls
+                and stall long multi-step tasks — pacing keeps every request inside the limit so the task runs to
+                100% without interruptions. The pause also applies automatically (and adapts) whenever the endpoint
+                reports a rate limit, even when set to Off.
               </p>
             </div>
           </CardContent>

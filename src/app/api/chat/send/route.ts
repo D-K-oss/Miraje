@@ -22,7 +22,7 @@ import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
 import { setGithubChatContext } from "@/lib/miraje/github";
 import { learnFromExchange } from "@/lib/miraje/learning";
-import { getAgentEffort, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
+import { getAgentEffort, getApiPacingMs, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
 import { KNOWN_FILE_EXT_RE } from "@/lib/miraje/download";
 
@@ -37,13 +37,17 @@ function sse(event: string, data: unknown): Uint8Array {
 
 /* Transient provider hiccups are worth a retry; real errors are not. */
 const TRANSIENT_PROVIDER_RE =
-  /empty completion|fetch failed|terminated|premature|network|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|timeout|aborted|overloaded|temporarily|too many requests|rate limit|429\b/i;
+  /empty completion|fetch failed|terminated|premature|network|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|timeout|aborted|overloaded|temporarily|too many requests|rate limit|429\b|stalled|cut off/i;
 
-/** Retry transient provider failures so one blip doesn't kill the whole task. */
+/** Retry transient provider failures so one blip doesn't kill the whole task.
+ * FAIL-SAFE: when a round has already EMITTED text to the user's screen, a
+ * retry would duplicate it — so mid-stream failures are never retried here;
+ * the loop's provider-failure path continues the task instead. */
 async function streamResilient(
   messages: LlmMessage[],
   handlers: StreamHandlers,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  hasEmitted?: () => boolean
 ): Promise<StreamResult> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -53,6 +57,7 @@ async function streamResilient(
       lastErr = err;
       if (signal?.aborted) throw err;
       const msg = err instanceof Error ? err.message : String(err);
+      if (hasEmitted?.()) throw err; // text already on screen — never duplicate
       if (attempt >= 3 || !TRANSIENT_PROVIDER_RE.test(msg)) throw err;
       // Honor a provider-stated cooldown ("7 seconds between messages").
       const cd = msg.match(/(\d+(?:\.\d+)?)\s*seconds?/i);
@@ -128,12 +133,16 @@ export async function POST(req: NextRequest) {
   const sessionId = body?.sessionId as string | undefined;
   const content = (body?.content as string | undefined)?.trim();
   const regenerate = Boolean(body?.regenerate);
+  /** Resume an interrupted run: no new user message is persisted — the route
+   *  injects a continuation instruction and the agent picks up where it stopped
+   *  (the “Continue task” button after a failed run). */
+  const continueTask = Boolean(body?.continue);
   const toolsEnabled = body?.tools !== false;
   const attachmentIds = Array.isArray(body?.attachmentIds)
     ? (body.attachmentIds as unknown[]).filter((x): x is string => typeof x === "string").slice(0, 8)
     : [];
 
-  if (!sessionId || (!regenerate && !content && !attachmentIds.length)) {
+  if (!sessionId || (!regenerate && !continueTask && !content && !attachmentIds.length)) {
     return new Response(JSON.stringify({ error: "sessionId and content (or attachments) are required" }), {
       status: 400,
       headers: { "Content-Type": "application/json" },
@@ -152,7 +161,7 @@ export async function POST(req: NextRequest) {
   }
 
   let userMessage: { id: string } | null = null;
-  if (!regenerate) {
+  if (!regenerate && !continueTask) {
     const created = await db.message.create({
       data: { sessionId, role: "user", content: content ?? "", model: "" },
     });
@@ -464,6 +473,17 @@ ${capped}`
 
         if (regenerate) {
           while (history.length && history[history.length - 1].role === "assistant") history.pop();
+        } else if (continueTask) {
+          // No persisted user message: instruct the agent to resume the
+          // interrupted task from where it stopped (last assistant turn may
+          // be a partial result — never redo completed steps).
+          history.push({
+            role: "user",
+            content:
+              "[CONTINUE] The previous attempt on this task was interrupted before it was complete (provider/rate-limit/timeout). " +
+              "Resume EXACTLY where it stopped: do NOT redo steps already completed (verify them if unsure), finish the remaining work with your tools, " +
+              "and then write the final answer. The last assistant message may be a partial result — continue from it, do not repeat it.",
+          });
         } else {
           const finalText =
             content || "(the user sent only file attachments — they are listed in the attached-file context above)";
@@ -547,26 +567,26 @@ ${capped}`
          * model writes them (real token streaming). When the model starts a
          * tool-call fence the raw JSON is withheld and the bubble is
          * reconciled to the pre-tool narration. Resolves with the FULL raw
-         * reply (tool blocks included).
+         * reply (tool blocks included) + the provider's finish reason.
          */
-        const streamRound = async (): Promise<{ text: string; stopped: boolean }> => {
+        const streamRound = async (): Promise<{ text: string; stopped: boolean; finishReason?: string }> => {
           const prefix = clientBubble; // narration from earlier rounds
           let roundText = "";
           let sent = 0;
           let fenceSeen = false;
-          let fenceAt = -1;
+          let emittedAny = false;
 
           const onContent = (d: string) => {
             if (isChatStopRequested(sessionId)) {
               if (!stopController.signal.aborted) stopController.abort();
               return;
             }
+            if (d) emittedAny = true;
             roundText += d;
             if (fenceSeen) return;
             const idx = roundText.indexOf(TOOL_FENCE_MARK);
             if (idx >= 0) {
               fenceSeen = true;
-              fenceAt = idx;
               pushReplace(prefix + roundText.slice(0, idx).trimEnd());
               return;
             }
@@ -578,6 +598,7 @@ ${capped}`
             }
           };
           const onReasoning = (d: string) => {
+            if (d) emittedAny = true;
             if (reasoningAccum.length < TRACE_REASONING_CAP) reasoningAccum += d;
             push("thinking", { text: d });
           };
@@ -587,13 +608,14 @@ ${capped}`
               llmMessages,
               { onContent, onReasoning },
               // 10 min guard per round; the stop button aborts sooner.
-              AbortSignal.any([stopController.signal, AbortSignal.timeout(600_000)])
+              AbortSignal.any([stopController.signal, AbortSignal.timeout(600_000)]),
+              () => emittedAny
             );
             if (!fenceSeen) {
               const rest = res.text.slice(sent);
               if (rest) pushDelta(rest);
             }
-            return { text: res.text, stopped: false };
+            return { text: res.text, stopped: false, finishReason: res.finishReason };
           } catch (err) {
             if (stopController.signal.aborted && isChatStopRequested(sessionId)) {
               // User pressed Stop: keep whatever was already on screen.
@@ -604,20 +626,37 @@ ${capped}`
         };
 
         let finalAnswer = "";
+        // FAIL-SAFE state: answer parts preserved across token-limit
+        // continuations, recovery counters for cut-off tool calls.
+        let answerPrefix = "";
+        let truncRetries = 0;
+        let lengthContinues = 0;
+        const pacingMs = await getApiPacingMs().catch(() => 0);
 
         for (;;) {
           if (isChatStopRequested(sessionId)) {
             stoppedByUser = true;
             break;
           }
-          pushStatus({
-            phase: "thinking",
-            detail: roundsUsed > 0 ? `step ${roundsUsed + 1}` : undefined,
-          });
+          if (pacingMs > 0 && roundsUsed + truncRetries + lengthContinues > 0) {
+            // The provider layer enforces the pause; this tells the user why
+            // there is a gap between steps (it is not stuck).
+            pushStatus({
+              phase: "thinking",
+              detail: `API pacing — pausing ${Math.round(pacingMs / 1000)}s between requests`,
+            });
+          } else {
+            pushStatus({
+              phase: "thinking",
+              detail: roundsUsed > 0 ? `step ${roundsUsed + 1}` : undefined,
+            });
+          }
           let reply: string;
+          let finishReason: string | undefined;
           try {
             const round = await streamRound();
             reply = round.text;
+            finishReason = round.finishReason;
             if (round.stopped) {
               stoppedByUser = true;
               finalAnswer = round.text;
@@ -625,7 +664,7 @@ ${capped}`
             }
           } catch (err) {
             providerFailures++;
-            if (providerFailures <= 2) {
+            if (providerFailures <= 4) {
               // Keep the task alive: tell the model the call failed and let it continue.
               llmMessages.push({
                 role: "user",
@@ -639,7 +678,7 @@ ${capped}`
             throw err;
           }
 
-          const { calls, clean } = extractToolCalls(reply);
+          const { calls, clean, truncated } = extractToolCalls(reply);
 
           // Round budget exhausted but the model still wants tools → force a
           // wrap-up answer instead of silently dropping the tool call.
@@ -657,13 +696,53 @@ ${capped}`
               stoppedByUser = true;
               finalAnswer = wrap.text;
             } else {
-              finalAnswer = extractToolCalls(wrap.text).clean || wrap.text;
+              finalAnswer = answerPrefix + (extractToolCalls(wrap.text).clean || wrap.text);
             }
             budgetExhausted = true;
             break;
           }
 
           if (!calls.length || !toolsEnabled) {
+            // FAIL-SAFE — the model attempted a tool call that was cut off
+            // mid-JSON or malformed (stream died / token ceiling). Ask for a
+            // clean re-emit instead of ending the task with a garbled half-call
+            // (this is the classic "stuck at github_list_files" freeze).
+            if (truncated && toolsEnabled && roundsUsed < roundLimit && truncRetries < 3) {
+              truncRetries++;
+              llmMessages.push({ role: "assistant", content: reply });
+              llmMessages.push({
+                role: "user",
+                content:
+                  `Your last tool call was CUT OFF or malformed (no closing fence / broken JSON) and could NOT be executed. ` +
+                  `Re-emit the complete tool call now: one \`\`\`tool block, valid JSON, compact args (repo = "owner/name"). No apology, no repetition of other content — just (optionally one short line of narration and) the tool call.`,
+              });
+              pushStatus({ phase: "thinking", detail: "re-emitting the cut-off tool call" });
+              continue;
+            }
+
+            // FAIL-SAFE — the reply hit the provider's token ceiling mid-answer:
+            // continue seamlessly from where it stopped (never leave a task
+            // truncated when rounds remain).
+            if (
+              finishReason === "length" &&
+              !truncated &&
+              lengthContinues < 2 &&
+              roundsUsed < roundLimit
+            ) {
+              lengthContinues++;
+              answerPrefix += clean || reply;
+              llmMessages.push({ role: "assistant", content: reply });
+              llmMessages.push({
+                role: "user",
+                content:
+                  `Your reply hit the provider's token limit and was cut off mid-way. Continue EXACTLY where you stopped — ` +
+                  `same language and format, no repetition of anything already written, no preamble. ` +
+                  `If a tool call was the thing cut off, re-emit the complete tool block instead.`,
+              });
+              pushStatus({ phase: "thinking", detail: "continuing — token limit reached" });
+              continue;
+            }
+
             // Give-up guard: the model refuses while the user asked for an
             // action and rounds remain → correct it and continue the loop.
             if (
@@ -724,7 +803,7 @@ ${capped}`
               pushStatus({ phase: "thinking", detail: "correcting course" });
               continue;
             }
-            finalAnswer = clean || reply;
+            finalAnswer = answerPrefix + (clean || reply);
             break;
           }
 

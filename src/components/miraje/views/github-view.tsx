@@ -24,6 +24,7 @@ import {
   ExternalLink,
   FileText,
   Folder,
+  CircleDot,
   GitCommitHorizontal,
   GitFork,
   GitPullRequest,
@@ -85,6 +86,8 @@ function KindIcon({ kind }: { kind: string }) {
       return <GitFork className={cls} />;
     case "changelog":
       return <BookText className={cls} />;
+    case "issue":
+      return <CircleDot className={cls} />;
     default:
       return <Github className={cls} />;
   }
@@ -917,18 +920,18 @@ export default function GithubView() {
           </div>
         )}
         <div className="min-w-0">
-          <p className="flex items-center gap-1.5 text-sm font-medium">
-            {account.name || account.login}
+          <p className="flex min-w-0 items-center gap-1.5 text-sm font-medium">
+            <span className="truncate">{account.name || account.login}</span>
             <a
               href={account.htmlUrl || `https://github.com/${account.login}`}
               target="_blank"
               rel="noreferrer"
-              className="font-mono text-xs text-muted-foreground hover:text-primary"
+              className="shrink-0 truncate font-mono text-xs text-muted-foreground hover:text-primary"
             >
               @{account.login}
             </a>
           </p>
-          <p className="text-xs text-muted-foreground">
+          <p className="truncate text-xs text-muted-foreground">
             {status.repos.length} repositories · {totalActivity} AI actions
             {account.plan ? ` · ${account.plan} plan` : ""}
           </p>
@@ -976,6 +979,45 @@ export default function GithubView() {
           </ul>
         </section>
       )}
+
+      {/* What the AI can do — instructions + one-click example prompts */}
+      <section aria-label="What the AI can do on GitHub" className="mb-5 rounded-xl border border-border bg-card p-4">
+        <div className="mb-1 flex items-center gap-2">
+          <MessageSquare className="size-4 text-primary" />
+          <h2 className="text-sm font-semibold">What the AI can do here</h2>
+        </div>
+        <p className="mb-3 text-xs text-muted-foreground">
+          Open the Chat section and just ask — the AI works GitHub by itself: reading and writing code, feature
+          branches, commits, pull requests, merges, diffs, CI logs, issues, forks and changelogs. It verifies every
+          action (PR exists, merge landed, checks green) and never commits straight to the default branch. Click an
+          example to try it:
+        </p>
+        <div className="grid gap-1.5 sm:grid-cols-2">
+          {[
+            "List my repositories and summarize what changed recently",
+            "Review the latest commits of owner/repo and compare them with the previous version",
+            "Show the diff between main and the newest branch on owner/repo",
+            "Open a pull request on owner/repo that adds a README section, then verify it exists",
+            "Read the failing CI logs on owner/repo, find the cause, fix it and open a PR",
+            "Verify the state of PR #1 on owner/repo: is it merged, mergeable, are checks green?",
+            "Search owner/repo for where the config is parsed and explain it",
+            "Open an issue on owner/repo describing the failing build for the maintainers",
+          ].map((prompt) => (
+            <button
+              key={prompt}
+              type="button"
+              onClick={() => {
+                useMiraje.getState().setChatPrefill(prompt.replace("owner/repo", status.repos[0]?.fullName ?? "owner/repo"));
+                useMiraje.getState().openChat(null);
+              }}
+              className="rounded-lg border border-border/70 bg-background px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+            >
+              <ChevronRight className="mr-1 inline size-3 align-[-1px] text-primary" />
+              {prompt}
+            </button>
+          ))}
+        </div>
+      </section>
 
       <Separator className="mb-5" />
 

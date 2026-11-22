@@ -68,6 +68,8 @@ interface QueuedRun {
   attachmentIds: string[];
   model: string;
   sessionTitle: string;
+  /** resume an interrupted run instead of a fresh message */
+  continueTask?: boolean;
 }
 
 interface ChatStreamState {
@@ -97,6 +99,8 @@ interface ChatStreamState {
     model: string;
     sessionTitle?: string;
   }) => void;
+  /** Resume an interrupted/failed run — queues like any task, no new user bubble. */
+  continueStream: (input: { sessionId: string; sessionTitle?: string }) => void;
   stopStream: (sessionId: string) => void;
   dismissNotification: (id: string) => void;
 }
@@ -333,7 +337,12 @@ async function runStream(run: QueuedRun): Promise<void> {
     const res = await fetch("/api/chat/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId, content, attachmentIds }),
+      body: JSON.stringify({
+        sessionId,
+        content,
+        attachmentIds,
+        ...(run.continueTask ? { continue: true } : {}),
+      }),
     });
     if (!res.ok || !res.body) throw new Error(`Request failed (${res.status})`);
     const reader = res.body.getReader();
@@ -480,6 +489,40 @@ export const useChatStream = create<ChatStreamState>((set) => ({
     set((s) => ({
       messages: { ...s.messages, [sessionId]: [...(s.messages[sessionId] ?? []), userMessage] },
       live: { ...s.live, [sessionId]: emptyLive(sessionId, title) },
+      activeChatId: sessionId,
+    }));
+    void runStream(run);
+  },
+
+  /** Resume a run that died with an error: the server injects a continuation
+   *  instruction (no new user message) and the agent picks up where it
+   *  stopped. Respects the global queue like any other task. */
+  continueStream: ({ sessionId, sessionTitle }) => {
+    const st = useChatStream.getState();
+    const live = st.live[sessionId];
+    if (!live || live.running || live.queued) return; // nothing to continue
+    const title = sessionTitle || live.sessionTitle || "Chat";
+    const run: QueuedRun = {
+      sessionId,
+      content: "",
+      attachmentIds: [],
+      model: "",
+      sessionTitle: title,
+      continueTask: true,
+    };
+    // Fresh live state (the error text vanishes; a new answer is on its way).
+    const reset = { ...emptyLive(sessionId, title), error: null as string | null };
+    if (activeSessionId || runQueue.length > 0) {
+      runQueue.push(run);
+      useChatStream.setState((s) => ({
+        live: { ...s.live, [sessionId]: { ...reset, running: false, queued: true, phase: "queued" } },
+        activeChatId: sessionId,
+      }));
+      toast(`Continuation queued — starts when the current task finishes`);
+      return;
+    }
+    useChatStream.setState((s) => ({
+      live: { ...s.live, [sessionId]: reset },
       activeChatId: sessionId,
     }));
     void runStream(run);

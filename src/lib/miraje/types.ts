@@ -219,6 +219,8 @@ export interface AiEngineInfo {
   agent: {
     maxRounds: string; // "5" | "10" | "25" | "60" | "infinite"
     label: string;
+    /** minimum pause between AI requests, milliseconds ("0" = off) */
+    apiPacing: string;
   };
 }
 
