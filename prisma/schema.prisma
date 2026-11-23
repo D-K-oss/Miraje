@@ -22,6 +22,7 @@ model ChatSession {
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
   messages     Message[]
+  runs         AgentRun[]
 }
 
 model Message {
@@ -241,6 +242,25 @@ model GithubRepo {
   pushedAt      String         @default("")
   lastSyncedAt  DateTime       @default(now())
   activity      GithubActivity[]
+}
+
+// One agent execution in a chat: the IN-LOOP transcript (assistant tool
+// calls + TOOL RESULT messages + recovery notes) is persisted after every
+// round so an interrupted task (rate limit, provider cut, crash) can be
+// resumed with the model knowing EXACTLY what it already did.
+model AgentRun {
+  id                  String      @id @default(cuid())
+  sessionId           String
+  session             ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  status              String      @default("running") // running | done | error | stopped
+  anchorUserMessageId String      @default("") // the user message the run works on
+  tail                String      @default("[]") // JSON [{role, content}] — in-loop messages
+  error               String      @default("")
+  rounds              Int         @default(0)
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+
+  @@index([sessionId, createdAt])
 }
 
 // Everything the AI did on a repository: commits, branches, PRs, merges,

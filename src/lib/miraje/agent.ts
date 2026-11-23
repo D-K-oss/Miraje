@@ -54,7 +54,7 @@ Rules:
 - When you have everything you need, write the final answer to the user in plain Markdown with NO tool block.
 - Never invent tool results. Never call a tool that does not exist.
 - When the user asks you to draft or write an email for them to review, ALWAYS call draft_email so the draft is saved to the Mail tab — do not merely print the email in chat. When the user asks you to actually SEND an email ("send a mail to…", "reply by email…"), call send_email with the full content — it sends for real from the user's connected mail account. draft_email saves for review; send_email delivers.
-- When the user asks you to do anything with their GitHub repositories (push code, fix a bug, commit, open/merge a PR, fork, changelog, review), use the github_* tools — they operate on the real connected account. Read first, branch, commit, PR.
+- When the user asks you to do anything with their GitHub repositories (push code, fix a bug, commit, open/merge a PR, fork, changelog, review), use the github_* tools — they operate on the real connected account. Read the file first, then push with github_commit_files (ONE call = branch + commits + PR). Unsure how? github_guide {} returns the full cheat-sheet with exact JSON.
 - When the user asks to download / fetch a file from the web (documents, videos, images, 3D models, datasets…), use webfetch on the page URL (or download_file on a known direct link) — never just describe where the file lives.
 - When the question might be answered by the user's own documents (files they uploaded, notes, reports), call search_documents — excerpts come back with [D1]-style citation labels you must use when quoting them.
 - Use tools when they genuinely help (current facts, calculations, running skills, saving things); otherwise just answer.
@@ -160,6 +160,25 @@ function ghRepoArg(args: Record<string, unknown>): { ok: boolean; value: string;
   return { ok: true, value: raw };
 }
 
+/* -------- GitHub arg auto-repair (weak models improvise arg names) ------- */
+
+/** First present string among aliases ("path"/"file"/"filename", …). */
+function argStrAny(args: Record<string, unknown>, keys: string[]): string {
+  for (const k of keys) {
+    const v = args[k];
+    if (typeof v === "string" && v.trim()) return v;
+    if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  }
+  return "";
+}
+
+/** PR number from any spelling the model produces: 12, "12", "#12", "PR #12". */
+function ghPrArg(args: Record<string, unknown>): number {
+  const raw = argStrAny(args, ["pr", "pull", "pull_number", "number", "issue", "id"]);
+  const digits = parseInt(raw.replace(/[^0-9]/g, ""), 10);
+  return Number.isFinite(digits) && digits > 0 ? digits : 0;
+}
+
 /* ----------------------- skill-file helpers (safe) ------------------------ */
 
 const WRITABLE_SKILL_EXT = new Set([
@@ -260,6 +279,69 @@ function findSimilarSkills(name: string, description: string, skills: Skill[]): 
   }
   return hits.slice(0, 4);
 }
+
+/** The full GitHub cheat-sheet — served by the github_guide tool (weak models
+ *  can consult it mid-task instead of guessing tool names/args). */
+const GITHUB_CHEATSHEET = `# GitHub cheat-sheet (real repo names come from github_list_repos — always "owner/name")
+
+## 1. Push a change / fix a bug (THE standard flow — read, then ONE call)
+Step A — read what you will change:
+\`\`\`tool
+{"name":"github_read_file","args":{"repo":"owner/name","path":"src/app.ts","branch":"main"}}
+\`\`\`
+(find files with github_search_code {"repo":"…","query":"parseConfig"} or github_list_files {"repo":"…","path":"src"})
+
+Step B — push it. ONE call = feature branch + commits + verified PR:
+\`\`\`tool
+{"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/app.ts","content":"…the FULL new file content…"}],"message":"fix: what changed","pr_title":"Short PR title","pr_body":"What and why"}}
+\`\`\`
+- Omit "branch" → it is created for you (ai/…) and the PR opens automatically.
+- Pass "branch":"fix/x" to add commits to an existing branch — its open PR updates AUTOMATICALLY (no new PR).
+- Several files = several entries in "files".
+- NEVER write to the default branch (main/master) directly.
+
+Step C — verify and watch CI:
+\`\`\`tool
+{"name":"github_verify_pr","args":{"repo":"owner/name","pr":12}}
+\`\`\`
+\`\`\`tool
+{"name":"github_pr_checks","args":{"repo":"owner/name","pr":12}}
+\`\`\`
+A check failed? Read the failing log:
+\`\`\`tool
+{"name":"github_ci_logs","args":{"repo":"owner/name","pr":12}}
+\`\`\`
+Then fix with another github_commit_files on the SAME branch and re-check.
+
+Step D — merge (only when checks pass AND the user asked/approved):
+\`\`\`tool
+{"name":"github_merge_pr","args":{"repo":"owner/name","pr":12}}
+\`\`\`
+It re-reads the PR and confirms "MERGED" — believe only that.
+
+## 2. Explore / review a repository
+- github_list_repos {} — every repo you can manage
+- github_list_files {"repo":"…","branch":"main","path":"src"} — one directory
+- github_read_file {"repo":"…","path":"…","branch":"…"} — file content
+- github_list_commits {"repo":"…","branch":"main"} — history; github_get_commit {"repo":"…","sha":"abc1234"} — one commit with diff
+- github_compare {"repo":"…","base":"main","head":"feature/x"} — diff between branches/commits (review BEFORE opening a PR)
+- github_pr_diff {"repo":"…","pr":12} — the exact diff of a PR
+- github_list_prs {"repo":"…","state":"open"} / github_list_issues {"repo":"…","state":"open"}
+
+## 3. Housekeeping
+- github_create_issue {"repo":"…","title":"…","body":"…"} — record a bug/follow-up
+- github_pr_comment {"repo":"…","pr":12,"body":"…"} — notes on a PR
+- github_close_pr {"repo":"…","pr":12} — close without merging
+- github_delete_branch {"repo":"…","branch":"feature/x"} — cleanup after merge (never the default branch)
+- github_fork {"repo":"owner/other"} — fork, then work on the fork
+- github_update_changelog {"repo":"…"} — regenerate CHANGELOG.md
+
+## Rules
+- "repo" is ALWAYS "owner/name" exactly as github_list_repos lists it (a github.com URL also works).
+- PR numbers are plain numbers: "pr": 12 (never "#12").
+- One \`\`\`tool block per reply, valid compact JSON, complete in one go.
+- Never assume an action worked — the tools re-verify and print VERIFIED lines; read them.
+- Stuck or unsure? Re-read this guide (github_guide {}) and follow the recipe exactly.`;
 
 export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; requires?: "github" }> = {
   web_search: {
@@ -848,8 +930,8 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const branch = argStr(args, "branch") || repo.defaultBranch;
-        const dir = argStr(args, "path") || argStr(args, "dir");
+        const branch = argStrAny(args, ["branch", "ref"]) || repo.defaultBranch;
+        const dir = argStrAny(args, ["path", "dir", "directory", "folder"]);
         const entries = await gh.listTree(repo.fullName, account.token, branch, dir);
         return {
           ok: true,
@@ -869,8 +951,8 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const branch = argStr(args, "branch") || repo.defaultBranch;
-        const path = argStr(args, "path") || argStr(args, "file");
+        const branch = argStrAny(args, ["branch", "ref"]) || repo.defaultBranch;
+        const path = argStrAny(args, ["path", "file", "filename", "filepath"]);
         if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the file 'path'." };
         const f = await gh.readFile(repo.fullName, account.token, path, branch);
         return {
@@ -891,9 +973,9 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const branch = argStr(args, "branch") || argStr(args, "name");
+        const branch = argStrAny(args, ["branch", "name", "new_branch", "branch_name"]);
         if (!branch) return { ok: false, summary: "missing branch name", payload: "Error: provide the new 'branch' name." };
-        const from = argStr(args, "from") || argStr(args, "base") || repo.defaultBranch;
+        const from = argStrAny(args, ["from", "base", "source", "parent"]) || repo.defaultBranch;
         await gh.createBranch(repo.fullName, account.token, branch, from);
         await gh.recordActivity({
           repoId: repo.id,
@@ -904,7 +986,7 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
         return {
           ok: true,
           summary: `branch ${branch} created`,
-          payload: `Branch "${branch}" created on ${repo.fullName} from "${from}". You can now github_write_file onto it and open a pull request.`,
+          payload: `Branch "${branch}" created on ${repo.fullName} from "${from}". You can now github_write_file onto it and open a pull request — or use github_commit_files, which does branch + commits + PR in ONE call.`,
         };
       });
     },
@@ -917,17 +999,17 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const path = argStr(args, "path") || argStr(args, "file");
-        const content = argStr(args, "content");
-        const message = argStr(args, "message") || `update ${path}`;
-        const branch = argStr(args, "branch");
+        const path = argStrAny(args, ["path", "file", "filename", "filepath"]);
+        const content = argStrAny(args, ["content", "text", "code", "body", "new_content", "newContent"]);
+        const message = argStrAny(args, ["message", "commit_message", "commit", "msg"]) || `update ${path}`;
+        const branch = argStrAny(args, ["branch", "ref", "head"]);
         if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the target 'path'." };
         if (!content) return { ok: false, summary: "empty content", payload: "Error: provide the full file 'content'." };
         if (!branch || branch === repo.defaultBranch) {
           return {
             ok: false,
             summary: "refusing to write to the default branch",
-            payload: `Create a feature branch first (github_create_branch) and pass its name as "branch" — writing directly to ${repo.defaultBranch} is not allowed. Then open a pull request with github_create_pr.`,
+            payload: `Writing directly to ${repo.defaultBranch} is not allowed. EASIEST: github_commit_files {"repo":"${repo.fullName}","files":[{"path":"${path}","content":"…"}],"message":"…","pr_title":"…"} — it creates the feature branch AND opens the PR for you. (Manual way: github_create_branch first, then write with "branch".)`,
           };
         }
         const res = await gh.writeFile({ fullName: repo.fullName, token: account.token, path, content, message, branch });
@@ -942,10 +1024,144 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
         return {
           ok: true,
           summary: `committed ${path}`,
-          payload: `Committed "${message}" to ${repo.fullName}:${branch} (${res.commitSha.slice(0, 7)}). File: ${path}. Continue with more files, or open a pull request with github_create_pr.`,
+          payload: `Committed "${message}" to ${repo.fullName}:${branch} (${res.commitSha.slice(0, 7)}). File: ${path}. Continue with more files, or open a pull request with github_create_pr — or next time use github_commit_files (branch + all files + PR in ONE call).`,
         };
       });
     },
+  },
+  github_commit_files: {
+    desc:
+      "github_commit_files {\"repo\":\"owner/name\",\"files\":[{\"path\":\"src/a.ts\",\"content\":\"full new content\"}],\"message\":\"fix: what changed\",\"branch\":\"fix/x\",\"pr_title\":\"Short PR title\",\"pr_body\":\"What and why\"} — ONE-CALL 'push an update': creates the feature branch if missing (auto-named when omitted), commits every file, then opens a VERIFIED pull request (auto when pr_title given or branch auto-created). Reuse an existing branch by passing \"branch\" — its open PR updates automatically. This is the standard way to change code.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        // Collect files: [{path, content}] array, or a single path+content pair.
+        const files: { path: string; content: string }[] = [];
+        const arr = args.files ?? args.changes;
+        if (Array.isArray(arr)) {
+          for (const it of arr.slice(0, 16)) {
+            if (!it || typeof it !== "object") continue;
+            const p = argStrAny(it as Record<string, unknown>, ["path", "file", "filename"]);
+            const c = argStrAny(it as Record<string, unknown>, ["content", "text", "code", "body"]);
+            if (p && c) files.push({ path: p, content: c });
+          }
+        }
+        const singlePath = argStrAny(args, ["path", "file", "filename"]);
+        const singleContent = argStrAny(args, ["content", "text", "code"]);
+        if (!files.length && singlePath && singleContent) files.push({ path: singlePath, content: singleContent });
+        if (!files.length) {
+          return {
+            ok: false,
+            summary: "no files to commit",
+            payload:
+              `Error: github_commit_files needs 'files' (array of {"path","content"}) — example:\n` +
+              `{"name":"github_commit_files","args":{"repo":"${repo.fullName}","files":[{"path":"src/app.ts","content":"…full new file…"}],"message":"fix: …","pr_title":"Fix …"}}`,
+          };
+        }
+        const message = argStrAny(args, ["message", "commit_message", "msg", "title"]) || `update ${files.length} file${files.length > 1 ? "s" : ""}`;
+        let branch = argStrAny(args, ["branch", "ref", "head"]);
+        if (branch === repo.defaultBranch) {
+          return {
+            ok: false,
+            summary: "refusing to write to the default branch",
+            payload: `"branch" must be a feature branch, not ${repo.defaultBranch}. Omit "branch" entirely — a feature branch is created for you automatically.`,
+          };
+        }
+        // Ensure the branch exists (create from the default branch when missing).
+        let branchCreated = false;
+        if (!branch) {
+          const slug = message.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "change";
+          branch = `ai/${new Date().toISOString().slice(2, 10).replace(/-/g, "")}-${slug}`;
+        }
+        const existing = await gh.listBranches(repo.fullName, account.token);
+        if (!existing.some((b) => b.name === branch)) {
+          await gh.createBranch(repo.fullName, account.token, branch, repo.defaultBranch);
+          branchCreated = true;
+        }
+        // Commit every file (one Contents-API commit each).
+        const commits: { path: string; sha: string }[] = [];
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          const res = await gh.writeFile({
+            fullName: repo.fullName,
+            token: account.token,
+            path: f.path,
+            content: f.content,
+            message: files.length > 1 ? `${message} [${i + 1}/${files.length}]` : message,
+            branch,
+          });
+          commits.push({ path: f.path, sha: res.commitSha });
+        }
+        await gh.recordActivity({
+          repoId: repo.id,
+          kind: "commit",
+          title: message.split("\n")[0],
+          detail: `${files.length} file(s) on ${branch}`,
+          refUrl: `${repo.htmlUrl}/tree/${branch}`,
+          payload: { branch, files: files.map((f) => f.path), shas: commits.map((c) => c.sha.slice(0, 7)) },
+        });
+        // Pull request: explicit pr_title, or automatically when we created the branch.
+        const prTitle = argStrAny(args, ["pr_title", "pr_name", "pull_request_title", "prname"]);
+        const prBody = argStrAny(args, ["pr_body", "pull_request_body", "pr_description"]);
+        const base = argStrAny(args, ["base", "target"]) || repo.defaultBranch;
+        if (prTitle || branchCreated) {
+          const pr = await gh.createPull({
+            fullName: repo.fullName,
+            token: account.token,
+            title: prTitle || message.split("\n")[0].slice(0, 72),
+            head: branch,
+            base,
+            body: prBody || `${message}\n\nChanged ${files.length} file(s):\n${files.map((f) => `- ${f.path}`).join("\n")}\n\n(Applied by Miraje.)`,
+          });
+          let verified = "";
+          try {
+            const check = await gh.getPull(repo.fullName, account.token, pr.number);
+            verified = `VERIFIED: PR #${pr.number} exists, ${check.head.ref} → ${check.base.ref}, state ${check.state.toUpperCase()}.`;
+          } catch {
+            verified = `PR #${pr.number} was created but the verification re-read failed — confirm with github_verify_pr.`;
+          }
+          await gh.recordActivity({
+            repoId: repo.id,
+            kind: "pull_request",
+            title: `PR #${pr.number}: ${pr.title}`,
+            detail: `${branch} → ${base} (${files.length} files)`,
+            refUrl: pr.html_url,
+            payload: { number: pr.number, head: branch, base, verified: true },
+          });
+          return {
+            ok: true,
+            summary: `${files.length} file(s) committed, PR #${pr.number} opened`,
+            payload:
+              `DONE — branch ${branchCreated ? `"${branch}" created from ${repo.defaultBranch}, ` : ""}${files.length} commit(s) pushed, pull request OPEN:\n` +
+              `PR #${pr.number}: ${pr.html_url}\n` +
+              `Commits:\n${commits.map((c) => `- ${c.path} (${c.sha.slice(0, 7)})`).join("\n")}\n` +
+              `${verified}\n` +
+              `Next: github_pr_checks {"repo":"${repo.fullName}","pr":${pr.number}} — if a check fails, github_ci_logs shows the failing log; fix with another github_commit_files on branch "${branch}" (the PR updates itself). Merge with github_merge_pr once green and the user approves.`,
+          };
+        }
+        return {
+          ok: true,
+          summary: `${files.length} file(s) committed to ${branch}`,
+          payload:
+            `DONE — ${files.length} commit(s) pushed to ${repo.fullName}:${branch}${branchCreated ? " (branch created)" : ""}.\n` +
+            `Commits:\n${commits.map((c) => `- ${c.path} (${c.sha.slice(0, 7)})`).join("\n")}\n` +
+            `If an open PR uses this branch it just updated automatically. To open one now: github_create_pr {"repo":"${repo.fullName}","title":"…","head":"${branch}"}.`,
+        };
+      });
+    },
+  },
+  github_guide: {
+    desc:
+      "github_guide {} — the full GitHub cheat-sheet: exact recipes (push a change, open/update a PR, debug CI, verify a merge, review history) with copy-paste tool JSON. Call it whenever you are unsure WHICH tool to use or HOW.",
+    requires: "github",
+    handler: async () => ({
+      ok: true,
+      summary: "GitHub cheat-sheet",
+      payload: GITHUB_CHEATSHEET,
+    }),
   },
   github_create_pr: {
     desc: "github_create_pr {\"repo\": \"owner/name\", \"title\": \"...\", \"head\": \"feature/x\", \"base\": \"main\", \"body\": \"description of the change\"} — open a pull request.",
@@ -955,12 +1171,12 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const title = argStr(args, "title");
-        const head = argStr(args, "head") || argStr(args, "branch");
-        const base = argStr(args, "base") || repo.defaultBranch;
-        const body = argStr(args, "body") || argStr(args, "description");
+        const title = argStrAny(args, ["title", "name", "subject"]);
+        const head = argStrAny(args, ["head", "branch", "source", "from"]);
+        const base = argStrAny(args, ["base", "target", "into"]) || repo.defaultBranch;
+        const body = argStrAny(args, ["body", "description", "details"]);
         if (!title || !head) {
-          return { ok: false, summary: "missing title/head", payload: "Error: github_create_pr needs 'title' and 'head' (the feature branch)." };
+          return { ok: false, summary: "missing title/head", payload: `Error: github_create_pr needs 'title' and 'head' (the feature branch, e.g. "head": "fix/x"). Base defaults to ${repo.defaultBranch}.` };
         }
         const pr = await gh.createPull({ fullName: repo.fullName, token: account.token, title, head, base, body });
         // FAIL-SAFE — verify the PR actually exists before reporting success.
@@ -997,9 +1213,9 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const num = argInt(args, "pr", argInt(args, "number", 0));
-        if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number to merge." };
-        const method = (argStr(args, "method") || "squash") as "squash" | "merge" | "rebase";
+        const num = ghPrArg(args);
+        if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number to merge (a plain number, e.g. 12)." };
+        const method = (argStrAny(args, ["method", "merge_method"]) || "squash") as "squash" | "merge" | "rebase";
         const pr = await gh.getPull(repo.fullName, account.token, num);
         if (pr.merged) return { ok: true, summary: `PR #${num} already merged`, payload: `PR #${num} was already merged.` };
         await gh.mergePull({ fullName: repo.fullName, token: account.token, number: num, method });
@@ -1061,8 +1277,8 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const num = argInt(args, "pr", argInt(args, "number", 0));
-        let ref = argStr(args, "branch");
+        const num = ghPrArg(args);
+        let ref = argStrAny(args, ["branch", "ref"]);
         if (num) {
           const pr = await gh.getPull(repo.fullName, account.token, num);
           ref = pr.head.ref;
@@ -1170,8 +1386,8 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const base = argStr(args, "base") || repo.defaultBranch;
-        const head = argStr(args, "head") || argStr(args, "branch");
+        const base = argStrAny(args, ["base", "from"]) || repo.defaultBranch;
+        const head = argStrAny(args, ["head", "branch", "to"]);
         if (!head) return { ok: false, summary: "missing head", payload: "Error: provide 'head' (the branch/commit to compare against 'base')." };
         const cmp = await gh.compareRefs(repo.fullName, account.token, base, head);
         const adds = cmp.files.reduce((n, f) => n + f.additions, 0);
@@ -1201,7 +1417,7 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const sha = argStr(args, "sha") || argStr(args, "commit");
+        const sha = argStrAny(args, ["sha", "commit", "ref"]);
         if (!sha) return { ok: false, summary: "missing sha", payload: "Error: provide the commit 'sha' (short is fine — get one from github_list_commits)." };
         const c = await gh.getCommit(repo.fullName, account.token, sha);
         return {
@@ -1230,7 +1446,7 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const num = argInt(args, "pr", argInt(args, "number", 0));
+        const num = ghPrArg(args);
         if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number." };
         const pr = await gh.getPull(repo.fullName, account.token, num);
         const files = await gh.pullFiles(repo.fullName, account.token, num);
@@ -1259,7 +1475,7 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const num = argInt(args, "pr", argInt(args, "number", 0));
+        const num = ghPrArg(args);
         if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number to verify." };
         const pr = await gh.getPull(repo.fullName, account.token, num);
         const [checks, files] = await Promise.all([
@@ -1303,12 +1519,12 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const num = argInt(args, "pr", argInt(args, "number", 0));
-        let ref = argStr(args, "branch") || argStr(args, "ref");
+        const num = ghPrArg(args);
+        let ref = argStrAny(args, ["branch", "ref"]);
         if (num) ref = (await gh.getPull(repo.fullName, account.token, num)).head.sha ?? ref;
         if (!ref && !num) ref = repo.defaultBranch;
         if (!ref) return { ok: false, summary: "missing pr/branch", payload: "Error: provide either 'pr' (number) or 'branch'." };
-        const nameFilter = argStr(args, "name").toLowerCase();
+        const nameFilter = argStrAny(args, ["name", "check", "job"]).toLowerCase();
         const tailLines = Math.min(argInt(args, "tail", 40), 80);
         const checks = await gh.checkRuns(repo.fullName, account.token, ref);
         if (!checks.length) {
@@ -1382,15 +1598,15 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const path = argStr(args, "path") || argStr(args, "file");
-        const branch = argStr(args, "branch");
-        const message = argStr(args, "message") || `delete ${path}`;
+        const path = argStrAny(args, ["path", "file", "filename"]);
+        const branch = argStrAny(args, ["branch", "ref", "head"]);
+        const message = argStrAny(args, ["message", "commit_message", "msg"]) || `delete ${path}`;
         if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the 'path' of the file to delete." };
         if (!branch || branch === repo.defaultBranch) {
           return {
             ok: false,
             summary: "refusing to delete on the default branch",
-            payload: `Do deletions on a feature branch (github_create_branch first) and pass its name as "branch" — deleting directly on ${repo.defaultBranch} is not allowed. Then open a pull request with github_create_pr.`,
+            payload: `Do deletions on a feature branch — pass "branch" with a feature-branch name (create one with github_create_branch, or let github_commit_files handle branching). Deleting directly on ${repo.defaultBranch} is not allowed.`,
           };
         }
         const res = await gh.deleteFile({ fullName: repo.fullName, token: account.token, path, branch, message });
@@ -1418,7 +1634,7 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const num = argInt(args, "pr", argInt(args, "number", 0));
+        const num = ghPrArg(args);
         if (!num) return { ok: false, summary: "missing pr number", payload: "Error: provide the 'pr' number to close." };
         const after = await gh.closePull(repo.fullName, account.token, num);
         await gh.recordActivity({
@@ -1445,8 +1661,8 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        const num = argInt(args, "pr", argInt(args, "number", 0));
-        const body = argStr(args, "body") || argStr(args, "comment");
+        const num = ghPrArg(args);
+        const body = argStrAny(args, ["body", "comment", "text", "message"]);
         if (!num || !body) return { ok: false, summary: "missing pr/body", payload: "Error: github_pr_comment needs 'pr' (number) and 'body' (the comment text)." };
         const res = await gh.commentOnIssue(repo.fullName, account.token, num, body);
         await gh.recordActivity({
@@ -1690,21 +1906,28 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
   const githubBlock = githubConnected
     ? [
         "",
-        "# GitHub — how to work on repositories",
+        "# GitHub — recipes (follow EXACTLY; \"repo\" is always \"owner/name\" from github_list_repos)",
         "",
-        "You manage the user's REAL GitHub repositories (owned and collaborated): reading and writing code, branches, commits, pull requests, merges, forks, issues and changelogs.",
-        "1. Start with github_list_repos. The \"repo\" argument is ALWAYS the full \"owner/name\" exactly as listed (a github.com URL is also accepted) — never invent, abbreviate or guess names.",
-        "2. READ before writing: github_list_files → github_read_file until you fully understand the affected code. github_search_code locates symbols/strings fast.",
-        "3. NEVER commit to the default branch. Create a feature branch (github_create_branch), write files there (github_write_file, one commit per file), delete obsolete files with github_delete_file, then open a PR (github_create_pr).",
-        "4. REVIEW YOURSELF: before opening the PR (or after each push) use github_pr_diff, github_compare base...head or github_get_commit to see the exact changes — catch your own mistakes before the user does.",
-        "5. VERIFY every action completed: github_create_pr and github_merge_pr auto-verify; re-check any PR anytime with github_verify_pr (state, mergeable, CI, files). Never ASSUME — verify.",
-        "6. TESTING = CI checks: github_pr_checks lists them. When one fails, github_ci_logs reads the failing log tail — diagnose the error, fix the code, push another commit, re-check. NEVER merge with failing checks (unless the user explicitly insists).",
-        "7. Merge with github_merge_pr only when checks pass AND the user asked for it or approved.",
-        "8. Issues: github_list_issues reviews known bugs; github_create_issue records new ones (e.g. a failing check you cannot fix, follow-up work); github_pr_comment posts your verification notes on the PR.",
-        "9. Cleanup: github_delete_branch removes a merged feature branch (never the default); github_close_pr closes a rejected PR without merging.",
-        "10. Multi-file change = multiple github_write_file calls on the same branch — keep going round by round until the task is complete.",
-        "11. Keep tool calls COMPACT: one fenced block, valid JSON, short string args. If a call was cut off or came back malformed, re-emit the complete call — do not split it across turns.",
-        "12. When asked for a changelog, github_update_changelog does the whole flow.",
+        "## Push a change / fix a bug (THE standard flow — 2 calls)",
+        "1. Read the file(s) you will change:",
+        '   {"name":"github_read_file","args":{"repo":"owner/name","path":"src/app.ts","branch":"main"}}',
+        "   (find files with github_search_code or github_list_files)",
+        "2. Push it — ONE call creates the branch, commits every file AND opens the PR:",
+        '   {"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/app.ts","content":"…FULL new file content…"}],"message":"fix: what changed","pr_title":"Short title","pr_body":"What and why"}}',
+        '   Omit "branch" → auto-created; pass "branch":"fix/x" to push MORE commits to an existing branch — its open PR updates automatically (no new PR).',
+        "3. Verify + CI: github_verify_pr, github_pr_checks (pr is a plain number, e.g. 12). A check failing → github_ci_logs reads the failing log → fix with another github_commit_files on the SAME branch → re-check.",
+        "4. Merge only when checks pass AND the user approved: github_merge_pr.",
+        "",
+        "## Other operations",
+        "- Explore: github_list_repos → github_list_files → github_read_file; history: github_list_commits / github_get_commit / github_compare (diff vs previous commit / between branches); PRs: github_list_prs / github_pr_diff; issues: github_list_issues / github_create_issue.",
+        "- Changelog: github_update_changelog. Fork: github_fork. Cleanup: github_delete_branch (never the default).",
+        "",
+        "## Rules",
+        "- NEVER write to the default branch (main/master) — github_commit_files handles feature branches for you.",
+        "- PR numbers are plain numbers (\"pr\": 12, never \"#12\").",
+        "- One ```tool block per reply, JSON compact and COMPLETE; a cut-off call must be re-emitted whole.",
+        "- Never assume success — read the VERIFIED lines the tools print.",
+        "- Unsure which tool or how? Call github_guide {} for the full cheat-sheet.",
         "",
       ].join("\n")
     : "";
@@ -1770,6 +1993,26 @@ const TOOL_ALIASES: Record<string, string> = {
   gh: "github_list_repos",
   github_repos: "github_list_repos",
   list_repos: "github_list_repos",
+  // Task-29 additions — the one-call push and the guide.
+  github_commit_files: "github_commit_files",
+  commit_files: "github_commit_files",
+  github_push: "github_commit_files",
+  github_push_files: "github_commit_files",
+  push: "github_commit_files",
+  push_files: "github_commit_files",
+  push_update: "github_commit_files",
+  push_changes: "github_commit_files",
+  github_submit: "github_commit_files",
+  github_submit_change: "github_commit_files",
+  github_apply_changes: "github_commit_files",
+  github_make_pr: "github_commit_files",
+  github_pr_flow: "github_commit_files",
+  github_guide: "github_guide",
+  github_help: "github_guide",
+  github_cheatsheet: "github_guide",
+  github_cheat_sheet: "github_guide",
+  github_howto: "github_guide",
+  github_how_to: "github_guide",
   github_branches: "github_list_branches",
   github_files: "github_list_files",
   github_ls: "github_list_files",

@@ -39,6 +39,16 @@ function sse(event: string, data: unknown): Uint8Array {
 const TRANSIENT_PROVIDER_RE =
   /empty completion|fetch failed|terminated|premature|network|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|timeout|aborted|overloaded|temporarily|too many requests|rate limit|429\b|stalled|cut off/i;
 
+/* The provider is rate-limiting/quota-ing us — auto-resume with a growing
+ * backoff instead of killing the task (free endpoints stay limited for
+ * minutes; the user's task should survive that). */
+const RATE_LIMIT_RE = /rate.?limit|too many requests|429\b|quota|overload|server is currently|high demand|please (?:wait|try again)|try again later|cooldown/i;
+
+/* The prompt outgrew the model's context window — compact and retry instead
+ * of dying (long tool-heavy tasks hit this on small-context models). */
+const CONTEXT_LEN_RE =
+  /context length|context window|context_length|too many tokens|token limit|maximum.*tokens|tokens.*exceed|exceeds.*context|prompt is too long|input too long|reduce the (?:size|length)|maximum context|max_tokens must be/i;
+
 /** Retry transient provider failures so one blip doesn't kill the whole task.
  * FAIL-SAFE: when a round has already EMITTED text to the user's screen, a
  * retry would duplicate it — so mid-stream failures are never retried here;
@@ -242,6 +252,10 @@ export async function POST(req: NextRequest) {
         (attachmentNames
           ? `Files sent by the user: ${attachmentNames}`
           : session.messages.filter((m) => m.role === "user").slice(-1)[0]?.content ?? "");
+
+      // Hoisted so the outer catch can persist the interrupted-run transcript
+      // (assigned once the AgentRun row exists inside the try below).
+      let finishRunStatus: ((status: string, error?: string) => void) | null = null;
 
       try {
         // Title generation runs CONCURRENTLY with the answer — it must never
@@ -473,17 +487,6 @@ ${capped}`
 
         if (regenerate) {
           while (history.length && history[history.length - 1].role === "assistant") history.pop();
-        } else if (continueTask) {
-          // No persisted user message: instruct the agent to resume the
-          // interrupted task from where it stopped (last assistant turn may
-          // be a partial result — never redo completed steps).
-          history.push({
-            role: "user",
-            content:
-              "[CONTINUE] The previous attempt on this task was interrupted before it was complete (provider/rate-limit/timeout). " +
-              "Resume EXACTLY where it stopped: do NOT redo steps already completed (verify them if unsure), finish the remaining work with your tools, " +
-              "and then write the final answer. The last assistant message may be a partial result — continue from it, do not repeat it.",
-          });
         } else {
           const finalText =
             content || "(the user sent only file attachments — they are listed in the attached-file context above)";
@@ -542,9 +545,162 @@ ${capped}`
         let stoppedByUser = false;
         let consecutiveFailures = 0; // tool rounds that errored/were useless
         let providerFailures = 0; // empty/failed model calls mid-loop
+        let rateLimitWaits = 0; // backoff waits already spent on rate limits
         let budgetExhausted = false;
         let giveUpRetries = 0; // capitulation corrections injected
         let rescueAttempted = false; // server-side auto-rescue (URL in user msg)
+
+        /* ---------------- AgentRun: persistent task state ----------------
+         * The in-loop transcript (assistant tool calls, TOOL RESULT messages,
+         * recovery notes) is saved after EVERY round, so an interrupted task
+         * (rate limit, provider cut, crash) can be resumed with the model
+         * knowing EXACTLY what it already did — branches, files, PR numbers. */
+        const anchorUserMessageId =
+          userMessage?.id ??
+          (session.messages.filter((m) => m.role === "user").slice(-1)[0]?.id ?? "");
+        let baseLen = llmMessages.length; // everything above = rebuilt context
+        let agentRunId: string | null = null;
+        let resumedFromTranscript = false;
+        try {
+          if (continueTask) {
+            // Replay the interrupted run's in-loop transcript.
+            const prev = await db.agentRun.findFirst({
+              where: { sessionId, anchorUserMessageId, status: { in: ["error", "stopped"] } },
+              orderBy: { createdAt: "desc" },
+            });
+            if (prev?.tail) {
+              try {
+                const savedTail = JSON.parse(prev.tail) as { role: "user" | "assistant" | "system"; content: string }[];
+                if (Array.isArray(savedTail) && savedTail.length) {
+                  llmMessages.push(
+                    ...savedTail.filter((m) => m && typeof m.content === "string" && m.content)
+                  );
+                  resumedFromTranscript = true;
+                }
+              } catch {
+                /* corrupt tail — fall back to a fresh continue */
+              }
+            }
+          }
+          const run = await db.agentRun.create({
+            data: { sessionId, status: "running", anchorUserMessageId, rounds: 0 },
+          });
+          agentRunId = run.id;
+          // Superseded interrupted runs of the same task are stale — the
+          // transcript now lives in THIS row (copied above on continue).
+          void db.agentRun
+            .deleteMany({
+              where: { sessionId, anchorUserMessageId, status: { in: ["error", "stopped"] }, id: { not: run.id } },
+            })
+            .catch(() => {});
+        } catch {
+          /* transcript persistence is best-effort — the chat works without it */
+        }
+        const finishRun = (status: string, error = "") => {
+          if (!agentRunId) return;
+          const tail = llmMessages.slice(baseLen).map((m) => ({
+            role: m.role,
+            content: typeof m.content === "string" ? m.content.slice(0, 14_000) : "",
+          }));
+          // Cap the tail from the FRONT: keep the newest ~140k chars of work.
+          let total = 0;
+          let cut = 0;
+          for (let i = tail.length - 1; i >= 0; i--) {
+            total += tail[i].content.length;
+            if (total > 140_000) {
+              cut = i + 1;
+              break;
+            }
+          }
+          void db.agentRun
+            .update({
+              where: { id: agentRunId },
+              data: { status, error: error.slice(0, 500), tail: JSON.stringify(tail.slice(cut)), rounds: roundsUsed },
+            })
+            .catch(() => {});
+          if (status === "done") {
+            // A finished task no longer needs its (or older) run rows.
+            void db.agentRun
+              .deleteMany({
+                where: { sessionId, anchorUserMessageId, status: "done", id: { not: agentRunId } },
+              })
+              .catch(() => {});
+          }
+        };
+        const saveRunTail = () => finishRun("running");
+        finishRunStatus = finishRun;
+
+        // The continuation instruction rides ON TOP of the replayed transcript.
+        if (continueTask) {
+          llmMessages.push({
+            role: "user",
+            content: resumedFromTranscript
+              ? "[CONTINUE] The previous attempt on this task was interrupted (provider/rate-limit/timeout) BEFORE it was complete. " +
+                "Above is the exact transcript of everything you already did. Resume from there:\n" +
+                "- Do NOT redo completed steps. If unsure whether the LAST action landed, VERIFY it (github_verify_pr / github_list_prs / re-read the file) instead of redoing it.\n" +
+                "- Finish the remaining work with your tools, then write the final answer summarizing EVERYTHING that was done (including the steps from before the interruption)."
+              : "[CONTINUE] The previous attempt on this task was interrupted before it was complete (provider/rate-limit/timeout). " +
+                "Resume EXACTLY where it stopped: do NOT redo steps already completed (verify them if unsure), finish the remaining work with your tools, " +
+                "and then write the final answer. The last assistant message may be a partial result — continue from it, do not repeat it.",
+          });
+        }
+
+        // Context-window fail-safes ------------------------------------------------
+        let contextCompactions = 0;
+        /** Drop the OLDEST in-loop tool exchanges (kept as a one-line digest)
+         *  so the prompt fits small context windows. System blocks and the
+         *  most recent exchanges are always kept. */
+        const compactContext = () => {
+          const sysEnd = llmMessages.findIndex((m) => m.role !== "system");
+          const tailStart = Math.max(baseLen, sysEnd < 0 ? 0 : sysEnd);
+          const tailArr = llmMessages.slice(tailStart);
+          const KEEP_TAIL = 8;
+          if (tailArr.length > KEEP_TAIL) {
+            const dropped = tailArr.slice(0, tailArr.length - KEEP_TAIL);
+            const kept = tailArr.slice(-KEEP_TAIL);
+            const digest = dropped
+              .map((m) => {
+                const c = typeof m.content === "string" ? m.content : "";
+                if (m.role === "assistant") {
+                  const tm = c.match(/"name"\s*:\s*"([\w.-]+)"/);
+                  return tm ? `- called ${tm[1]}` : "- (assistant step)";
+                }
+                const first = c.split("\n").find((l) => l.trim());
+                return `- ${(first ?? "").slice(0, 110)}`;
+              })
+              .join("\n");
+            llmMessages.splice(
+              tailStart,
+              tailArr.length,
+              {
+                role: "user",
+                content:
+                  `[CONTEXT COMPACTION] The earlier steps of this task were summarized to free context space. What was already done:\n${digest}\n\nContinue the task from the recent steps below — do not redo the summarized ones.`,
+              },
+              ...kept
+            );
+          } else if (baseLen - Math.max(sysEnd, 0) > 4) {
+            // Overflow comes from the chat history itself — keep the newest turns.
+            const sysEndSafe = sysEnd < 0 ? 0 : sysEnd;
+            const histLen = baseLen - sysEndSafe;
+            const keptHist = llmMessages.slice(sysEndSafe, baseLen).slice(-4);
+            llmMessages.splice(sysEndSafe, histLen, ...keptHist);
+            baseLen = sysEndSafe + keptHist.length;
+          }
+        };
+        const llmChars = () => llmMessages.reduce((n, m) => n + (typeof m.content === "string" ? m.content.length : 0), 0);
+
+        /** Sleep that the Stop button can interrupt at any moment. */
+        const abortableSleep = (ms: number, sid: string) =>
+          new Promise<void>((resolve) => {
+            const t0 = Date.now();
+            const iv = setInterval(() => {
+              if (stopController.signal.aborted || isChatStopRequested(sid) || Date.now() - t0 >= ms) {
+                clearInterval(iv);
+                resolve();
+              }
+            }, 400);
+          });
 
         // The stop button aborts the in-flight provider stream immediately.
         const stopController = new AbortController();
@@ -638,6 +794,16 @@ ${capped}`
             stoppedByUser = true;
             break;
           }
+          // Persist the transcript of everything done so far (crash-safety:
+          // an interrupted run can be resumed with full knowledge).
+          saveRunTail();
+          // FAIL-SAFE — proactive compaction: keep the prompt inside small
+          // context windows before the provider rejects it with a 400.
+          if (llmChars() > 600_000 && contextCompactions < 4) {
+            contextCompactions++;
+            compactContext();
+            pushStatus({ phase: "thinking", detail: "context window nearly full — compacting earlier steps" });
+          }
           if (pacingMs > 0 && roundsUsed + truncRetries + lengthContinues > 0) {
             // The provider layer enforces the pause; this tells the user why
             // there is a gap between steps (it is not stuck).
@@ -663,14 +829,44 @@ ${capped}`
               break;
             }
           } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            // FAIL-SAFE — the prompt outgrew the context window: compact the
+            // oldest tool exchanges and retry (never kill the task for size).
+            if (CONTEXT_LEN_RE.test(errMsg) && contextCompactions < 4) {
+              contextCompactions++;
+              compactContext();
+              pushStatus({ phase: "thinking", detail: "context limit hit — compacting earlier steps" });
+              continue;
+            }
             providerFailures++;
+            // FAIL-SAFE — rate limit / overload: auto-resume with a growing
+            // backoff (30s → 60s → 120s → 240s). The task stays alive — the
+            // wait is invisible to the model (nothing is pushed), so it
+            // continues exactly where it was when the limit struck.
+            if (RATE_LIMIT_RE.test(errMsg) && rateLimitWaits < 4) {
+              rateLimitWaits++;
+              const waitMs = Math.min(240_000, 30_000 * 2 ** (rateLimitWaits - 1));
+              pushStatus({
+                phase: "thinking",
+                detail: `rate-limited — auto-resuming in ${Math.round(waitMs / 1000)}s (attempt ${rateLimitWaits}/4)`,
+              });
+              await abortableSleep(waitMs, sessionId);
+              if (isChatStopRequested(sessionId)) {
+                stoppedByUser = true;
+                break;
+              }
+              continue;
+            }
             if (providerFailures <= 4) {
-              // Keep the task alive: tell the model the call failed and let it continue.
+              // Keep the task alive — the note tells the model to CONTINUE,
+              // never to wrap up early (a wrap-up hint made weak models
+              // abandon half-done GitHub work in the past).
               llmMessages.push({
                 role: "user",
                 content:
-                  `The provider failed to answer (${err instanceof Error ? err.message.slice(0, 200) : "unknown error"}). ` +
-                  `If you already have enough information, write your final answer NOW from what you have; otherwise try a simpler approach.`,
+                  `[RECOVERED] A provider call just failed (${errMsg.slice(0, 180)}) — a temporary infrastructure problem, not your fault. ` +
+                  `Your work so far is intact. CONTINUE the task: re-emit the last tool call if its result never arrived, or proceed with the next step. ` +
+                  `Do NOT wrap up early, do NOT apologize, do NOT ask the user to retry — finish the job with your tools.`,
               });
               pushStatus({ phase: "thinking", detail: "provider hiccup — retrying" });
               continue;
@@ -856,7 +1052,7 @@ ${capped}`
 
         if (isChatStopRequested(sessionId)) stoppedByUser = true;
         if (stoppedByUser && !finalAnswer.trim()) {
-          finalAnswer = "*(Stopped by user before completion.)*";
+          finalAnswer = clientBubble.trim() || "*(Stopped by user before completion.)*";
         } else if (stoppedByUser && finalAnswer.trim() && !clientBubble.trim()) {
           // Stopped before anything streamed — show it immediately.
           pushReplace(finalAnswer);
@@ -865,6 +1061,11 @@ ${capped}`
         }
 
         if (!finalAnswer) finalAnswer = "I could not produce a final answer — please try again.";
+
+        // Task-state bookkeeping: a completed run closes its AgentRun row;
+        // interrupted ones keep status error/stopped WITH the transcript so
+        // "Continue task" can resume with full knowledge of what was done.
+        finishRun(stoppedByUser ? "stopped" : "done");
 
         // The full process trace rides WITH the persisted answer, so the
         // thinking box / tool steps / search phases survive chat switches,
@@ -914,7 +1115,16 @@ ${capped}`
           void learnFromExchange(finalUserContent, finalAnswer, { failed: taskFailed }).catch(() => {});
         }
       } catch (err) {
-        push("error", { message: err instanceof Error ? err.message : "Generation failed" });
+        // FAIL-SAFE — the run died (persistent provider failure, bug…):
+        // persist its transcript as an interrupted task so the "Continue
+        // task" button can resume it WITH the model knowing what it did.
+        const errMsg = err instanceof Error ? err.message : "Generation failed";
+        try {
+          finishRunStatus?.("error", errMsg);
+        } catch {
+          /* best-effort */
+        }
+        push("error", { message: errMsg });
       } finally {
         clearChatStop(sessionId);
         try {

@@ -988,20 +988,24 @@ export default function GithubView() {
         </div>
         <p className="mb-3 text-xs text-muted-foreground">
           Open the Chat section and just ask — the AI works GitHub by itself: reading and writing code, feature
-          branches, commits, pull requests, merges, diffs, CI logs, issues, forks and changelogs. It verifies every
-          action (PR exists, merge landed, checks green) and never commits straight to the default branch. Click an
-          example to try it:
+          branches, commits, pull requests, merges, diffs, CI logs, issues, forks and changelogs. Pushing an update is
+          one call for the AI (branch + commits + verified PR together), it can consult a built-in GitHub cheat-sheet
+          whenever it is unsure, and interrupted tasks resume automatically — rate limits and provider cuts wait and
+          continue instead of killing the work, and a “Continue task” button picks the job back up with the full memory
+          of what it already did. Click an example to try it:
         </p>
         <div className="grid gap-1.5 sm:grid-cols-2">
           {[
             "List my repositories and summarize what changed recently",
+            "Fix the bug in src/app.ts on owner/repo and open a pull request with the fix",
+            "Push an update to owner/repo: add a README section and open a PR for it",
             "Review the latest commits of owner/repo and compare them with the previous version",
             "Show the diff between main and the newest branch on owner/repo",
-            "Open a pull request on owner/repo that adds a README section, then verify it exists",
             "Read the failing CI logs on owner/repo, find the cause, fix it and open a PR",
             "Verify the state of PR #1 on owner/repo: is it merged, mergeable, are checks green?",
             "Search owner/repo for where the config is parsed and explain it",
             "Open an issue on owner/repo describing the failing build for the maintainers",
+            "Update the changelog of owner/repo from its recent commits",
           ].map((prompt) => (
             <button
               key={prompt}
