@@ -51,6 +51,8 @@ Rules:
 - Emit AT MOST ONE tool block per reply, as the LAST thing in your reply. After the block, write nothing else and stop.
 - Keep the JSON COMPACT and emit it COMPLETE in one go — never split a tool call across turns; short string args; repo names as "owner/name".
 - BUDGET: keep every reply SHORT. Plan in at most 2 brief sentences (or none), then immediately emit the tool call. Never write draft tool JSON in prose, never narrate a multi-step plan before acting — execute the steps one at a time through tool calls. A plan is NOT an answer; the tool call IS.
+- A tool call written as \`\`\`json, as a bare JSON object in prose, or inside a "How to do this" tutorial EXECUTES NOTHING. The ONLY thing that executes is a \`\`\`tool block. When you catch yourself writing "Step 1: {json}…", stop — emit the FIRST step as a real tool call instead and keep going after each TOOL RESULT.
+- When a workspace skill is matched to the request (an auto-selected skill block or the skills catalog), your FIRST tool call must be use_skill / run_skill for the top match — do not solve its job by hand and do not "explain" the skill to the user.
 - After each call you will receive a message starting with "TOOL RESULT" — then continue.
 - When you receive a continuation instruction after being cut off, do NOT restart your analysis from zero: look at your own last message above and continue from where it ended.
 - When you have everything you need, write the final answer to the user in plain Markdown with NO tool block.
@@ -1812,6 +1814,45 @@ async function ghGuard(fn: () => Promise<ToolOutcome>): Promise<ToolOutcome> {
 /* ------------------------------------------------------------------ */
 
 const TOOL_BLOCK_RE = /```tool\s*\r?\n([\s\S]*?)\r?\n?\s*```/g;
+/** Fenced ```json / ```js blocks — some models (gpt-oss & friends) write the
+ *  tool call there instead of ```tool. Only treated as a tool call when the
+ *  JSON's "name" resolves to a KNOWN tool, so real JSON answers stay answers. */
+const ALT_BLOCK_RE = /```(?:json|js|javascript|tool_call|tool-call)\s*\r?\n([\s\S]*?)\r?\n?\s*```/g;
+
+/** Does this name resolve to a real tool/alias? (Sync — BUILTIN_TOOLS, aliases
+ *  and the github_ / skill_ naming conventions; keeps ```json misdetection
+ *  near zero.) */
+export function isKnownToolName(name: unknown): boolean {
+  if (typeof name !== "string" || !name.trim()) return false;
+  const norm = name.toLowerCase().replace(/[\s-]+/g, "_").trim();
+  if (!norm) return false;
+  if (TOOL_ALIASES[norm] || BUILTIN_TOOLS[norm] || BUILTIN_TOOLS[name]) return true;
+  if (norm.startsWith("github_")) return true;
+  if (/^(use_skill|run_skill|find_skill|create_skill|read_skill_file|write_skill_file|list_skills)$/.test(norm)) return true;
+  return false;
+}
+
+/** Normalize the many shapes models use for the args payload: args, arguments,
+ *  parameters, params, input — as an object OR a JSON-encoded string (OpenAI
+ *  tool_calls style), plus the {"function": {"name","arguments"}} wrapper. */
+function coerceToolObject(obj: Record<string, unknown>): { name: string; args: Record<string, unknown> } | null {
+  let name: unknown = obj.name ?? obj.tool ?? obj.action;
+  let args: unknown = obj.args ?? obj.arguments ?? obj.parameters ?? obj.params ?? obj.input;
+  // OpenAI wrapper: {"function": {"name": "...", "arguments": "{...}"}}
+  if ((!name || !args) && obj.function && typeof obj.function === "object") {
+    const fn = obj.function as Record<string, unknown>;
+    if (!name) name = fn.name;
+    if (args === undefined) args = fn.arguments;
+  }
+  if (typeof name !== "string" || !name.trim()) return null;
+  // arguments may arrive as a JSON string — parse (repair best-effort).
+  if (typeof args === "string" && args.trim()) {
+    args = tryParseLooseJson(args);
+  }
+  if (args === undefined || args === null) args = {};
+  if (typeof args !== "object" || Array.isArray(args)) args = {};
+  return { name: name.trim(), args: args as Record<string, unknown> };
+}
 
 /** Best-effort JSON repair: unquoted keys, single quotes, trailing commas. */
 function tryParseLooseJson(text: string): Record<string, unknown> | null {
@@ -1838,13 +1879,12 @@ export function extractToolCalls(text: string): { calls: ToolCall[]; clean: stri
   const calls: ToolCall[] = [];
   const parseInner = (raw: string): ToolCall | null => {
     const trimmed = raw.trim();
-    // 1) Strict JSON: {"name": ..., "args": {...}}
+    // 1) Strict JSON in ALL its shapes: {"name"/"tool"/"action", args|arguments|…}
+    //    (gpt-oss and OpenAI-style models write "arguments" — coerce them).
     try {
-      const obj = JSON.parse(trimmed) as { name?: string; tool?: string; args?: Record<string, unknown> };
-      const name = obj.name ?? obj.tool;
-      if (name && typeof name === "string") {
-        return { name, args: (obj.args && typeof obj.args === "object" ? obj.args : {}) as Record<string, unknown>, raw };
-      }
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const coerced = coerceToolObject(obj);
+      if (coerced) return { name: coerced.name, args: coerced.args, raw };
     } catch {
       /* fall through to relaxed forms */
     }
@@ -1868,6 +1908,31 @@ export function extractToolCalls(text: string): { calls: ToolCall[]; clean: stri
   if (calls.length) {
     clean = text.replace(TOOL_BLOCK_RE, "").trim();
     return { calls: calls.slice(0, 1), clean, truncated: false }; // one call per turn keeps the loop predictable
+  }
+  // ALT FORMAT (gpt-oss style): the tool call drafted inside a ```json fence
+  // instead of ```tool. Only when the "name" resolves to a KNOWN tool — a
+  // normal JSON answer (config file, API payload…) never gets executed.
+  ALT_BLOCK_RE.lastIndex = 0;
+  while ((m = ALT_BLOCK_RE.exec(text))) {
+    let parsed: Record<string, unknown> | null = null;
+    const inner = m[1].trim();
+    try {
+      parsed = JSON.parse(inner) as Record<string, unknown>;
+    } catch {
+      parsed = tryParseLooseJson(inner);
+    }
+    if (!parsed) continue;
+    const coerced = coerceToolObject(parsed);
+    if (coerced && isKnownToolName(coerced.name)) {
+      calls.push({ name: coerced.name, args: coerced.args, raw: m[1] });
+      break; // one call per turn
+    }
+  }
+  if (calls.length) {
+    // strip ONLY the executed fence — the surrounding prose stays as narration
+    const stripOne = new RegExp(m![0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    clean = text.replace(stripOne, "").trim();
+    return { calls: calls.slice(0, 1), clean, truncated: false };
   }
   // Fallback: a bare JSON object with "name"/"tool" as the whole reply
   const trimmed = text.trim();
@@ -1896,6 +1961,84 @@ export function extractToolCalls(text: string): { calls: ToolCall[]; clean: stri
   if (openIdx >= 0 && !fenceClosed) clean = clean.slice(0, Math.max(0, clean.indexOf("```tool")));
   else if (bareJsonCut || bareJsonBroken) clean = clean.replace(/^\s*\{[\s\S]*$/, "").trim();
   return { calls: [], clean: clean.trim(), truncated };
+}
+
+/* ------------------------------------------------------------------ */
+/* GitHub task intent — does the user's request demand WRITES?        */
+/* (used by the chat agent loop's verification gates; READ requests   */
+/*  like "list the open PRs" must never be forced into writing)       */
+/* ------------------------------------------------------------------ */
+
+const GH_WRITE_STRONG_RE = /\b(push|commits?|commited|committed|merges?|merged|forks?|forked|branches?|branching|changelog)\b/i;
+const GH_WRITE_PHRASE_RE =
+  /\b(?:open|create|make|submit|send|file|prepare|draft|do)\s+(?:a|an|the|one|another|some)\s+(?:pull\s*-?\s*requests?|prs?|pr|issues?|branch|fork)\b/i;
+const GH_WRITE_VERB_RE =
+  /\b(add|adds|added|adding|update|updated|updating|fix|fixes|fixed|fixing|change|changes|changed|changing|modify|modified|modifying|implement|implemented|implementing|write|wrote|writing|delete|deleted|deleting|remove|removed|removing|apply|applied|applying|patch|patched|refactor|refactored|create|created|creating|integrate|integrated|integrating)\b/i;
+const GH_CONTEXT_RE = /\b(github|repo|repos|repository|repositories|pull\s*-?\s*requests?|pulls|prs?|fork|forked|[\w.-]+\/[\w.-]+)\b/i;
+/** PR was explicitly requested (creation intent, not just mentioning PRs). */
+const GH_PR_REQUEST_RE =
+  /\b(?:open|create|make|submit|send|file|prepare|draft|do)\s+(?:a|an|the|one|another)\s+(?:pull\s*-?\s*requests?|prs?|pr)\b/i;
+const GH_PR_DESC_RE = /\b(?:pull\s*-?\s*requests?|prs?)\s+(?:for|with|adding|containing|that|which|to)\b/i;
+
+/** true when the user's words demand GitHub state changes (commits/PRs/…). */
+export function isGithubWriteTask(t: string): boolean {
+  return (
+    GH_WRITE_STRONG_RE.test(t) ||
+    GH_WRITE_PHRASE_RE.test(t) ||
+    (GH_WRITE_VERB_RE.test(t) && GH_CONTEXT_RE.test(t))
+  );
+}
+
+/** true when a pull request was actually requested for this task. */
+export function isGithubPrTask(t: string): boolean {
+  return GH_PR_REQUEST_RE.test(t) || (GH_PR_DESC_RE.test(t) && GH_WRITE_VERB_RE.test(t));
+}
+
+/** Last-resort deterministic extraction: the model narrated a PLAN and drafted
+ *  tool calls as prose (fenced or unfenced `{"name": …, "arguments": …}`)
+ *  instead of emitting a real ```tool block. Instead of ending the task with
+ *  a to-do list, the agent loop executes the first drafted call itself —
+ *  the "writes what to do but does none of it" failure. */
+export function extractDraftedCalls(text: string): ToolCall[] {
+  const out: ToolCall[] = [];
+  // Every `{"name": "…" / {"tool": "…" object in the reply, fenced or not.
+  const re = /\{\s*"(?:name|tool|action)"\s*:\s*"([^"]+)"\s*,\s*"(?:args|arguments|parameters|params|input|function)"\s*:/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const name = m[1];
+    if (!isKnownToolName(name)) continue;
+    // Slice from the match to the end and let the JSON repair find the object.
+    const from = m.index;
+    const tryParse = (s: string): Record<string, unknown> | null => {
+      try {
+        return JSON.parse(s) as Record<string, unknown>;
+      } catch {
+        return tryParseLooseJson(s);
+      }
+    };
+    // Balanced-brace scan (strings aware) for the complete object.
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+    for (let i = from; i < text.length; i++) {
+      const ch = text[i];
+      if (esc) { esc = false; continue; }
+      if (ch === "\\") { esc = true; continue; }
+      if (ch === '"') inStr = !inStr;
+      if (inStr) continue;
+      if (ch === "{") depth++;
+      else if (ch === "}") { depth--; if (depth === 0) { end = i + 1; break; } }
+    }
+    const slice = end > 0 ? text.slice(from, end) : text.slice(from);
+    const parsed = tryParse(slice);
+    if (parsed) {
+      const coerced = coerceToolObject(parsed);
+      if (coerced && isKnownToolName(coerced.name)) out.push({ name: coerced.name, args: coerced.args, raw: slice });
+    }
+    if (out.length) break; // execute one drafted call at a time
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */

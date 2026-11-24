@@ -221,6 +221,12 @@ export interface AiEngineInfo {
     label: string;
     /** minimum pause between AI requests, milliseconds ("0" = off) */
     apiPacing: string;
+    /** sampling temperature — "auto" (provider default) or "0"–"2" */
+    temperature: string;
+    /** max_tokens floor for agent rounds (512–32768) */
+    maxTokens: number;
+    /** chat history depth sent to the model (0 = model profile default) */
+    maxHistory: number;
   };
 }
 
@@ -294,6 +300,8 @@ export interface AgentTrace {
   phases: TracePhase[];
   tools: TraceTool[];
   reasoning: string;
+  /** workspace skills auto-selected for this task (name + match score). */
+  skills?: { id: string; name: string; score: number; reasons: string[] }[];
 }
 
 export function parseTrace(json?: string): AgentTrace | null {

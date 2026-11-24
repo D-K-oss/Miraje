@@ -69,7 +69,7 @@ export async function setAgentEffort(value: unknown): Promise<EffortValue> {
   return v;
 }
 
-/* ------------------------------- API pacing ------------------------------- */
+/* ------------------------------ API pacing ------------------------------ */
 
 /**
  * Minimum pause between AI requests to the OpenAI-compatible endpoint.
@@ -109,6 +109,128 @@ export async function setApiPacing(value: unknown): Promise<PacingValue> {
   });
   pacingCache = { value: Number(value), at: Date.now() };
   return value as PacingValue;
+}
+
+/* ------------------------------ temperature ------------------------------ */
+
+/** Sampling temperature for OpenAI-compatible chat requests. "auto" omits
+ *  the field (the endpoint's own default applies); any decimal 0–2 is sent
+ *  as-is. Lower = more deterministic tool JSON (recommended for agents). */
+export const TEMPERATURE_KEY = "agent.temperature";
+export const DEFAULT_TEMPERATURE = "0.7";
+const TEMP_AUTO = "auto";
+
+let tempCache: { value: number | null; at: number } | null = null;
+
+function normalizeTemperature(value: unknown): number | "auto" | null {
+  if (value === TEMP_AUTO) return TEMP_AUTO;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 2) return null;
+  return n;
+}
+
+/** null = "auto" (omit the field; provider default applies). */
+export async function getAgentTemperature(): Promise<number | null> {
+  if (tempCache && Date.now() - tempCache.at < 15_000) return tempCache.value;
+  let value: number | null = Number(DEFAULT_TEMPERATURE);
+  try {
+    const row = await db.setting.findUnique({ where: { key: TEMPERATURE_KEY } });
+    if (row) {
+      const norm = normalizeTemperature(row.value);
+      value = norm === "auto" ? null : norm;
+    }
+  } catch {
+    /* storage unavailable → default */
+  }
+  tempCache = { value, at: Date.now() };
+  return value;
+}
+
+export async function setAgentTemperature(value: unknown): Promise<string> {
+  if (value === TEMP_AUTO) {
+    await db.setting.upsert({ where: { key: TEMPERATURE_KEY }, update: { value: TEMP_AUTO }, create: { key: TEMPERATURE_KEY, value: TEMP_AUTO } });
+    tempCache = { value: null, at: Date.now() };
+    return TEMP_AUTO;
+  }
+  const norm = normalizeTemperature(value);
+  if (norm === null || norm === "auto") {
+    throw new Error("Invalid temperature. Use 'auto' or a number between 0 and 2.");
+  }
+  const serialized = String(norm);
+  await db.setting.upsert({ where: { key: TEMPERATURE_KEY }, update: { value: serialized }, create: { key: TEMPERATURE_KEY, value: serialized } });
+  tempCache = { value: norm, at: Date.now() };
+  return serialized;
+}
+
+/* --------------------------- output token budget --------------------------- */
+
+/** max_tokens floor applied to every agent-loop round (reasoning models burn
+ *  the whole budget on thinking BEFORE the tool call — a small ceiling makes
+ *  them plan forever and never act). 512–32768; default 8192. */
+export const MAX_TOKENS_KEY = "agent.maxTokens";
+export const DEFAULT_MAX_TOKENS_FLOOR = 8192;
+
+let maxTokensCache: { value: number; at: number } | null = null;
+
+export async function getAgentMaxTokensFloor(): Promise<number> {
+  if (maxTokensCache && Date.now() - maxTokensCache.at < 15_000) return maxTokensCache.value;
+  let value = DEFAULT_MAX_TOKENS_FLOOR;
+  try {
+    const row = await db.setting.findUnique({ where: { key: MAX_TOKENS_KEY } });
+    const n = Number(row?.value);
+    if (Number.isFinite(n)) value = Math.max(512, Math.min(32768, Math.round(n)));
+  } catch {
+    /* storage unavailable → default */
+  }
+  maxTokensCache = { value, at: Date.now() };
+  return value;
+}
+
+export async function setAgentMaxTokensFloor(value: unknown): Promise<number> {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 512 || n > 32768) {
+    throw new Error("Invalid max tokens. Use a number between 512 and 32768.");
+  }
+  const v = Math.round(n);
+  await db.setting.upsert({ where: { key: MAX_TOKENS_KEY }, update: { value: String(v) }, create: { key: MAX_TOKENS_KEY, value: String(v) } });
+  maxTokensCache = { value: v, at: Date.now() };
+  return v;
+}
+
+/* --------------------------- context window --------------------------- */
+
+/** How many past chat messages are sent to the model (history depth).
+ *  0 = auto (the model profile's own limit). 2–100 otherwise. Larger windows
+ *  keep long tasks coherent but cost tokens. */
+export const MAX_HISTORY_KEY = "agent.maxHistory";
+export const DEFAULT_MAX_HISTORY = 0;
+
+let historyCache: { value: number; at: number } | null = null;
+
+/** 0 = auto (profile default). */
+export async function getAgentMaxHistory(): Promise<number> {
+  if (historyCache && Date.now() - historyCache.at < 15_000) return historyCache.value;
+  let value = DEFAULT_MAX_HISTORY;
+  try {
+    const row = await db.setting.findUnique({ where: { key: MAX_HISTORY_KEY } });
+    const n = Number(row?.value);
+    if (Number.isFinite(n)) value = Math.max(0, Math.min(100, Math.round(n)));
+  } catch {
+    /* storage unavailable → default */
+  }
+  historyCache = { value, at: Date.now() };
+  return value;
+}
+
+export async function setAgentMaxHistory(value: unknown): Promise<number> {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 100) {
+    throw new Error("Invalid history depth. Use 0 (auto) or a number between 2 and 100.");
+  }
+  const v = Math.round(n);
+  await db.setting.upsert({ where: { key: MAX_HISTORY_KEY }, update: { value: String(v) }, create: { key: MAX_HISTORY_KEY, value: String(v) } });
+  historyCache = { value: v, at: Date.now() };
+  return v;
 }
 
 /* ------------------------------ stop registry ------------------------------ */

@@ -13,17 +13,16 @@ import {
   llmCompleteUnified,
   llmStreamUnified,
   getProviderSettings,
-  AGENT_MAX_TOKENS_FLOOR,
   type StreamHandlers,
   type StreamResult,
 } from "@/lib/miraje/providers";
 import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
-import { buildToolsPrompt, extractToolCalls, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
+import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
 import { setGithubChatContext } from "@/lib/miraje/github";
 import { learnFromExchange } from "@/lib/miraje/learning";
-import { getAgentEffort, getApiPacingMs, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
+import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
 import { KNOWN_FILE_EXT_RE } from "@/lib/miraje/download";
 
@@ -88,13 +87,53 @@ const STUCK_NUDGE =
   `(3) if no built-in tool can do it, create_skill with a complete runnable python/node script that does the job, then run_skill it; ` +
   `(4) repair crashing scripts with read_skill_file / write_skill_file. Only report failure if the task is genuinely impossible — and then say exactly why.`;
 
+/* GitHub-specific stuck help — the failing calls are github_* tools: name the
+ * concrete recovery recipe instead of the generic ladder. */
+const GH_STUCK_NUDGE =
+  `Your GitHub calls keep failing. STOP retrying the same call — read the exact error above and fix ITS cause: ` +
+  `wrong repo name (must be "owner/name" exactly as github_list_repos shows), branch does not exist yet (create it — or better, let github_commit_files do it), ` +
+  `path not found (find it with github_list_files / github_search_code first), or token/permission limits (say so explicitly if the error says so). ` +
+  `The ONE-CALL flow that avoids most failures: {"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"…","content":"…"}],"message":"…","pr_title":"…"}} — ` +
+  `branch + commits + PR handled for you. Unsure? github_guide {} returns the full recipe. Do NOT give up and do NOT write a manual tutorial instead of executing.`;
+
 /* Detects capitulation while the task clearly asked for an action and budget
    remains — the loop then injects a correction and forces the agent to use
    the tools it actually has (this is the #1 cause of "it just gives up"). */
 const GIVE_UP_RE =
   /\b(cannot|can't|can not|unable to|not able to|i am unable|there is no way|you would need to|you'll need to|please download (it |the file )?(manually|yourself)|i don't have (the ability|access|file)|no (file )?system access)\b/i;
 const ACTION_TASK_RE =
-  /\b(download|save|fetch|get .*(file|video|image|model|archive|pdf)|grab|store|run|execute|create|write|make|build|install)\b/i;
+  /\b(download|save|fetch|get .*\b(file|video|image|model|archive|pdf)\b|grab|store|run|execute|create|write|make|build|install|add|push|commit|pull requests?|\bprs?\b|branch|merge|fork|open|update|fix|change|modify|implement|delete|remove|integrate|deploy|publish|submit|send|draft)\b/i;
+
+/* GitHub write-intent helpers (isGithubWriteTask / isGithubPrTask) live in
+   lib/miraje/agent.ts — shared with tests. Used by the verification gates:
+   the answer may only end the task when the work was actually executed and
+   re-checked on GitHub. READ requests must never be forced into writing. */
+/** github_* calls that CHANGE state — a successful one proves real work. */
+const GH_WRITE_TOOLS = new Set([
+  "github_commit_files",
+  "github_write_file",
+  "github_create_pr",
+  "github_create_branch",
+  "github_merge_pr",
+  "github_delete_file",
+  "github_delete_branch",
+  "github_fork",
+  "github_update_changelog",
+  "github_create_issue",
+  "github_pr_comment",
+  "github_close_pr",
+]);
+/** Successful calls that PROVE a PR exists (created or verified this run). */
+const GH_PR_PROOF_TOOLS = new Set([
+  "github_commit_files",
+  "github_create_pr",
+  "github_verify_pr",
+  "github_merge_pr",
+  "github_list_prs",
+  "github_pr_diff",
+  "github_pr_checks",
+  "github_ci_logs",
+]);
 
 function looksLikeGiveUp(reply: string, userTask: string): boolean {
   if (!reply || reply.length > 4000) return false; // real answers are rarely a short refusal
@@ -113,6 +152,8 @@ function looksLikePlanOnly(reply: string, userTask: string): boolean {
   if (!reply || !ACTION_TASK_RE.test(userTask)) return false;
   if (reply.length < 150) return false; // short replies are real answers
   if (JSON_DRAFT_RE.test(reply)) return true; // drafted a tool call in prose instead of emitting it
+  // A how-to/tutorial with code steps but no executed work is also plan-only.
+  if (/how to\b|step-by-step|here'?s (?:how|the plan)|follow these steps/i.test(reply)) return true;
   return PLAN_ONLY_RE.test(reply) && reply.length > 400; // long planning prose, no action
 }
 
@@ -151,6 +192,8 @@ export interface AgentTrace {
   phases: TracePhase[];
   tools: TraceTool[];
   reasoning: string;
+  /** workspace skills auto-selected for this task (name + match score). */
+  skills?: { id: string; name: string; score: number; reasons: string[] }[];
 }
 
 const TRACE_PHASE_CAP = 240;
@@ -491,10 +534,23 @@ ${capped}`
         // the user's request and hand the best match(es) to the model with
         // full instructions — so the RIGHT skill is used, not a guessed one.
         let skillContext = "";
+        let skillMatches: { id: string; name: string; score: number; reasons: string[] }[] = [];
         if (toolsEnabled && finalUserContent) {
           pushStatus({ phase: "skills", detail: "matching workspace skills" });
           try {
-            skillContext = await buildAutoSkillContext(finalUserContent);
+            const auto = await buildAutoSkillContext(finalUserContent);
+            skillContext = auto.text;
+            skillMatches = auto.matches;
+            if (auto.matches.length) {
+              // Visible selection: which skill Miraje picked and why.
+              pushStatus({
+                phase: "skills",
+                detail: `selected: ${auto.matches.map((m) => `${m.name} (score ${m.score})`).join(", ")}`,
+              });
+              push("skill_match", { matches: auto.matches });
+            } else {
+              pushStatus({ phase: "skills", detail: "no matching skill — built-in tools only" });
+            }
           } catch {
             /* skills dir unavailable — continue without auto-surfacing */
           }
@@ -523,6 +579,9 @@ ${capped}`
           buildSystemPrompt(session.persona, session.systemPrompt, true),
           buildToolsPrompt(toolsEnabled),
         ]);
+        // AI-settings overrides: chat history depth (0 = profile default).
+        const agentMaxHistory = await getAgentMaxHistory().catch(() => 0);
+        const historyLimit = agentMaxHistory > 0 ? agentMaxHistory : cfg.maxHistory;
 
         const llmMessages: LlmMessage[] = [
           { role: "system", content: system },
@@ -541,9 +600,10 @@ ${capped}`
           ...(skillContext ? [{ role: "system" as const, content: skillContext }] : []),
           { role: "system" as const, content: toolsPrompt },
           // Keep the newest turn (it may carry the images) even when the
-          // history is longer than the profile's window.
-          ...(history.length > cfg.maxHistory
-            ? [...history.slice(-(cfg.maxHistory - 1)), history[history.length - 1]]
+          // history is longer than the window. "Context window" in the AI
+          // settings popover overrides the profile default (0 = auto).
+          ...(history.length > historyLimit
+            ? [...history.slice(-(historyLimit - 1)), history[history.length - 1]]
             : history),
         ];
 
@@ -569,6 +629,26 @@ ${capped}`
         let giveUpRetries = 0; // capitulation corrections injected
         let actNudges = 0; // "stop planning, ACT" corrections injected
         let rescueAttempted = false; // server-side auto-rescue (URL in user msg)
+
+        /* ---------- GitHub verification state (the "did it actually
+         * happen?" gates) ---------- */
+        const ghWriteTask = isGithubWriteTask(finalUserContent);
+        const ghPrTask = isGithubPrTask(finalUserContent);
+        let ghToolTouched = false; // any github_* call was attempted
+        let ghWriteOk = false; // a state-changing github_* call succeeded
+        let ghPrProof = false; // a call succeeded that proves the PR exists
+        let ghLastRepo = ""; // repo arg of the most recent github_* call
+        let verifyGates = 0; // verification corrections injected (shared cap)
+        let ghFailures = 0; // failed github_* calls (error-aware nudges)
+        const ghRepoOf = (args: Record<string, unknown>): string => {
+          const raw =
+            (typeof args.repo === "string" && args.repo) ||
+            (typeof args.repository === "string" && args.repository) ||
+            (typeof args.full_name === "string" && args.full_name) ||
+            (typeof args.url === "string" && args.url) ||
+            "";
+          return raw.trim();
+        };
 
         /* FAIL-SAFE — typed follow-ups after an interruption ("continue",
          * "do the pull request now", …): when the PREVIOUS user task's run
@@ -856,7 +936,7 @@ ${capped}`
               // 10 min guard per round; the stop button aborts sooner.
               AbortSignal.any([stopController.signal, AbortSignal.timeout(600_000)]),
               () => emittedAny,
-              AGENT_MAX_TOKENS_FLOOR
+              tokensFloor
             );
             if (!fenceSeen) {
               const rest = res.text.slice(sent);
@@ -885,6 +965,9 @@ ${capped}`
         let truncRetries = 0;
         let lengthContinues = 0;
         const pacingMs = await getApiPacingMs().catch(() => 0);
+        // Output-token floor for agent rounds (AI settings; reasoning models
+        // need headroom for thinking + the tool call in one reply).
+        const tokensFloor = await getAgentMaxTokensFloor().catch(() => 8192);
 
         for (;;) {
           if (isChatStopRequested(sessionId)) {
@@ -1130,10 +1213,50 @@ ${capped}`
               toolsEnabled &&
               roundsUsed < roundLimit &&
               !stoppedByUser &&
-              actNudges < 2 &&
+              actNudges < 3 &&
               looksLikePlanOnly(clean || reply, finalUserContent)
             ) {
               actNudges++;
+              // DETERMINISTIC RESCUE first: the plan usually contains the exact
+              // tool JSON the model meant to run. Execute the FIRST drafted
+              // call ourselves instead of asking it to re-emit — weak models
+              // re-plan forever, but a executed call always advances the task.
+              const drafted = extractDraftedCalls(reply);
+              if (drafted.length) {
+                const draft = drafted[0];
+                push("tool", { id: `draft${actNudges}`, name: `${draft.name} (from plan)`, args: draft.args });
+                noteToolStart(`draft${actNudges}`, `${draft.name} (from plan)`, draft.args);
+                let draftOutcome: ToolOutcome;
+                try {
+                  draftOutcome = await runToolCall(draft);
+                } catch (err) {
+                  draftOutcome = {
+                    ok: false,
+                    summary: "drafted call crashed",
+                    payload: `Tool failed: ${err instanceof Error ? err.message : String(err)}`,
+                  };
+                }
+                roundsUsed++;
+                usedTools = roundsUsed;
+                consecutiveFailures = draftOutcome.ok ? 0 : consecutiveFailures + 1;
+                noteToolEnd(`draft${actNudges}`, draftOutcome.ok, draftOutcome.summary);
+                push("tool_result", { id: `draft${actNudges}`, ok: draftOutcome.ok, summary: draftOutcome.summary, source: draft.name });
+                llmMessages.push({ role: "assistant", content: reply });
+                llmMessages.push({
+                  role: "user",
+                  content:
+                    `You wrote a PLAN with drafted tool JSON instead of emitting a real \`\`\`tool block — so Miraje executed the first drafted call FOR you.\n` +
+                    `TOOL RESULT for ${draft.name} (ok=${draftOutcome.ok}):\n${draftOutcome.payload.slice(0, 9000)}\n\n` +
+                    `Continue the SAME way: execute the remaining steps ONE at a time, each as a real \`\`\`tool block ({"name":"…","args":{…}}). ` +
+                    `Never draft tool JSON in prose again — a draft executes nothing; only a \`\`\`tool block does.`,
+                });
+                pushReplace(""); // the plan/tutorial text is noise — clear the bubble
+                pushStatus({
+                  phase: "thinking",
+                  detail: `executed the drafted step (${draft.name}) — continuing`,
+                });
+                continue;
+              }
               llmMessages.push({ role: "assistant", content: reply });
               llmMessages.push({
                 role: "user",
@@ -1148,11 +1271,107 @@ ${capped}`
               pushStatus({ phase: "thinking", detail: "planned but did not act — making it act" });
               continue;
             }
+
+            /* ---------- GitHub verification gates ----------
+             * "Did it actually happen?" — before the task may end, check the
+             * run really changed GitHub state (when the user asked for GitHub
+             * work). GATE 1: no successful write at all → force execution.
+             * GATE 2: a PR was requested but never created/verified → check
+             * the repo's open PRs ourselves and hand the list to the model. */
+            if (
+              toolsEnabled &&
+              roundsUsed < roundLimit &&
+              !stoppedByUser &&
+              verifyGates < 2 &&
+              ghWriteTask &&
+              !ghWriteOk
+            ) {
+              verifyGates++;
+              llmMessages.push({ role: "assistant", content: reply });
+              llmMessages.push({
+                role: "user",
+                content:
+                  `VERIFICATION FAILED — you were asked to do real work on GitHub, but NOTHING was actually executed this run ` +
+                  `(no commit, no branch, no PR: every github_* write failed or was never attempted). Writing instructions or a tutorial for the user is NOT completing the task.\n` +
+                  (ghFailures > 0
+                    ? `Your earlier github_* calls FAILED — read each error above and fix its cause before retrying (wrong repo name? missing branch? path not found?). ` +
+                      `The ONE-CALL way that handles branch + commits + PR for you:\n` +
+                      `\`\`\`tool\n{"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/file.ts","content":"…full new content…"}],"message":"fix: …","pr_title":"…","pr_body":"…"}}\n\`\`\`\n`
+                    : `Start NOW with the first real step: \`\`\`tool\n{"name":"github_read_file","args":{"repo":"owner/name","path":"…"}}\n\`\`\`\n` +
+                      `then push with github_commit_files (ONE call = branch + commits + verified PR).\n`) +
+                  `If a tool keeps failing after honestly fixing the cause, use github_guide {} for the exact recipe. Do NOT end this task with a plan — execute it.`,
+              });
+              pushReplace(""); // the tutorial text is noise — clear the bubble
+              pushStatus({ phase: "thinking", detail: "nothing done on GitHub yet — forcing real execution" });
+              continue;
+            }
+            if (
+              toolsEnabled &&
+              roundsUsed < roundLimit &&
+              !stoppedByUser &&
+              verifyGates < 2 &&
+              ghPrTask &&
+              !ghPrProof &&
+              (ghToolTouched || ghWriteTask)
+            ) {
+              verifyGates++;
+              llmMessages.push({ role: "assistant", content: reply });
+              // Deterministic check: list the repo's open PRs ourselves so the
+              // claim "PR created" is checked against reality, not narration.
+              let prList = "";
+              const repoArg = ghLastRepo || (finalUserContent.match(/\b([\w.-]+\/[\w.-]+)\b/)?.[1] ?? "");
+              if (repoArg) {
+                push("tool", { id: `verify${verifyGates}`, name: "github_list_prs (auto-verify)", args: { repo: repoArg, state: "open" } });
+                noteToolStart(`verify${verifyGates}`, "github_list_prs (auto-verify)", { repo: repoArg, state: "open" });
+                let listOutcome: ToolOutcome;
+                try {
+                  listOutcome = await runToolCall({ name: "github_list_prs", args: { repo: repoArg, state: "open" }, raw: "" });
+                } catch (err) {
+                  listOutcome = { ok: false, summary: "auto-verify failed", payload: `Verification call failed: ${err instanceof Error ? err.message : String(err)}` };
+                }
+                noteToolEnd(`verify${verifyGates}`, listOutcome.ok, listOutcome.summary);
+                push("tool_result", { id: `verify${verifyGates}`, ok: listOutcome.ok, summary: listOutcome.summary, source: "github_list_prs" });
+                prList = listOutcome.payload.slice(0, 5000);
+                if (listOutcome.ok && /#\d+/.test(prList)) {
+                  ghPrProof = true; // the PR really exists — proof acquired
+                }
+              }
+              if (ghPrProof) {
+                // Verified: let the model finalize with the real PR data.
+                llmMessages.push({
+                  role: "user",
+                  content:
+                    `AUTO-VERIFY — GitHub's actual open pull requests on ${repoArg}:\n${prList}\n\n` +
+                    `The PR the user asked for EXISTS. Write your final Markdown answer now: what was changed, the PR number and link, how to review/merge it. No tool block.`,
+                });
+                pushStatus({ phase: "thinking", detail: "PR verified on GitHub — finalizing" });
+                continue;
+              }
+              llmMessages.push({
+                role: "user",
+                content:
+                  `VERIFICATION FAILED — a pull request was requested, but GitHub shows NO open PR from this run${repoArg ? ` on ${repoArg}` : ""}.\n` +
+                  (prList ? `Actual open PRs right now:\n${prList}\n` : "") +
+                  `The PR was NOT created. Create it NOW — the ONE-CALL way:\n` +
+                  `\`\`\`tool\n{"name":"github_commit_files","args":{"repo":"${repoArg || "owner/name"}","files":[{"path":"src/file.ts","content":"…full new content…"}],"message":"fix: …","pr_title":"…","pr_body":"…"}}\n\`\`\`\n` +
+                  `Then read the VERIFIED lines it prints and write the final answer with the real PR number and link. Do NOT claim a PR exists that GitHub does not show.`,
+              });
+              pushStatus({ phase: "thinking", detail: "no PR found on GitHub — forcing creation" });
+              continue;
+            }
             finalAnswer = answerPrefix + (clean || reply);
             break;
           }
 
           const call: ToolCall = calls[0];
+
+          // ALT-FORMAT bubble cleanup: a ```json tool draft (gpt-oss style) was
+          // streamed to the user's screen before it was recognized as a tool
+          // call — strip the raw JSON now so only the narration stays visible.
+          if (clean && reply && clientBubble.endsWith(reply)) {
+            const prefix = clientBubble.slice(0, clientBubble.length - reply.length);
+            pushReplace((prefix + clean).trim());
+          }
 
           push("tool", { id: `${roundsUsed}`, name: call.name, args: call.args });
           noteToolStart(`${roundsUsed}`, call.name, call.args);
@@ -1171,6 +1390,19 @@ ${capped}`
           roundsUsed++;
           usedTools = roundsUsed;
           consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
+          // GitHub verification bookkeeping: which writes happened, on which repo.
+          const callNameNorm = call.name.toLowerCase().replace(/[\s-]+/g, "_");
+          if (callNameNorm.startsWith("github_") || call.name.startsWith("github_")) {
+            ghToolTouched = true;
+            const repoArg = ghRepoOf(call.args);
+            if (repoArg) ghLastRepo = repoArg;
+            if (outcome.ok) {
+              if (GH_WRITE_TOOLS.has(callNameNorm) || GH_WRITE_TOOLS.has(call.name)) ghWriteOk = true;
+              if (GH_PR_PROOF_TOOLS.has(callNameNorm) || GH_PR_PROOF_TOOLS.has(call.name)) ghPrProof = true;
+            } else {
+              ghFailures++;
+            }
+          }
           if (outcome.ok) {
             // A successful tool round re-arms the recovery budgets: cuts in
             // EARLIER rounds must not exhaust the shared continues of a long
@@ -1202,7 +1434,7 @@ ${capped}`
               `TOOL RESULT for ${call.name} (ok=${outcome.ok}):\n${outcome.payload.slice(0, 9000)}\n\n` +
               `Continue. If you now have everything needed, write your final answer in Markdown — no tool block unless another call is truly necessary. ` +
               `If the result is an error, fix the cause and retry rather than giving up (rounds used: ${roundsUsed}/${effort.value === "infinite" ? "∞" : roundLimit}).` +
-              (consecutiveFailures >= 2 ? `\n\n${STUCK_NUDGE}` : ""),
+              (consecutiveFailures >= 2 ? `\n\n${ghFailures >= 2 ? GH_STUCK_NUDGE : STUCK_NUDGE}` : ""),
           });
           pushStatus({ phase: "thinking", detail: `step ${roundsUsed + 1}` });
         }
@@ -1235,6 +1467,7 @@ ${capped}`
           phases: tracePhases,
           tools: traceTools,
           reasoning: reasoningAccum.slice(0, TRACE_REASONING_CAP),
+          skills: skillMatches.length ? skillMatches : undefined,
         };
         const traceJson = JSON.stringify(trace);
 

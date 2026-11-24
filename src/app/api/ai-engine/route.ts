@@ -10,7 +10,7 @@ import {
 } from "@/lib/miraje/providers";
 import { getSearchConfig } from "@/lib/miraje/search";
 import { learningEnabled } from "@/lib/miraje/learning";
-import { getAgentEffort, setAgentEffort, getApiPacingMs, setApiPacing } from "@/lib/miraje/agent-config";
+import { getAgentEffort, setAgentEffort, getApiPacingMs, setApiPacing, getAgentTemperature, setAgentTemperature, getAgentMaxTokensFloor, setAgentMaxTokensFloor, getAgentMaxHistory, setAgentMaxHistory } from "@/lib/miraje/agent-config";
 import { db } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
@@ -27,9 +27,12 @@ export async function GET() {
   }
   const lastLearning = (await db.setting.findUnique({ where: { key: "learning.lastAction" } }))?.value ?? "";
   const apiPacingMs = await getApiPacingMs();
-  const [providers, activeProviderId] = await Promise.all([
+  const [providers, activeProviderId, agentTemp, agentMaxTokens, agentMaxHistory] = await Promise.all([
     listProviderProfiles(),
     activeProviderProfileId(),
+    getAgentTemperature(),
+    getAgentMaxTokensFloor(),
+    getAgentMaxHistory(),
   ]);
   return NextResponse.json({
     provider: {
@@ -47,7 +50,14 @@ export async function GET() {
     search,
     learning,
     lastLearning,
-    agent: { maxRounds: effort.value, label: effort.label, apiPacing: String(apiPacingMs) },
+    agent: {
+      maxRounds: effort.value,
+      label: effort.label,
+      apiPacing: String(apiPacingMs),
+      temperature: agentTemp === null ? "auto" : String(agentTemp),
+      maxTokens: agentMaxTokens,
+      maxHistory: agentMaxHistory,
+    },
   });
 }
 
@@ -99,19 +109,42 @@ export async function PUT(req: NextRequest) {
     });
   }
 
-  if (body.agent && typeof body.agent === "object" && typeof (body.agent as Record<string, unknown>).maxRounds === "string") {
-    try {
-      await setAgentEffort((body.agent as Record<string, unknown>).maxRounds);
-    } catch (err) {
-      return NextResponse.json({ error: err instanceof Error ? err.message : "invalid effort" }, { status: 400 });
+  if (body.agent && typeof body.agent === "object") {
+    const a = body.agent as Record<string, unknown>;
+    if (typeof a.maxRounds === "string") {
+      try {
+        await setAgentEffort(a.maxRounds);
+      } catch (err) {
+        return NextResponse.json({ error: err instanceof Error ? err.message : "invalid effort" }, { status: 400 });
+      }
     }
-  }
-
-  if (body.agent && typeof body.agent === "object" && typeof (body.agent as Record<string, unknown>).apiPacing === "string") {
-    try {
-      await setApiPacing((body.agent as Record<string, unknown>).apiPacing);
-    } catch (err) {
-      return NextResponse.json({ error: err instanceof Error ? err.message : "invalid pacing" }, { status: 400 });
+    if (typeof a.apiPacing === "string") {
+      try {
+        await setApiPacing(a.apiPacing);
+      } catch (err) {
+        return NextResponse.json({ error: err instanceof Error ? err.message : "invalid pacing" }, { status: 400 });
+      }
+    }
+    if (a.temperature !== undefined) {
+      try {
+        await setAgentTemperature(a.temperature);
+      } catch (err) {
+        return NextResponse.json({ error: err instanceof Error ? err.message : "invalid temperature" }, { status: 400 });
+      }
+    }
+    if (a.maxTokens !== undefined) {
+      try {
+        await setAgentMaxTokensFloor(a.maxTokens);
+      } catch (err) {
+        return NextResponse.json({ error: err instanceof Error ? err.message : "invalid max tokens" }, { status: 400 });
+      }
+    }
+    if (a.maxHistory !== undefined) {
+      try {
+        await setAgentMaxHistory(a.maxHistory);
+      } catch (err) {
+        return NextResponse.json({ error: err instanceof Error ? err.message : "invalid history depth" }, { status: 400 });
+      }
     }
   }
 

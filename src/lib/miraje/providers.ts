@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { db } from "@/lib/db";
 import { messageHasImages, messageText, stripImages, type LlmMessage } from "./server";
 import { llmCompleteZai } from "./zai-engine";
-import { getApiPacingMs } from "./agent-config";
+import { getApiPacingMs, getAgentTemperature, getAgentMaxTokensFloor } from "./agent-config";
 import { modelsDir, ensureDir } from "./workspace";
 
 /* ------------------------------------------------------------------ */
@@ -529,6 +529,9 @@ async function openaiCompleteInner(
 
   let maxTokens = Math.min(opts.maxTokens ?? cfg.maxTokens, 8192);
   let lastFinish = "";
+  // Global temperature from AI settings applies only when the caller did not
+  // pin one (title generation pins 0; user chat falls back to the setting).
+  const agentTemp = opts.temperature === undefined ? await getAgentTemperature().catch(() => null) : opts.temperature;
 
   // Empty completions happen for real reasons: the model put everything into
   // reasoning_content, hit the token ceiling before answering (finish=length),
@@ -545,7 +548,7 @@ async function openaiCompleteInner(
           messages,
           stream: false,
           max_tokens: maxTokens,
-          ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+          ...(agentTemp !== null && agentTemp !== undefined ? { temperature: agentTemp } : {}),
         }),
         timeoutMs: opts.timeoutMs ?? 180000,
       },
@@ -637,7 +640,8 @@ export interface StreamResult {
  *  whole output budget on internal reasoning BEFORE writing the tool call:
  *  with the profile default (1024) they hit finish_reason=length mid-thought
  *  and never act — the #1 cause of "the agent plans forever but does
- *  nothing". 8192 gives the reasoning + the tool block room to land. */
+ *  nothing". 8192 gives the reasoning + the tool block room to land.
+ *  (User-configurable via the AI-settings popover → getAgentMaxTokensFloor.) */
 export const AGENT_MAX_TOKENS_FLOOR = 8192;
 
 /**
@@ -697,6 +701,8 @@ async function openaiStreamInner(
   // Agent rounds RAISE the profile's max_tokens up to the floor: reasoning
   // models need room for thinking + the tool block in one reply.
   let maxTokens = Math.max(cfg.maxTokens, maxTokensFloor);
+  // Global sampling temperature from AI settings ("auto" = omit the field).
+  const agentTemp = await getAgentTemperature().catch(() => null);
 
   // Respect the learned spacing + the user's configured pacing without
   // holding the queue.
@@ -722,6 +728,7 @@ async function openaiStreamInner(
           messages,
           stream: true,
           max_tokens: maxTokens,
+          ...(agentTemp !== null ? { temperature: agentTemp } : {}),
         }),
         signal,
       });

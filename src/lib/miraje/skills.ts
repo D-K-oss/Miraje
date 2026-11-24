@@ -764,26 +764,36 @@ export function matchSkills(query: string, skills: Skill[], limit = 5): SkillMat
   return matches.sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
+export interface SkillMatchInfo {
+  id: string;
+  name: string;
+  score: number;
+  reasons: string[];
+}
+
 /**
  * Build the "auto-selected skills" block injected into the chat system prompt:
  * reads the best-matching skill(s) for the user's request and hands their
  * full instructions to the model, so the right skill is used without the
- * model having to guess from ids.
+ * model having to guess from ids. Returns the prompt block AND the match
+ * list (so the route can show "skill selected: X" in the process trace).
  */
 export async function buildAutoSkillContext(
   query: string,
   opts: { maxSkills?: number; maxChars?: number } = {}
-): Promise<string> {
+): Promise<{ text: string; matches: SkillMatchInfo[] }> {
   const maxSkills = opts.maxSkills ?? 2;
   const maxChars = opts.maxChars ?? 5500;
   const skills = await scanSkills();
-  if (!skills.length) return "";
+  if (!skills.length) return { text: "", matches: [] };
   const matches = matchSkills(query, skills, maxSkills);
-  if (!matches.length) return "";
+  if (!matches.length) return { text: "", matches: [] };
 
-  const blocks = matches.map((m) => {
+  const blocks = matches.map((m, rank) => {
     const s = m.skill;
-    const head = `## ${s.name} (id: ${s.id}) — ${s.description || "workspace skill"}`;
+    const head =
+      `## ${rank === 0 ? "PRIMARY SKILL (use this one)" : "Backup skill"}: ${s.name} (id: ${s.id}) — ${s.description || "workspace skill"}\n` +
+      (m.reasons.length ? `Matched because: ${m.reasons.join("; ")}.\n` : "");
     const toolLines = s.tools.length
       ? s.tools
           .filter((t) => t.available)
@@ -795,11 +805,22 @@ export async function buildAutoSkillContext(
   });
 
   const text =
-    `The following workspace skill(s) were automatically matched to this request (${matches
-      .map((m) => m.skill.id)
-      .join(", ")}). Follow their instructions and use their tools via use_skill / run_skill instead of solving the task by hand:\n\n` +
+    `SKILL SELECTION — Miraje scanned every workspace skill and ranked them against the user's request. ` +
+    `The skill below is the match for THIS task. Using it is not optional advice, it is the expected workflow:\n` +
+    `1. Your FIRST tool call must be use_skill {"id": "${matches[0].skill.id}"} (or run_skill {"id": "${matches[0].skill.id}", "tool": "…"} directly for script skills) — BEFORE answering, BEFORE web_search, BEFORE doing the task by hand.\n` +
+    `2. Follow the skill's instructions exactly; call its scripts when it provides them.\n` +
+    `3. Only fall back to manual work if the skill fails AND cannot be repaired (read_skill_file / write_skill_file / run_skill again).\n` +
+    `4. Tell the user in ONE short line which skill you are using (they asked for visibility into tool choice).\n\n` +
     blocks.join("\n\n");
-  return text.slice(0, maxChars);
+  return {
+    text: text.slice(0, maxChars),
+    matches: matches.map((m) => ({
+      id: m.skill.id,
+      name: m.skill.name,
+      score: Math.round(m.score),
+      reasons: m.reasons.slice(0, 2),
+    })),
+  };
 }
 
 /** Build the compact catalog injected into the system prompt. */

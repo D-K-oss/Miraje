@@ -69,6 +69,7 @@ import {
 } from "@/lib/miraje/types";
 
 import { Badge } from "@/components/ui/badge";
+import { AiSettingsPopover } from "./ai-settings-popover";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -265,6 +266,7 @@ function ProcessTrace({ trace, defaultOpen = false }: { trace: AgentTrace; defau
   const steps = trace.tools.length;
   const failed = trace.tools.filter((t) => t.ok === false).length;
   const searched = trace.phases.some((p) => p.phase.startsWith("search"));
+  const skills = trace.skills ?? [];
 
   return (
     <div className="mb-2 overflow-hidden rounded-lg border border-border/70 bg-secondary/30">
@@ -278,6 +280,7 @@ function ProcessTrace({ trace, defaultOpen = false }: { trace: AgentTrace; defau
         Process
         <span className="font-normal opacity-70">
           · {steps > 0 ? `${steps} step${steps > 1 ? "s" : ""}` : "direct"}
+          {skills.length > 0 ? ` · skill: ${skills[0].name}` : ""}
           {trace.reasoning ? " · thinking" : ""}
           {searched ? " · web search" : ""}
           {failed > 0 ? ` · ${failed} failed` : ""}
@@ -292,6 +295,22 @@ function ProcessTrace({ trace, defaultOpen = false }: { trace: AgentTrace; defau
       </button>
       {open && (
         <div className="max-h-72 space-y-2.5 overflow-y-auto border-t border-border/60 px-3 py-2.5">
+          {/* skills Miraje auto-selected for this task (the "which skill and
+              tool should be used" visibility the user asked for) */}
+          {skills.length > 0 && (
+            <ul className="space-y-1">
+              {skills.map((s, i) => (
+                <li key={`s${i}`} className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                  <Wrench className="size-3 shrink-0 text-primary" />
+                  <span className="shrink-0 font-medium text-foreground">Skill selected: {s.name}</span>
+                  <span className="min-w-0 flex-1 truncate opacity-60">
+                    — match {s.score}
+                    {s.reasons?.length ? ` (${s.reasons.join("; ")})` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
           {/* timeline of phases + tools, interleaved by time */}
           <ul className="space-y-1">
             {[...trace.phases.map((p) => ({ at: p.at, kind: "phase" as const, phase: p })),
@@ -1655,6 +1674,16 @@ export default function ChatView() {
               </Button>
             </TooltipTrigger>
             <TooltipContent>Deep search {deepSearch ? "on" : "off"} — multi-angle research with citations</TooltipContent>
+          </Tooltip>
+
+          {/* AI settings — every model knob in one window */}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span>
+                <AiSettingsPopover />
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>AI settings — effort, temperature, tokens, context</TooltipContent>
           </Tooltip>
 
           <Tooltip>
