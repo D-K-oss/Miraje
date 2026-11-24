@@ -627,7 +627,18 @@ export interface StreamResult {
   streamed: boolean;
   /** provider-reported finish reason ("length" = cut off mid-reply). */
   finishReason?: string;
+  /** true when `text` is the model's internal reasoning surfaced as a
+   *  fallback (the model produced NO visible content) — agent-loop code
+   *  must not treat it as user-facing narration. */
+  textIsReasoning?: boolean;
 }
+
+/** Minimum max_tokens for agent-loop rounds. Reasoning models burn the
+ *  whole output budget on internal reasoning BEFORE writing the tool call:
+ *  with the profile default (1024) they hit finish_reason=length mid-thought
+ *  and never act — the #1 cause of "the agent plans forever but does
+ *  nothing". 8192 gives the reasoning + the tool block room to land. */
+export const AGENT_MAX_TOKENS_FLOOR = 8192;
 
 /**
  * Streaming chat completion for OpenAI-compatible endpoints. Keeps the
@@ -640,7 +651,8 @@ export async function openaiStream(
   messages: LlmMessage[],
   cfg: ProviderSettings,
   handlers: StreamHandlers,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxTokensFloor = 0
 ): Promise<StreamResult> {
   if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
   // Track emission so a vision fallback never duplicates streamed text: if the
@@ -661,12 +673,12 @@ export async function openaiStream(
       : {}),
   };
   try {
-    return await openaiStreamInner(messages, cfg, guarded, signal);
+    return await openaiStreamInner(messages, cfg, guarded, signal, maxTokensFloor);
   } catch (err) {
     if (signal?.aborted) throw err;
     // Vision fallback: model refused the image parts and nothing streamed yet.
     if (!emitted && hasImageParts(messages) && isVisionRejection(err)) {
-      return openaiStreamInner(stripImages(messages), cfg, guarded, signal);
+      return openaiStreamInner(stripImages(messages), cfg, guarded, signal, maxTokensFloor);
     }
     throw err;
   }
@@ -676,10 +688,15 @@ async function openaiStreamInner(
   messages: LlmMessage[],
   cfg: ProviderSettings,
   handlers: StreamHandlers,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxTokensFloor = 0
 ): Promise<StreamResult> {
   if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
   const st = rateStateFor(cfg.baseUrl);
+
+  // Agent rounds RAISE the profile's max_tokens up to the floor: reasoning
+  // models need room for thinking + the tool block in one reply.
+  let maxTokens = Math.max(cfg.maxTokens, maxTokensFloor);
 
   // Respect the learned spacing + the user's configured pacing without
   // holding the queue.
@@ -704,7 +721,7 @@ async function openaiStreamInner(
           model: cfg.model || "default",
           messages,
           stream: true,
-          max_tokens: cfg.maxTokens,
+          max_tokens: maxTokens,
         }),
         signal,
       });
@@ -717,6 +734,18 @@ async function openaiStreamInner(
 
     if (!res.ok) {
       const bodyText = await readBody(res);
+      // FAIL-SAFE — some strict endpoints reject a raised max_tokens (400
+      // mentioning max_tokens / context). Degrade ONCE to the profile's own
+      // value instead of killing the whole task.
+      if (
+        res.status === 400 &&
+        maxTokens > cfg.maxTokens &&
+        /max_tokens|maximum.{0,20}token|context.{0,20}(length|window)|too (large|long|many)/i.test(bodyText)
+      ) {
+        console.warn(`[miraje] provider rejected max_tokens=${maxTokens} — retrying with ${cfg.maxTokens}`);
+        maxTokens = cfg.maxTokens;
+        continue;
+      }
       const limited = res.status === 429 || RATE_LIMIT_RE.test(bodyText) || RATE_LIMIT_RE.test(res.statusText);
       if (limited) {
         const seconds = cooldownSeconds(res, bodyText);
@@ -815,11 +844,13 @@ async function openaiStreamInner(
     if (errorMsg) throw new Error(errorMsg);
 
     // Reasoning-only models: what the model "thought" IS its reply — surface it.
+    let textIsReasoning = false;
     if (!text.trim() && reasoning.trim()) {
       text = reasoning.trim();
+      textIsReasoning = true;
       handlers.onContent(text);
     }
-    if (text.trim()) return { text, reasoning, streamed: true, finishReason: finishReason || undefined };
+    if (text.trim()) return { text, reasoning, streamed: true, finishReason: finishReason || undefined, textIsReasoning };
 
     // Empty stream — same recovery ladder as openaiComplete.
     if (attempt < 3) {
@@ -1133,11 +1164,13 @@ async function chunkFeed(text: string, handlers: StreamHandlers, signal?: AbortS
 export async function llmStreamUnified(
   messages: LlmMessage[],
   handlers: StreamHandlers,
-  opts: { maxTokens?: number; signal?: AbortSignal } = {}
+  opts: { maxTokens?: number; maxTokensFloor?: number; signal?: AbortSignal } = {}
 ): Promise<StreamResult> {
   const cfg = await getProviderSettings();
   if (cfg.mode === "openai") {
-    return openaiStream(messages, { ...cfg, maxTokens: opts.maxTokens ? Math.min(opts.maxTokens, cfg.maxTokens) : cfg.maxTokens }, handlers, opts.signal);
+    // The floor is applied INSIDE openaiStreamInner (not by pre-raising cfg)
+    // so its 400-degrade path can fall back to the TRUE profile value.
+    return openaiStream(messages, cfg, handlers, opts.signal, opts.maxTokensFloor ?? 0);
   }
   if (cfg.mode === "local") {
     const text = await localComplete(messages, {

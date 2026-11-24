@@ -50,7 +50,9 @@ Rules:
 - The block MUST contain exactly one JSON object with a "name" string and an "args" object. No commentary inside the block.
 - Emit AT MOST ONE tool block per reply, as the LAST thing in your reply. After the block, write nothing else and stop.
 - Keep the JSON COMPACT and emit it COMPLETE in one go — never split a tool call across turns; short string args; repo names as "owner/name".
+- BUDGET: keep every reply SHORT. Plan in at most 2 brief sentences (or none), then immediately emit the tool call. Never write draft tool JSON in prose, never narrate a multi-step plan before acting — execute the steps one at a time through tool calls. A plan is NOT an answer; the tool call IS.
 - After each call you will receive a message starting with "TOOL RESULT" — then continue.
+- When you receive a continuation instruction after being cut off, do NOT restart your analysis from zero: look at your own last message above and continue from where it ended.
 - When you have everything you need, write the final answer to the user in plain Markdown with NO tool block.
 - Never invent tool results. Never call a tool that does not exist.
 - When the user asks you to draft or write an email for them to review, ALWAYS call draft_email so the draft is saved to the Mail tab — do not merely print the email in chat. When the user asks you to actually SEND an email ("send a mail to…", "reply by email…"), call send_email with the full content — it sends for real from the user's connected mail account. draft_email saves for review; send_email delivers.
@@ -976,17 +978,35 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
         const branch = argStrAny(args, ["branch", "name", "new_branch", "branch_name"]);
         if (!branch) return { ok: false, summary: "missing branch name", payload: "Error: provide the new 'branch' name." };
         const from = argStrAny(args, ["from", "base", "source", "parent"]) || repo.defaultBranch;
-        await gh.createBranch(repo.fullName, account.token, branch, from);
+        // FAIL-SAFE — creating a branch that already exists is NOT an error
+        // (GitHub 422 "Reference already exists"): the agent was usually
+        // resuming an interrupted task. Treat it as success with guidance so
+        // the loop keeps moving instead of "correcting course" for a round.
+        let alreadyExists = false;
+        try {
+          await gh.createBranch(repo.fullName, account.token, branch, from);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/already exists/i.test(msg)) {
+            alreadyExists = true;
+          } else {
+            throw err;
+          }
+        }
         await gh.recordActivity({
           repoId: repo.id,
           kind: "branch",
-          title: `Created branch ${branch} from ${from}`,
+          title: alreadyExists ? `Branch ${branch} already exists` : `Created branch ${branch} from ${from}`,
           refUrl: `${repo.htmlUrl}/tree/${branch}`,
         });
         return {
           ok: true,
-          summary: `branch ${branch} created`,
-          payload: `Branch "${branch}" created on ${repo.fullName} from "${from}". You can now github_write_file onto it and open a pull request — or use github_commit_files, which does branch + commits + PR in ONE call.`,
+          summary: alreadyExists ? `branch ${branch} already exists` : `branch ${branch} created`,
+          payload: alreadyExists
+            ? `Branch "${branch}" ALREADY EXISTS on ${repo.fullName} — nothing to create, this is fine. ` +
+              `Continue working ON it: github_write_file / github_commit_files with "branch": "${branch}", ` +
+              `then github_create_pr (or github_list_prs — a PR for it may already exist; if so just add commits).`
+            : `Branch "${branch}" created on ${repo.fullName} from "${from}". You can now github_write_file onto it and open a pull request — or use github_commit_files, which does branch + commits + PR in ONE call.`,
         };
       });
     },
@@ -1781,7 +1801,9 @@ async function ghGuard(fn: () => Promise<ToolOutcome>): Promise<ToolOutcome> {
     return await fn();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, summary: "github error", payload: `GitHub error: ${msg}` };
+    // The trace row shows the FIRST line of the real error (was a useless
+    // generic "github error") — the model AND the user can see what failed.
+    return { ok: false, summary: `github: ${msg.split("\n")[0].slice(0, 90)}`, payload: `GitHub error: ${msg}` };
   }
 }
 

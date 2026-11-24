@@ -13,6 +13,7 @@ import {
   llmCompleteUnified,
   llmStreamUnified,
   getProviderSettings,
+  AGENT_MAX_TOKENS_FLOOR,
   type StreamHandlers,
   type StreamResult,
 } from "@/lib/miraje/providers";
@@ -52,17 +53,20 @@ const CONTEXT_LEN_RE =
 /** Retry transient provider failures so one blip doesn't kill the whole task.
  * FAIL-SAFE: when a round has already EMITTED text to the user's screen, a
  * retry would duplicate it — so mid-stream failures are never retried here;
- * the loop's provider-failure path continues the task instead. */
+ * the loop's provider-failure path continues the task instead. Agent rounds
+ * pass a max_tokens FLOOR: reasoning models must fit thinking + tool call in
+ * one reply (the profile default of 1024 gets cut mid-thought). */
 async function streamResilient(
   messages: LlmMessage[],
   handlers: StreamHandlers,
   signal?: AbortSignal,
-  hasEmitted?: () => boolean
+  hasEmitted?: () => boolean,
+  maxTokensFloor = 0
 ): Promise<StreamResult> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      return await llmStreamUnified(messages, handlers, { signal });
+      return await llmStreamUnified(messages, handlers, { signal, maxTokensFloor });
     } catch (err) {
       lastErr = err;
       if (signal?.aborted) throw err;
@@ -95,6 +99,21 @@ const ACTION_TASK_RE =
 function looksLikeGiveUp(reply: string, userTask: string): boolean {
   if (!reply || reply.length > 4000) return false; // real answers are rarely a short refusal
   return GIVE_UP_RE.test(reply) && ACTION_TASK_RE.test(userTask);
+}
+
+/* Detects "planning without acting" — the model narrates WHAT it would do
+   (or even drafts the tool JSON as prose) but never emits a real tool block.
+   This is the classic reasoning-model failure: it burns its whole budget on
+   the plan, the task ends with a to-do list and nothing was actually done. */
+const JSON_DRAFT_RE = /```(?:json|js|javascript)?\s*\{[\s\S]{0,400}?"(?:name|tool|action)"\s*:/i;
+const PLAN_ONLY_RE =
+  /\b(i will|i'll|next step|step \d[:.)]|first,|then i|my plan|the plan is|let me|drafting|i am going to|i'm going to|strategy:|approach:|proposed (?:steps|plan)|action items)\b/i;
+
+function looksLikePlanOnly(reply: string, userTask: string): boolean {
+  if (!reply || !ACTION_TASK_RE.test(userTask)) return false;
+  if (reply.length < 150) return false; // short replies are real answers
+  if (JSON_DRAFT_RE.test(reply)) return true; // drafted a tool call in prose instead of emitting it
+  return PLAN_ONLY_RE.test(reply) && reply.length > 400; // long planning prose, no action
 }
 
 /* The opening of a tool-call fence. While the model is writing prose we stream
@@ -548,7 +567,69 @@ ${capped}`
         let rateLimitWaits = 0; // backoff waits already spent on rate limits
         let budgetExhausted = false;
         let giveUpRetries = 0; // capitulation corrections injected
+        let actNudges = 0; // "stop planning, ACT" corrections injected
         let rescueAttempted = false; // server-side auto-rescue (URL in user msg)
+
+        /* FAIL-SAFE — typed follow-ups after an interruption ("continue",
+         * "do the pull request now", …): when the PREVIOUS user task's run
+         * died (error/stopped), its saved AgentRun transcript is spliced in
+         * BEFORE the new message so the model knows EXACTLY what was already
+         * done (files read, branches created, PR numbers) instead of starting
+         * blind and re-planning from zero — the "it gets dumb when cut"
+         * failure. Gated on continuation-ish phrasing or a very recent cut. */
+        if (!regenerate && !continueTask && content && session.messages.length) {
+          try {
+            const prevAnchor = session.messages.filter((m) => m.role === "user").slice(-1)[0]?.id;
+            if (prevAnchor) {
+              const interrupted = await db.agentRun.findFirst({
+                where: {
+                  sessionId,
+                  anchorUserMessageId: prevAnchor,
+                  status: { in: ["error", "stopped"] },
+                },
+                orderBy: { createdAt: "desc" },
+              });
+              const hintsAtContinuation =
+                /\b(continue|resume|carry on|keep going|go on|finish|retry|try again|same task|the task|where you left|left off)\b/i.test(
+                  content
+                );
+              const cutRecently =
+                interrupted && Date.now() - interrupted.updatedAt.getTime() < 15 * 60 * 1000;
+              if (interrupted?.tail && (hintsAtContinuation || cutRecently)) {
+                const savedTail = JSON.parse(interrupted.tail) as {
+                  role: string;
+                  content: string;
+                }[];
+                if (Array.isArray(savedTail) && savedTail.length) {
+                  const transcript = savedTail
+                    .filter((m) => m && typeof m.content === "string" && m.content)
+                    .slice(-40)
+                    .map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 4000)}`)
+                    .join("\n\n---\n\n")
+                    .slice(-60_000);
+                  if (transcript) {
+                    llmMessages.splice(llmMessages.length - 1, 0, {
+                      role: "user",
+                      content:
+                        `[PRIOR ATTEMPT — transcript of your previous interrupted run on this task]\n` +
+                        `The task this new message refers to was interrupted BEFORE it was complete. Here is EXACTLY what was already done:\n\n` +
+                        `${transcript}\n\n` +
+                        `Rules for the new message below:\n` +
+                        `- Do NOT redo completed steps. If unsure whether the LAST action landed, VERIFY it (github_verify_pr / github_list_prs / re-read the file) instead of redoing it.\n` +
+                        `- Continue from where the transcript stops and finish the task with your tools.`,
+                    });
+                    pushStatus({
+                      phase: "thinking",
+                      detail: "restored the interrupted task's context",
+                    });
+                  }
+                }
+              }
+            }
+          } catch {
+            /* transcript replay is best-effort */
+          }
+        }
 
         /* ---------------- AgentRun: persistent task state ----------------
          * The in-loop transcript (assistant tool calls, TOOL RESULT messages,
@@ -723,9 +804,18 @@ ${capped}`
          * model writes them (real token streaming). When the model starts a
          * tool-call fence the raw JSON is withheld and the bubble is
          * reconciled to the pre-tool narration. Resolves with the FULL raw
-         * reply (tool blocks included) + the provider's finish reason.
+         * reply (tool blocks included), the round's internal reasoning (so
+         * token-cut continuations can resume from the thinking tail), the
+         * provider's finish reason, and whether `text` is actually surfaced
+         * reasoning (no visible content was produced).
          */
-        const streamRound = async (): Promise<{ text: string; stopped: boolean; finishReason?: string }> => {
+        const streamRound = async (): Promise<{
+          text: string;
+          reasoning: string;
+          textIsReasoning: boolean;
+          stopped: boolean;
+          finishReason?: string;
+        }> => {
           const prefix = clientBubble; // narration from earlier rounds
           let roundText = "";
           let sent = 0;
@@ -765,17 +855,24 @@ ${capped}`
               { onContent, onReasoning },
               // 10 min guard per round; the stop button aborts sooner.
               AbortSignal.any([stopController.signal, AbortSignal.timeout(600_000)]),
-              () => emittedAny
+              () => emittedAny,
+              AGENT_MAX_TOKENS_FLOOR
             );
             if (!fenceSeen) {
               const rest = res.text.slice(sent);
               if (rest) pushDelta(rest);
             }
-            return { text: res.text, stopped: false, finishReason: res.finishReason };
+            return {
+              text: res.text,
+              reasoning: res.reasoning ?? "",
+              textIsReasoning: Boolean(res.textIsReasoning),
+              stopped: false,
+              finishReason: res.finishReason,
+            };
           } catch (err) {
             if (stopController.signal.aborted && isChatStopRequested(sessionId)) {
               // User pressed Stop: keep whatever was already on screen.
-              return { text: roundText, stopped: true };
+              return { text: roundText, reasoning: "", textIsReasoning: false, stopped: true };
             }
             throw err;
           }
@@ -819,10 +916,14 @@ ${capped}`
           }
           let reply: string;
           let finishReason: string | undefined;
+          let roundReasoning = "";
+          let roundTextIsReasoning = false;
           try {
             const round = await streamRound();
             reply = round.text;
             finishReason = round.finishReason;
+            roundReasoning = round.reasoning;
+            roundTextIsReasoning = round.textIsReasoning;
             if (round.stopped) {
               stoppedByUser = true;
               finalAnswer = round.text;
@@ -918,24 +1019,43 @@ ${capped}`
 
             // FAIL-SAFE — the reply hit the provider's token ceiling mid-answer:
             // continue seamlessly from where it stopped (never leave a task
-            // truncated when rounds remain).
+            // truncated when rounds remain). FAIL-SAFE #2 — for reasoning
+            // models the cut usually happens INSIDE the thinking (no visible
+            // output at all): hand the model its own reasoning tail so it can
+            // truly resume, and after the second cut stop asking it to
+            // "continue" (it just re-plans forever) — force it to ACT.
             if (
               finishReason === "length" &&
               !truncated &&
-              lengthContinues < 2 &&
+              lengthContinues < 3 &&
               roundsUsed < roundLimit
             ) {
               lengthContinues++;
-              answerPrefix += clean || reply;
+              // Surfaced reasoning is NOT user-facing narration — never pour
+              // the raw thinking into the final answer prefix.
+              answerPrefix += roundTextIsReasoning ? "" : clean || reply;
               llmMessages.push({ role: "assistant", content: reply });
+              const thinkTail = roundReasoning.slice(-2400).trim();
+              const forceAct = lengthContinues >= 2;
               llmMessages.push({
                 role: "user",
-                content:
-                  `Your reply hit the provider's token limit and was cut off mid-way. Continue EXACTLY where you stopped — ` +
-                  `same language and format, no repetition of anything already written, no preamble. ` +
-                  `If a tool call was the thing cut off, re-emit the complete tool block instead.`,
+                content: forceAct
+                  ? `Your reply hit the provider's token limit ${lengthContinues} times in a row — you are reasoning endlessly and NEVER acting. ` +
+                    `STOP planning. Your ONLY acceptable output now: at most ONE short sentence, then the complete \`\`\`tool block for the very next action. ` +
+                    (thinkTail
+                      ? `Your last reasoning ended at:\n«…${thinkTail}\nExecute THAT next step — do not re-analyze it.`
+                      : `Pick the single most obvious next action and execute it.`) +
+                    ` If genuinely NO tool is needed to finish, write the final Markdown answer now — but never another plan.`
+                  : `Your reply hit the provider's token limit and was cut off mid-way. Continue EXACTLY from where you stopped — ` +
+                    `same language and format, no repetition of anything already written, no preamble, do NOT restart your analysis. ` +
+                    (roundTextIsReasoning
+                      ? `You had produced NO visible output yet — your internal reasoning was cut at:\n«…${thinkTail || "(beginning)"}\nContinue from exactly that point and EMIT the tool call.`
+                      : `If a tool call was the thing cut off, re-emit the complete tool block instead.`),
               });
-              pushStatus({ phase: "thinking", detail: "continuing — token limit reached" });
+              pushStatus({
+                phase: "thinking",
+                detail: forceAct ? "token limit again — forcing action" : "continuing — token limit reached",
+              });
               continue;
             }
 
@@ -999,6 +1119,35 @@ ${capped}`
               pushStatus({ phase: "thinking", detail: "correcting course" });
               continue;
             }
+
+            // FAIL-SAFE — "planning without acting": the model wrote WHAT it
+            // would do (sometimes even drafting the tool JSON as prose) but
+            // emitted no tool block and the task clearly needs one. A plan is
+            // NOT an answer — make it act instead of ending the task with a
+            // to-do list (the #1 "it says what to do but does none of it"
+            // failure, especially with reasoning models that think too long).
+            if (
+              toolsEnabled &&
+              roundsUsed < roundLimit &&
+              !stoppedByUser &&
+              actNudges < 2 &&
+              looksLikePlanOnly(clean || reply, finalUserContent)
+            ) {
+              actNudges++;
+              llmMessages.push({ role: "assistant", content: reply });
+              llmMessages.push({
+                role: "user",
+                content:
+                  `You just described what you WOULD do — but nothing was actually done: no tool was called. A plan is not an answer. ` +
+                  `ACT NOW: reply with at most ONE short sentence followed by exactly ONE \`\`\`tool block — the first concrete action ` +
+                  `(github_read_file / github_search_code / github_commit_files / webfetch — whatever the task needs). ` +
+                  `Do not restate the plan, do not write tool JSON in prose, do not apologize. ` +
+                  `Only if the task is genuinely FINISHED (verify first if unsure — github_verify_pr / re-read the file), write the final Markdown answer listing what was COMPLETED with concrete links/IDs (PR #, commit SHA) — not what you "will" do.`,
+              });
+              pushReplace(""); // the plan text is noise — clear the bubble
+              pushStatus({ phase: "thinking", detail: "planned but did not act — making it act" });
+              continue;
+            }
             finalAnswer = answerPrefix + (clean || reply);
             break;
           }
@@ -1022,6 +1171,14 @@ ${capped}`
           roundsUsed++;
           usedTools = roundsUsed;
           consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
+          if (outcome.ok) {
+            // A successful tool round re-arms the recovery budgets: cuts in
+            // EARLIER rounds must not exhaust the shared continues of a long
+            // multi-step task (that was the "stops for no reason" bug — the
+            // loop silently gave up after 2 lifetime token-limit cuts).
+            lengthContinues = 0;
+            truncRetries = 0;
+          }
           noteToolEnd(`${roundsUsed - 1}`, outcome.ok, outcome.summary);
           if (outcome.sources?.length) {
             collectedSources.push(
