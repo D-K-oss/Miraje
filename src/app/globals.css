@@ -290,6 +290,13 @@
   animation: miraje-pulse-soft 1.6s ease-in-out infinite;
 }
 
+/* Indeterminate download bar — slides back and forth (unknown total size) */
+@keyframes download-indeterminate {
+  0% { transform: translateX(-110%); }
+  55% { transform: translateX(320%); }
+  100% { transform: translateX(320%); }
+}
+
 /* Logo tile — echoes the Miraje mark (square with soft angles) */
 .logo-tile {
   border-radius: 18%;

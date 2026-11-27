@@ -70,6 +70,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { AiSettingsPopover } from "./ai-settings-popover";
+import { DownloadCards } from "@/components/miraje/download-cards";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -1832,6 +1833,10 @@ export default function ChatView() {
                     </div>
                   )
                 )}
+
+                {/* Download progress cards — visible while the agent downloads
+                    (live bar + preview image) and for a few minutes after. */}
+                <DownloadCards sessionId={activeId} active={streaming || queued} />
 
                 {(streaming || queued) && (
                   <div className="flex gap-3">

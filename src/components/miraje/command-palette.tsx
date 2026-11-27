@@ -78,17 +78,6 @@ export function CommandPalette() {
     }
   };
 
-  const newDoc = async () => {
-    try {
-      const doc = await apiSend<{ id: string }>("api/documents", "POST", { title: "Untitled" });
-      run(() => setView("documents"));
-      toast.success("Document created");
-      void doc;
-    } catch {
-      toast.error("Could not create document");
-    }
-  };
-
   const exportBackup = () => {
     run(async () => {
       try {
@@ -182,8 +171,8 @@ export function CommandPalette() {
               <CommandItem value="action-new-chat" onSelect={() => run(() => void newChat())} className="gap-2.5">
                 <MessageSquarePlus className="size-4 text-muted-foreground" /> New chat
               </CommandItem>
-              <CommandItem value="action-new-doc" onSelect={() => run(() => void newDoc())} className="gap-2.5">
-                <FilePlus2 className="size-4 text-muted-foreground" /> New document
+              <CommandItem value="action-explore" onSelect={() => run(() => setView("explore"))} className="gap-2.5">
+                <FilePlus2 className="size-4 text-muted-foreground" /> Explore workspace files
               </CommandItem>
               <CommandItem value="action-new-note" onSelect={() => run(() => setView("notes"))} className="gap-2.5">
                 <StickyNote className="size-4 text-muted-foreground" /> New note

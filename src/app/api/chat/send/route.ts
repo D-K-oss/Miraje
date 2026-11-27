@@ -21,6 +21,7 @@ import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
 import { setGithubChatContext } from "@/lib/miraje/github";
+import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
@@ -274,6 +275,8 @@ export async function POST(req: NextRequest) {
 
       // GitHub activity rows link back to the chat that triggered them.
       setGithubChatContext(sessionId);
+      // Download progress cards tag with the session that started them.
+      setDownloadSessionContext(sessionId);
 
       // ---- process trace (persisted with the assistant message) ----
       const runStartedAt = Date.now();

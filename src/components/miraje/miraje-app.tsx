@@ -11,12 +11,11 @@ import { MobileNav } from "@/components/miraje/mobile-nav";
 import { HomeView } from "@/components/miraje/views/home-view";
 import ChatView from "@/components/miraje/views/chat-view";
 import ResearchView from "@/components/miraje/views/research-view";
-import CompareView from "@/components/miraje/views/compare-view";
+import { ExploreView } from "@/components/miraje/views/explore-view";
 import BrainView from "@/components/miraje/views/brain-view";
 import SkillsView from "@/components/miraje/views/skills-view";
 import CookbookView from "@/components/miraje/views/cookbook-view";
 import { PromptsView } from "@/components/miraje/views/prompts-view";
-import DocumentsView from "@/components/miraje/views/documents-view";
 import GithubView from "@/components/miraje/views/github-view";
 import NotesView from "@/components/miraje/views/notes-view";
 import TasksView from "@/components/miraje/views/tasks-view";
@@ -30,12 +29,11 @@ const VIEWS = {
   home: HomeView,
   chat: ChatView,
   research: ResearchView,
-  compare: CompareView,
+  explore: ExploreView,
   brain: BrainView,
   skills: SkillsView,
   cookbook: CookbookView,
   prompts: PromptsView,
-  documents: DocumentsView,
   github: GithubView,
   notes: NotesView,
   tasks: TasksView,
@@ -59,6 +57,16 @@ export function MirajeApp() {
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
+
+  // Usage tracking — every section visit is recorded so Home can adapt
+  // (most-used sections surface first with their latest activity).
+  useEffect(() => {
+    void fetch("/api/usage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ view }),
+    }).catch(() => {});
+  }, [view]);
 
   // Focus mode hides the footer via settings; keep Escape as a quick exit.
   useEffect(() => {

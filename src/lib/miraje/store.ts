@@ -4,8 +4,8 @@ import { create } from "zustand";
 import type { AttachmentMeta, ViewId } from "./types";
 
 const VALID_VIEWS: ViewId[] = [
-  "home", "chat", "research", "documents", "github", "notes", "tasks", "calendar",
-  "gallery", "compare", "brain", "skills", "cookbook", "mail", "prompts", "settings",
+  "home", "chat", "research", "explore", "github", "notes", "tasks", "calendar",
+  "gallery", "brain", "skills", "cookbook", "mail", "prompts", "settings",
 ];
 
 export function viewFromHash(): ViewId {

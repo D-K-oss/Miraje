@@ -281,3 +281,14 @@ model GithubActivity {
 
   @@index([repoId, createdAt])
 }
+
+// Every section the user opens (and notable actions inside it) — powers the
+// adaptive Home: most-used sections surface first with their latest activity.
+model UsageEvent {
+  id        String   @id @default(cuid())
+  view      String // home | chat | github | calendar | explore | …
+  action    String   @default("") // optional detail, e.g. "github:push"
+  createdAt DateTime @default(now())
+
+  @@index([view, createdAt])
+}

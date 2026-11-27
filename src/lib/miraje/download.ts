@@ -68,6 +68,183 @@ export interface DownloadOptions {
   cookie?: string;
 }
 
+/* ------------------------- live progress registry ------------------------- */
+
+/**
+ * Live download progress — powers the chat download interface.
+ * Every download (agent tool or manual) registers here on start, streams its
+ * byte counter here while writing to disk, and finalises here on completion.
+ * The /api/downloads route snapshots this registry; the chat UI polls it.
+ */
+
+export interface DownloadProgress {
+  id: string;
+  url: string;
+  host: string;
+  filename: string;
+  received: number;
+  total: number; // 0 = unknown (chunked / no content-length)
+  status: "running" | "done" | "error";
+  via: "direct" | "yt-dlp";
+  startedAt: number;
+  updatedAt: number;
+  speed: number; // bytes/s (rolling)
+  error?: string;
+  /** session whose agent started this download (when known) */
+  sessionId?: string;
+  /** og:image / page preview saved into downloads/.previews (when found) */
+  preview?: string;
+  /** absolute path of the finished file (never exposed raw) */
+  savedPath?: string;
+}
+
+const registry = new Map<string, DownloadProgress>();
+const MAX_FINISHED = 20;
+
+let downloadSessionId: string | undefined;
+/** Tag the next downloads with the chat session that triggered them. */
+export function setDownloadSessionContext(sessionId: string | undefined): void {
+  downloadSessionId = sessionId;
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+function trackStart(url: string, filename: string, via: DownloadProgress["via"]): string {
+  const id = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const entry: DownloadProgress = {
+    id,
+    url,
+    host: hostOf(url),
+    filename: filename || "file",
+    received: 0,
+    total: 0,
+    status: "running",
+    via,
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    speed: 0,
+    sessionId: downloadSessionId,
+  };
+  registry.set(id, entry);
+  trimFinished();
+  return id;
+}
+
+function trackBytes(id: string, received: number, total?: number): void {
+  const e = registry.get(id);
+  if (!e || e.status !== "running") return;
+  if (total !== undefined && total > 0) e.total = total;
+  const dt = (Date.now() - e.updatedAt) / 1000;
+  if (dt >= 0.4) {
+    const inst = (received - e.received) / dt;
+    e.speed = e.speed > 0 ? e.speed * 0.4 + inst * 0.6 : inst;
+    e.received = received;
+    e.updatedAt = Date.now();
+  } else if (received > e.received) {
+    e.received = received; // keep bytes fresh, speed updates on the next tick
+  }
+}
+
+function trackFinish(id: string, ok: boolean, filename?: string, savedPath?: string, error?: string): void {
+  const e = registry.get(id);
+  if (!e) return;
+  e.status = ok ? "done" : "error";
+  e.updatedAt = Date.now();
+  e.speed = 0;
+  if (filename) e.filename = filename;
+  if (savedPath) e.savedPath = savedPath;
+  if (error) e.error = error;
+  if (ok) {
+    e.received = e.total > 0 ? e.total : e.received;
+    const dt = (e.updatedAt - e.startedAt) / 1000;
+    if (dt > 0) e.speed = Math.round(e.received / dt);
+  }
+  trimFinished();
+}
+
+function trimFinished(): void {
+  const finished = [...registry.values()]
+    .filter((e) => e.status !== "running")
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const e of finished.slice(MAX_FINISHED)) registry.delete(e.id);
+}
+
+/** Snapshot for the API: active first (newest first), then recent finished. */
+export function listDownloads(): DownloadProgress[] {
+  return [...registry.values()].sort((a, b) => {
+    const running = Number(b.status === "running") - Number(a.status === "running");
+    return running !== 0 ? running : b.updatedAt - a.updatedAt;
+  });
+}
+
+/** Attach a preview image (og:image etc.) to a tracked download. */
+function trackPreview(id: string, previewPath: string): void {
+  const e = registry.get(id);
+  if (e) e.preview = previewPath;
+}
+
+/** Mark that the downloaded file itself is the preview (image downloads). */
+function trackPreviewSelf(id: string): void {
+  const e = registry.get(id);
+  if (e) e.preview = "self";
+}
+
+/* --------------------------- page preview images --------------------------- */
+
+const PREVIEW_DIR = () => path.join(downloadsDir(), ".previews");
+
+/**
+ * Fetch the social/og image of the page a download came from, save it into
+ * downloads/.previews and attach it to the tracked download. Best-effort and
+ * fully non-blocking: failures are silent (the card just shows a file icon).
+ */
+async function attachPagePreview(id: string, pageUrl: string, referer?: string): Promise<void> {
+  try {
+    const res = await fetch(pageUrl, {
+      headers: {
+        "User-Agent": DOWNLOAD_UA,
+        Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+        ...(referer ? { Referer: referer } : {}),
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!res.ok) return;
+    const html = (await res.text()).slice(0, 400_000);
+    const m =
+      html.match(/<meta\b[^>]*property=["']og:image(?::secure_url)?["'][^>]*>/i) ??
+      html.match(/<meta\b[^>]*name=["']twitter:image(?::src)?["'][^>]*>/i);
+    if (!m) return;
+    const content = m[0].match(/content=["']([^"']+)["']/i)?.[1];
+    if (!content) return;
+    const imgUrl = new URL(content, new URL(pageUrl).origin).toString();
+    if (!/^https?:/i.test(imgUrl)) return;
+    const imgRes = await fetch(imgUrl, {
+      headers: { "User-Agent": DOWNLOAD_UA, Accept: "image/*,*/*;q=0.8" },
+      redirect: "follow",
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!imgRes.ok) return;
+    const type = (imgRes.headers.get("content-type") ?? "").split(";")[0];
+    if (!type.startsWith("image/")) return;
+    const buf = Buffer.from(await imgRes.arrayBuffer());
+    if (buf.length < 64 || buf.length > 3 * 1024 * 1024) return;
+    ensureDir(PREVIEW_DIR());
+    const ext = type.includes("png") ? "png" : type.includes("webp") ? "webp" : type.includes("gif") ? "gif" : "jpg";
+    const file = path.join(PREVIEW_DIR(), `${id}.${ext}`);
+    fs.writeFileSync(file, buf);
+    trackPreview(id, path.basename(file));
+  } catch {
+    /* preview is cosmetic */
+  }
+}
+
 export const VIDEO_SITE_RE =
   /(youtube\.com|youtu\.be|vimeo\.com|tiktok\.com|dailymotion\.com|twitch\.tv|soundcloud\.com|x\.com|twitter\.com|instagram\.com|facebook\.com|reddit\.com|bild\.de|spiegel\.de)/i;
 
@@ -185,6 +362,13 @@ async function directDownload(
   cookie?: string,
   _retriedAnubis = false
 ): Promise<DownloadResult> {
+  // Live-progress tracking id (finalised on every exit path below).
+  const trackId = trackStart(url, filenameHint, "direct");
+  const finishTrack = (ok: boolean, filename?: string, savedPath?: string, error?: string) =>
+    trackFinish(trackId, ok, filename, savedPath, error);
+  // Attach the source page's social image to the card (non-blocking).
+  if (referer) void attachPagePreview(trackId, referer);
+  else if (/\.html?(\?|$)/i.test(url) || isVideoPage) void attachPagePreview(trackId, url);
   // Abort wiring: downloads no longer die after a fixed wall-clock time.
   // They abort only when the connection STALLS (no bytes for 90 s) or at the
   // 6 h safety ceiling — so multi-GB files over slow links actually finish.
@@ -241,17 +425,18 @@ async function directDownload(
         });
       }
     } catch (err) {
-      return { ok: false, error: abortReason || `Could not reach ${url}: ${err instanceof Error ? err.message : err}` };
+      const msg = abortReason || `Could not reach ${url}: ${err instanceof Error ? err.message : err}`;
+      finishTrack(false, undefined, undefined, msg);
+      return { ok: false, error: msg };
     }
     if (!res.ok || !res.body) {
-      return {
-        ok: false,
-        error:
-          `The server answered HTTP ${res.status} for ${url}. ` +
-          (res.status === 403 || res.status === 401
-            ? `The site is blocking the download — retry passing "referer": "<the page you found this link on>" (webfetch gives you one). If the site shows a bot-check / Anubis page ("Making sure you're not a bot"), use anubis_fetch on this URL — it solves the wall. Otherwise use webfetch on the page to find a different link.`
-            : `If this is a page rather than the file itself, call webfetch on it to analyze the HTML and find the real file link.`),
-      };
+      const msg =
+        `The server answered HTTP ${res.status} for ${url}. ` +
+        (res.status === 403 || res.status === 401
+          ? `The site is blocking the download — retry passing "referer": "<the page you found this link on>" (webfetch gives you one). If the site shows a bot-check / Anubis page ("Making sure you're not a bot"), use anubis_fetch on this URL — it solves the wall. Otherwise use webfetch on the page to find a different link.`
+          : `If this is a page rather than the file itself, call webfetch on it to analyze the HTML and find the real file link.`);
+      finishTrack(false, undefined, undefined, `HTTP ${res.status}`);
+      return { ok: false, error: msg };
     }
 
     const contentType = (res.headers.get("content-type") ?? "").split(";")[0].trim();
@@ -286,6 +471,8 @@ async function directDownload(
       filenameFromUrl(url) ||
       `download-${Date.now()}${contentType === "application/pdf" ? ".pdf" : ""}`;
     if (!filename) return { ok: false, error: "Could not determine a filename — pass one explicitly." };
+    // a downloaded image is its own preview
+    if (/^image\//i.test(contentType)) trackPreviewSelf(trackId);
 
     const target = uniqueTarget(dir, filename);
     const partPath = target + ".part";
@@ -295,6 +482,7 @@ async function directDownload(
     const counter = new Transform({
       transform(chunk: Buffer, _enc, cb) {
         received += chunk.length;
+        trackBytes(trackId, received, declared > 0 ? declared : undefined);
         armStall(); // bytes are flowing — reset the stall timer
         if (MAX_BYTES > 0 && received > MAX_BYTES) {
           cb(new Error(`Download exceeded the configured per-file cap of ${humanSize(MAX_BYTES)} (MIRAJE_MAX_DOWNLOAD_MB).`));
@@ -326,6 +514,7 @@ async function directDownload(
       );
       if (received === 0) {
         fs.rmSync(partPath, { force: true });
+        finishTrack(false, undefined, undefined, "empty body");
         return { ok: false, error: "The server returned an empty body for this URL." };
       }
       fs.renameSync(partPath, target);
@@ -335,8 +524,11 @@ async function directDownload(
       } catch {
         /* best effort */
       }
-      return { ok: false, error: abortReason || `Download failed: ${err instanceof Error ? err.message : err}` };
+      const msg = abortReason || `Download failed: ${err instanceof Error ? err.message : err}`;
+      finishTrack(false, undefined, undefined, msg);
+      return { ok: false, error: msg };
     }
+    finishTrack(true, path.basename(target), target);
 
   const isHtml = /text\/html/i.test(contentType) || /\.html?$/i.test(target);
   if (isHtml && isVideoPage) {
@@ -423,8 +615,10 @@ function ytdlpDownload(url: string): Promise<DownloadResult> {
   return new Promise<DownloadResult>((resolve) => {
     const dir = downloadsDir();
     ensureDir(dir);
+    const trackId = trackStart(url, "video", "yt-dlp");
+    void attachPagePreview(trackId, url);
     const args = [
-      "--quiet",
+      "--newline", // one progress line per tick → feed the live registry
       "--no-playlist",
       "--no-warnings",
       "-P",
@@ -449,16 +643,33 @@ function ytdlpDownload(url: string): Promise<DownloadResult> {
       } catch {
         /* already gone */
       }
+      trackFinish(trackId, false, undefined, undefined, "yt-dlp timeout");
       finish({ ok: false, error: `yt-dlp timed out after ${YTDLP_TIMEOUT_MS / 60000} minutes.` });
     }, YTDLP_TIMEOUT_MS);
 
     child.stdout.on("data", (d: Buffer) => {
-      if (stdout.length < 20000) stdout += d.toString();
+      const text = d.toString();
+      if (stdout.length < 20000) stdout += text;
+      // [download]  45.3% of   10.00MiB at 1.50MiB/s ETA 00:05
+      for (const line of text.split("\n")) {
+        const m = line.match(/\[download\]\s+([\d.]+)%\s+of\s+~?\s*([\d.]+)(KiB|MiB|GiB)/i);
+        if (m) {
+          const unit = m[3].toLowerCase() === "kib" ? 1024 : m[3].toLowerCase() === "mib" ? 1024 ** 2 : 1024 ** 3;
+          const total = Math.round(parseFloat(m[2]) * unit);
+          trackBytes(trackId, Math.round((total * parseFloat(m[1])) / 100), total);
+        }
+        const dest = line.match(/\[download\]\s+Destination:\s*(.+)/i);
+        if (dest) {
+          const e = registry.get(trackId);
+          if (e && e.filename === "video") e.filename = path.basename(dest[1].trim());
+        }
+      }
     });
     child.stderr.on("data", (d: Buffer) => {
       if (stderr.length < 20000) stderr += d.toString();
     });
     child.on("error", (err) => {
+      trackFinish(trackId, false, undefined, undefined, err.message);
       finish({ ok: false, error: `yt-dlp failed to start: ${err.message}. Install it with "apt install yt-dlp" or "pip install yt-dlp".` });
     });
     child.on("close", (code) => {
@@ -471,6 +682,7 @@ function ytdlpDownload(url: string): Promise<DownloadResult> {
         } catch {
           /* ignore */
         }
+        trackFinish(trackId, true, path.basename(lastPath), lastPath);
         finish({
           ok: true,
           filename: path.basename(lastPath),
@@ -481,6 +693,7 @@ function ytdlpDownload(url: string): Promise<DownloadResult> {
         return;
       }
       const tail = (stderr || stdout || "unknown error").trim().split("\n").slice(-4).join(" | ").slice(0, 900);
+      trackFinish(trackId, false, undefined, undefined, `exit ${code}: ${tail.slice(0, 160)}`);
       finish({
         ok: false,
         error:

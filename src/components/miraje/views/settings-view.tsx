@@ -32,6 +32,14 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Download,
   Upload,
   Trash2,
@@ -811,7 +819,7 @@ export function SettingsView() {
 
             {mode === "openai" && (
               <div className="space-y-3 rounded-lg border border-border p-4">
-                {/* Saved engines */}
+                {/* Saved engines list — capped height + scroll so the card never grows unbounded */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <Label className="text-xs text-muted-foreground">
@@ -832,7 +840,7 @@ export function SettingsView() {
                       Groq, Ollama, LM Studio…).
                     </p>
                   ) : (
-                    <div className="space-y-1.5" role="radiogroup" aria-label="Saved engines">
+                    <div className="max-h-72 overflow-y-auto space-y-1.5 pr-1" role="radiogroup" aria-label="Saved engines">
                       {providers.map((p) => {
                         const active = p.id === activeProviderId;
                         return (
@@ -889,12 +897,17 @@ export function SettingsView() {
                   )}
                 </div>
 
-                {/* Engine editor */}
-                {editing !== null && (
-                  <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/[0.04] p-4">
-                    <p className="text-xs font-semibold">
-                      {editing === "new" ? "New engine" : `Edit “${form.name}”`}
-                    </p>
+                {/* Engine editor — a CENTERED modal: with many saved engines the
+                    old inline form opened below the fold and looked like the
+                    “Add engine” button did nothing at all. */}
+                <Dialog open={editing !== null} onOpenChange={(open) => { if (!open) closeEditor(); }}>
+                  <DialogContent className="sm:max-w-2xl rounded-xl">
+                    <DialogHeader>
+                      <DialogTitle>{editing === "new" ? "New engine" : `Edit “${form.name}”`}</DialogTitle>
+                      <DialogDescription>
+                        Connect any OpenAI-compatible endpoint. Keys are stored server-side only.
+                      </DialogDescription>
+                    </DialogHeader>
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div className="space-y-2">
                         <Label htmlFor="eng-name" className="text-xs text-muted-foreground">Name</Label>
@@ -921,7 +934,7 @@ export function SettingsView() {
                       <div className="space-y-2">
                         <Label htmlFor="eng-key" className="text-xs text-muted-foreground">
                           API key{" "}
-                          {editing !== "new" && (editing as ProviderEngineInfo).hasKey
+                          {editing !== null && editing !== "new" && (editing as ProviderEngineInfo).hasKey
                             ? "(saved — leave blank to keep)"
                             : "(optional)"}
                         </Label>
@@ -929,7 +942,7 @@ export function SettingsView() {
                           id="eng-key"
                           type="password"
                           autoComplete="off"
-                          placeholder={editing !== "new" && (editing as ProviderEngineInfo).hasKey ? "••••••••" : "sk-…"}
+                          placeholder={editing !== null && editing !== "new" && (editing as ProviderEngineInfo).hasKey ? "••••••••" : "sk-…"}
                           value={form.apiKey}
                           onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
                         />
@@ -980,7 +993,7 @@ export function SettingsView() {
                         {formTest.message}
                       </p>
                     )}
-                    <div className="flex flex-wrap gap-2">
+                    <DialogFooter className="mt-2 gap-wrap gap-2 flex-col sm:flex-row">
                       <Button
                         size="sm"
                         onClick={() => void saveEngine(false)}
@@ -1002,9 +1015,9 @@ export function SettingsView() {
                       <Button size="sm" variant="ghost" onClick={closeEditor} disabled={formSaving} className="rounded-lg">
                         Cancel
                       </Button>
-                    </div>
-                  </div>
-                )}
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
 
                 <p className="text-xs text-muted-foreground">
                   Works with OpenAI, OpenRouter, Groq, Together, Ollama, LM Studio, llama.cpp server, vLLM —
