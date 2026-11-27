@@ -49,6 +49,9 @@ export interface WebPageAnalysis {
   assets: PageAsset[];
   textPreview?: string;
   error?: string;
+  /** Set when a Cloudflare challenge was detected and bypassed — short badge
+      for the chat tool summary (e.g. "cloudflare solved (browser 8s)"). */
+  cfBadge?: string;
 }
 
 const FETCH_UA =
@@ -347,8 +350,9 @@ async function fetchAdaptive(url: string, referer?: string, cookie?: string): Pr
       /* body unavailable — proceed with the retry decision anyway */
     }
   }
-  const { looksLikeAnubis, looksLikeCloudflare } = await import("./anubis");
-  if (looksLikeAnubis(headText) || looksLikeCloudflare(headText)) {
+  const { looksLikeAnubis } = await import("./anubis");
+  const { isCloudflareChallenge } = await import("./cloudflare");
+  if (looksLikeAnubis(headText) || isCloudflareChallenge({ status: res.status, headers: res.headers, body: headText })) {
     // A challenge wall — the caller solves it; a UA swap will not help.
     return { ok: true, res, preRead };
   }
@@ -454,6 +458,7 @@ async function analyzeOnce(
   let preRead = attempt.preRead;
   const uaNote = attempt.note;
   let anubisNote: string | undefined;
+  let cfBadge: string | undefined;
 
   // Read (bounded) + charset-decode the body; every path reuses one read.
   let ctFull = res.headers.get("content-type") ?? "";
@@ -481,15 +486,65 @@ async function analyzeOnce(
       body = body ?? "";
     }
     if (body) {
-      const { looksLikeAnubis, looksLikeCloudflare } = await import("./anubis");
-      if (looksLikeCloudflare(body)) {
-        return {
-          ok: false, finalUrl: res.url || url, status: res.status, contentType: ctFull.split(";")[0].trim().toLowerCase(),
-          kind: "error", assets: [],
-          error: `This page is a Cloudflare challenge ("Just a moment…") — it cannot be bypassed automatically. Try web_search for a mirror or a direct file link.`,
-        };
+      const { looksLikeAnubis } = await import("./anubis");
+      const { isCloudflareChallenge, solveCloudflare, cloudflareHelpText } = await import("./cloudflare");
+      if (isCloudflareChallenge({ status: res.status, headers: res.headers, body })) {
+        // Cloudflare wall — go around it: clearance cache → pasted cookie →
+        // FlareSolverr → headful browser that clicks the Turnstile checkbox.
+        const solved = await solveCloudflare(url, { referer, ua: FETCH_UA });
+        let adopted = false;
+        if (solved.ok && solved.cookie) {
+          try {
+            const res2 = await fetch(url, {
+              headers: { ...browserHeaders(referer, solved.cookie), ...(solved.ua ? { "User-Agent": solved.ua } : {}) },
+              redirect: "follow",
+              signal: AbortSignal.timeout(ANALYZE_TIMEOUT_MS),
+            });
+            const ct2 = (res2.headers.get("content-type") ?? "").toLowerCase();
+            if (res2.ok && ct2 && !ct2.includes("html")) {
+              res = res2; preRead = null; body = null; bodyBytes = null;
+              ctFull = res2.headers.get("content-type") ?? "";
+              adopted = true;
+            } else if (ct2.includes("html") || !ct2) {
+              const text2 = await res2.text().catch(() => "");
+              if (text2 && !isCloudflareChallenge({ status: res2.status, headers: res2.headers, body: text2 })) {
+                const clean = new Headers(res2.headers);
+                clean.delete("content-encoding");
+                clean.delete("content-length");
+                clean.delete("transfer-encoding");
+                res = new Response(text2, { status: res2.status, statusText: res2.statusText, headers: clean });
+                preRead = null; body = null; bodyBytes = null;
+                ctFull = res2.headers.get("content-type") ?? "";
+                adopted = true;
+              }
+            }
+          } catch {
+            /* replay failed — try the browser-session content below */
+          }
+        }
+        if (!adopted && solved.ok && solved.html) {
+          // Direct server requests are re-challenged (TLS fingerprint score),
+          // but the browser session rendered the real page — use its content.
+          res = new Response(solved.html, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+          preRead = null; body = null; bodyBytes = null;
+          ctFull = "text/html; charset=utf-8";
+          adopted = true;
+        }
+        if (adopted) {
+          const secs = ((solved.ms ?? 0) / 1000).toFixed(1);
+          anubisNote =
+            `Cloudflare challenge detected and passed via ${solved.via ?? "browser"} (${secs}s) — ` +
+            (solved.cookie ? "the solved clearance is cached and reused for this site." : "content taken from the solver session.");
+          cfBadge = `cloudflare solved (${solved.via ?? "browser"} ${secs.replace(/\.0$/, "")}s)`;
+        } else {
+          return {
+            ok: false, finalUrl: res.url || url, status: res.status, contentType: ctFull.split(";")[0].trim().toLowerCase(),
+            kind: "error", assets: [],
+            error: `This page is behind a Cloudflare challenge ("Just a moment…") and the automatic bypass did not pass${solved.detail ? `: ${solved.detail}` : ""}. ${cloudflareHelpText()}`,
+          };
+        }
       }
-      if (looksLikeAnubis(body) && !cookie) {
+      if (body && looksLikeAnubis(body) && !cookie) {
         const { solveAnubisCookies } = await import("./anubis");
         const solved = await solveAnubisCookies(url, referer);
         if (solved.ok && solved.cookie) {
@@ -529,6 +584,7 @@ async function analyzeOnce(
     status: res.status,
     contentType,
     assets: [],
+    ...(cfBadge ? { cfBadge } : {}),
   };
   const fetchNote = [uaNote, anubisNote].filter(Boolean).join(" ") || undefined;
 
@@ -708,14 +764,30 @@ export async function smartFetch(
 
   // The URL itself IS a file → download immediately (that is what "fetch" means).
   if (analysis.kind === "binary") {
-    const dl = await downloadUrl(analysis.finalUrl, opts.filename ?? "", { referer: opts.referer || analysis.finalUrl, cookie: opts.cookie });
+    // A solved/pasted Cloudflare clearance for this origin rides along so
+    // CF-guarded direct files download instead of saving a challenge page.
+    let dlCookie = opts.cookie;
+    let dlUa: string | undefined;
+    if (!dlCookie) {
+      try {
+        const { cloudflareClearanceFor } = await import("./cloudflare");
+        const clearance = await cloudflareClearanceFor(new URL(analysis.finalUrl).origin);
+        if (clearance) {
+          dlCookie = clearance.cookie;
+          dlUa = clearance.ua;
+        }
+      } catch {
+        /* cloudflare module unavailable — plain download */
+      }
+    }
+    const dl = await downloadUrl(analysis.finalUrl, opts.filename ?? "", { referer: opts.referer || analysis.finalUrl, cookie: dlCookie, ua: dlUa });
     if (dl.ok) {
       const sizeLabel = dl.size !== undefined ? ` (${(dl.size / 1024).toFixed(1)} KB)` : "";
       return {
         mode: "downloaded",
         download: dl,
         analysis,
-        summary: `downloaded ${dl.filename ?? "file"}${sizeLabel}`,
+        summary: `${analysis.cfBadge ? `${analysis.cfBadge} · ` : ""}downloaded ${dl.filename ?? "file"}${sizeLabel}`,
         report:
           `The URL pointed directly at a file — it was downloaded and saved.\n` +
           `File: ${dl.filename}${sizeLabel}\nLocation: data/workspace/${dl.relPath ?? `downloads/${dl.filename}`}` +
@@ -738,11 +810,12 @@ export async function smartFetch(
 
   // Page / JSON / text → report.
   const report = noteLine + "\n" + buildPageReport(analysis);
+  const cfPrefix = analysis.cfBadge ? `${analysis.cfBadge} · ` : "";
   const summary =
     analysis.kind === "json"
-      ? `JSON page, ${analysis.assets.length} asset link(s)`
+      ? `${cfPrefix}JSON page, ${analysis.assets.length} asset link(s)`
       : analysis.kind === "text"
-        ? `text page, ${analysis.assets.length} asset link(s)`
-        : `${analysis.assets.length} asset(s), ${analysis.title?.slice(0, 40) ?? "untitled"}`;
+        ? `${cfPrefix}text page, ${analysis.assets.length} asset link(s)`
+        : `${cfPrefix}${analysis.assets.length} asset(s), ${analysis.title?.slice(0, 40) ?? "untitled"}`;
   return { mode: "page-report", analysis, report, summary };
 }

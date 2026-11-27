@@ -8,6 +8,10 @@ services:
         BUN_IMAGE: ${BUN_IMAGE:-oven/bun:1}
         DOCKER_CLI_IMAGE: ${DOCKER_CLI_IMAGE:-docker:27.5.1-cli}
         NODE_IMAGE: ${NODE_IMAGE:-node:22-trixie}
+        # 1 (default) ships chromium+xvfb for the Cloudflare bypass browser
+        # solver; 0 builds a ~400 MB smaller image (FlareSolverr / pasted
+        # clearances still work).
+        WITH_CHROMIUM: ${WITH_CHROMIUM:-1}
     container_name: miraje
     ports:
       - "8000:8000"
@@ -30,6 +34,11 @@ services:
       # Optional per-file download cap in MB (0 = no cap, only free disk space).
       # Set MIRAJE_MAX_DOWNLOAD_MB in your .env file to override.
       - MIRAJE_MAX_DOWNLOAD_MB=${MIRAJE_MAX_DOWNLOAD_MB:-0}
+      # Cloudflare bypass: external FlareSolverr service (see the flaresolverr
+      # profile below — `docker compose --profile flaresolverr up -d`).
+      - FLARESOLVERR_URL=${FLARESOLVERR_URL:-}
+      - CF_BROWSER_PATH=${CF_BROWSER_PATH:-/usr/bin/chromium}
+      - CF_BYPASS_TIMEOUT_MS=${CF_BYPASS_TIMEOUT_MS:-70000}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/').then(r=>process.exit(0)).catch(()=>process.exit(1))"]
@@ -37,6 +46,18 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+
+  # Cloudflare challenge solver (optional). Enable with:
+  #   docker compose --profile flaresolverr up -d
+  # and set FLARESOLVERR_URL=http://flaresolverr:8191 in your .env.
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: miraje-flaresolverr
+    profiles: ["flaresolverr"]
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - TZ=${TZ:-Europe/Rome}
+    restart: unless-stopped
 
 volumes:
   miraje-data:

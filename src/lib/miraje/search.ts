@@ -513,18 +513,28 @@ export async function searchWeb(
   return { results, engine, fellBack: false, ...(firstError ? { error: firstError } : {}) };
 }
 
-/** Fetch a page and return readable text (direct, engine-agnostic). */
+/** Fetch a page and return readable text (direct, engine-agnostic).
+    Cloudflare-challenged pages go through the automatic bypass. */
 export async function fetchPageText(url: string, max = 6000): Promise<string> {
   try {
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": UA,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-      },
-      signal: AbortSignal.timeout(15000),
-      redirect: "follow",
-    });
+    // Cloudflare-aware fetch: identical cost for clean pages; challenged pages
+    // are solved (clearance cache → pasted cookie → FlareSolverr → browser).
+    let res: Response;
+    try {
+      const { fetchWithCloudflareBypass } = await import("./cloudflare");
+      res = (await fetchWithCloudflareBypass(url, { timeoutMs: 45_000 })).res;
+    } catch {
+      const plain = await fetch(url, {
+        headers: {
+          "User-Agent": UA,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        signal: AbortSignal.timeout(15000),
+        redirect: "follow",
+      });
+      res = plain;
+    }
     if (!res.ok) return "";
     const type = res.headers.get("content-type") ?? "";
     if (!/text\/html|text\/plain|application\/xml|json/.test(type)) return "";

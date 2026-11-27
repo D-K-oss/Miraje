@@ -62,6 +62,9 @@ import {
   Plus,
   Users,
   Gauge,
+  ShieldCheck,
+  KeyRound,
+  Clock,
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -110,6 +113,27 @@ interface SearchTestResult {
   count: number;
   titles: string[];
   error?: string;
+}
+
+/* Miraje /api/cf-bypass — Cloudflare bypass status + manual clearances. */
+interface CfClearanceRow {
+  origin: string;
+  host?: string;
+  source: string;
+  ua: string;
+  ageMin?: number;
+  expiresMin?: number;
+  manual: boolean;
+  cookiePreview?: string;
+  savedAt?: number;
+}
+interface CfBypassInfo {
+  enabled: boolean;
+  browser: { available: boolean; path: string | null; headful: boolean; xvfb: boolean };
+  flaresolverr: { configured: boolean; url: string };
+  stats: { solves: number; passed: number; failed: number; lastSolveAt: number | null; lastOrigin: string | null; lastVia: string | null };
+  clearances: CfClearanceRow[];
+  manual: (CfClearanceRow & { cookiePreview: string })[];
 }
 
 /* Miraje updater — mirrors the /api/updater response (GET/POST). */
@@ -189,6 +213,62 @@ export function SettingsView() {
   const [sxTesting, setSxTesting] = useState(false);
   const [sxTest, setSxTest] = useState<{ ok: boolean; count?: number; error?: string } | null>(null);
   const [sxConfirmRemove, setSxConfirmRemove] = useState(false);
+
+  // ---- Cloudflare bypass ----
+  const [cfInfo, setCfInfo] = useState<CfBypassInfo | null>(null);
+  const [cfAdding, setCfAdding] = useState(false);
+  const [cfSaving, setCfSaving] = useState(false);
+  const [cfForm, setCfForm] = useState({ origin: "", cookie: "", ua: "" });
+  const [cfFormError, setCfFormError] = useState<string | null>(null);
+
+  const refreshCf = async () => {
+    try {
+      setCfInfo(await apiGet<CfBypassInfo>("api/cf-bypass"));
+    } catch {
+      /* status probe is best-effort */
+    }
+  };
+
+  useEffect(() => {
+    void refreshCf();
+  }, []);
+
+  const addCfClearance = async () => {
+    if (!cfForm.origin.trim() || !cfForm.cookie.trim()) {
+      setCfFormError("Site and cookie are both required.");
+      return;
+    }
+    setCfSaving(true);
+    setCfFormError(null);
+    try {
+      await apiSend<{ ok: boolean; error?: string }>("api/cf-bypass", "POST", {
+        action: "add",
+        origin: cfForm.origin.trim(),
+        cookie: cfForm.cookie.trim(),
+        ua: cfForm.ua.trim(),
+      });
+      toast.success("Clearance saved — fetches and downloads for this site will reuse it");
+      setCfAdding(false);
+      setCfForm({ origin: "", cookie: "", ua: "" });
+      await refreshCf();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not save the clearance";
+      setCfFormError(message);
+      toast.error(message);
+    } finally {
+      setCfSaving(false);
+    }
+  };
+
+  const deleteCfClearance = async (origin: string) => {
+    try {
+      await apiSend("api/cf-bypass", "POST", { action: "delete", origin });
+      toast.success("Clearance removed");
+      await refreshCf();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not remove the clearance");
+    }
+  };
 
   const refreshSxStatus = async () => {
     setSxLoading(true);
@@ -1308,6 +1388,111 @@ export function SettingsView() {
           </CardContent>
         </Card>
 
+        {/* Cloudflare bypass */}
+        <Card className="rounded-xl">
+          <CardContent className="p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="size-4 text-primary" />
+              <h2 className="text-sm font-semibold">Cloudflare bypass</h2>
+              <span className="text-xs text-muted-foreground">
+                goes around "Just a moment…" walls when fetching or downloading
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant={cfInfo?.enabled ? "secondary" : "destructive"} className="gap-1">
+                {cfInfo?.enabled ? "enabled" : "disabled (MIRAJE_CF_BYPASS=0)"}
+              </Badge>
+              {cfInfo?.browser.available ? (
+                <Badge variant="secondary" className="gap-1">
+                  <CheckCircle2 className="size-3" />
+                  browser solver {cfInfo.browser.headful ? "(headful" : "(headless"}
+                  {cfInfo.browser.xvfb ? " + virtual display)" : ")"}
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="gap-1">
+                  <AlertTriangle className="size-3" /> no browser solver — install chromium or paste a clearance
+                </Badge>
+              )}
+              {cfInfo?.flaresolverr.configured ? (
+                <Badge variant="secondary">FlareSolverr: {cfInfo.flaresolverr.url}</Badge>
+              ) : null}
+            </div>
+
+            <p className="text-xs text-muted-foreground">
+              When a fetch or download hits a Cloudflare challenge, Miraje automatically tries: the solved-cookie cache →
+              a clearance you paste below → a FlareSolverr service (FLARESOLVERR_URL) → a headful Chromium that clicks
+              the "Verify you are human" checkbox. Solved clearances are reused for ~25 minutes. From heavily-scored
+              server IPs the automatic solve can fail — the pasted clearance is then the reliable route.
+            </p>
+
+            {cfInfo && (cfInfo.stats.solves > 0 || cfInfo.clearances.length > 0 || cfInfo.manual.length > 0) ? (
+              <div className="rounded-lg border border-border p-3 space-y-2" aria-label="Bypass activity">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                  <span className="inline-flex items-center gap-1">
+                    <ShieldCheck className="size-3" /> {cfInfo.stats.passed}/{cfInfo.stats.solves} challenges passed
+                  </span>
+                  {cfInfo.stats.lastSolveAt ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="size-3" /> last: {cfInfo.stats.lastOrigin?.replace(/^https?:\/\//, "")} ·{" "}
+                      {cfInfo.stats.lastVia ?? "failed"} · {relativeTime(new Date(cfInfo.stats.lastSolveAt).toISOString())}
+                    </span>
+                  ) : null}
+                </div>
+                {(cfInfo.manual.length > 0 || cfInfo.clearances.length > 0) && (
+                  <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1" role="list" aria-label="Active clearances">
+                    {cfInfo.manual.map((c) => (
+                      <div key={`m-${c.origin}`} className="flex items-center gap-2 rounded-md bg-muted/50 px-2.5 py-1.5" role="listitem">
+                        <KeyRound className="size-3.5 shrink-0 text-primary" />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium">
+                            {c.host ?? c.origin} <span className="text-muted-foreground">· pasted {c.ageMin} min ago</span>
+                          </p>
+                          <p className="truncate text-[11px] text-muted-foreground">{c.cookiePreview}</p>
+                        </div>
+                        <Button variant="ghost" size="icon" className="size-7" aria-label={`Remove clearance for ${c.host ?? c.origin}`} onClick={() => void deleteCfClearance(c.origin)}>
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
+                    ))}
+                    {cfInfo.clearances.map((c) => (
+                      <div key={`a-${c.origin}`} className="flex items-center gap-2 rounded-md bg-muted/30 px-2.5 py-1.5" role="listitem">
+                        <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs">
+                            {c.origin.replace(/^https?:\/\//, "")}{" "}
+                            <span className="text-muted-foreground">
+                              · solved ({c.source}) · valid {c.expiresMin} min
+                            </span>
+                          </p>
+                        </div>
+                        <Button variant="ghost" size="icon" className="size-7" aria-label={`Remove clearance for ${c.origin}`} onClick={() => void deleteCfClearance(c.origin)}>
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="outline" size="sm" className="h-8" onClick={() => setCfAdding(true)}>
+                <Plus className="size-3.5" /> Paste a clearance
+              </Button>
+              <Button variant="ghost" size="sm" className="h-8 text-xs text-muted-foreground" onClick={() => void refreshCf()}>
+                <RefreshCw className="size-3.5" /> Refresh status
+              </Button>
+            </div>
+
+            <p className="text-[11px] text-muted-foreground">
+              How to get a clearance: open the walled site once in your normal browser, press F12 → Network tab → click
+              any request to the site → copy the <code>cf_clearance=…</code> value from the request Cookie header (and
+              the User-Agent). Paste both here — Miraje reuses them for ~45 minutes.
+            </p>
+          </CardContent>
+        </Card>
+
         {/* Personas */}
         <Card className="rounded-xl">
           <CardContent className="p-6 space-y-4">
@@ -2090,6 +2275,65 @@ docker compose up -d</pre>
           </CardContent>
         </Card>
       </div>
+
+      {/* Paste a Cloudflare clearance */}
+      <Dialog open={cfAdding} onOpenChange={setCfAdding}>
+        <DialogContent className="sm:max-w-lg rounded-xl">
+          <DialogHeader>
+            <DialogTitle>Paste a Cloudflare clearance</DialogTitle>
+            <DialogDescription>
+              Open the walled site once in your normal browser, then copy the request Cookie header (F12 → Network →
+              any request to the site) and your browser&apos;s User-Agent. Miraje replays them on every fetch and
+              download for that site.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="cf-origin">Site</Label>
+              <Input
+                id="cf-origin"
+                placeholder="https://example.com"
+                value={cfForm.origin}
+                onChange={(e) => setCfForm((f) => ({ ...f, origin: e.target.value }))}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="cf-cookie">Cookie (must contain cf_clearance=…)</Label>
+              <Textarea
+                id="cf-cookie"
+                placeholder="cf_clearance=abc123…; __cf_bm=xyz…"
+                rows={3}
+                className="font-mono text-xs"
+                value={cfForm.cookie}
+                onChange={(e) => setCfForm((f) => ({ ...f, cookie: e.target.value }))}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="cf-ua">Your browser&apos;s User-Agent</Label>
+              <Input
+                id="cf-ua"
+                placeholder="Mozilla/5.0 (Windows NT 10.0; Win64; x64) … Chrome/1xx"
+                className="font-mono text-xs"
+                value={cfForm.ua}
+                onChange={(e) => setCfForm((f) => ({ ...f, ua: e.target.value }))}
+              />
+              <p className="text-[11px] text-muted-foreground">
+                The clearance only validates together with the exact User-Agent it was issued for — copy it from the
+                same request (Headers → User-Agent).
+              </p>
+            </div>
+            {cfFormError ? <p className="text-xs text-destructive">{cfFormError}</p> : null}
+          </div>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setCfAdding(false)} disabled={cfSaving}>
+              Cancel
+            </Button>
+            <Button onClick={() => void addCfClearance()} disabled={cfSaving}>
+              {cfSaving ? <Loader2 className="size-4 animate-spin" /> : <KeyRound className="size-4" />} Save clearance
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

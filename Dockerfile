@@ -63,6 +63,13 @@ FROM ${DOCKER_CLI_IMAGE} AS docker-cli
 FROM ${NODE_IMAGE} AS runner
 WORKDIR /app
 
+# WITH_CHROMIUM=1 (default) ships chromium + xvfb in the image so the
+# Cloudflare bypass (Settings → Cloudflare bypass / src/lib/miraje/cloudflare.ts)
+# can run its headful browser solver out of the box. Set WITH_CHROMIUM=0 in
+# .env to skip ~400 MB when you only need the FlareSolverr / pasted-cookie
+# bypass layers.
+ARG WITH_CHROMIUM=1
+
 # python3         → lets Miraje execute .py skills
 # openssl         → libssl.so.3 for the Prisma query engine
 # ca-certificates → TLS for HuggingFace model downloads + the GitHub API
@@ -71,8 +78,11 @@ WORKDIR /app
 # yt-dlp          → video downloads for the agent's download_file tool
 # unzip           → extracts the on-demand stable-diffusion.cpp engine
 # libgomp1        → OpenMP runtime for stable-diffusion.cpp's ggml-cpu libs
+# chromium+xvfb   → Cloudflare challenge solver (headful under a virtual display)
+# fonts-liberation→ real font metrics for the solver's headful rendering
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 openssl ca-certificates curl git yt-dlp unzip libgomp1 \
+       $(if [ "$WITH_CHROMIUM" = "1" ]; then echo "chromium xvfb fonts-liberation"; fi) \
     && rm -rf /var/lib/apt/lists/*
 
 # Docker CLI — powers Settings → Web search → "Install SearXNG
@@ -92,7 +102,8 @@ ENV NODE_ENV=production \
     HOSTNAME=0.0.0.0 \
     NEXT_OUTPUT=classic \
     DATABASE_URL=file:/app/db/miraje.db \
-    MIRAJE_DATA_DIR=/app/data/workspace
+    MIRAJE_DATA_DIR=/app/data/workspace \
+    CF_BROWSER_PATH=/usr/bin/chromium
 
 # Full node_modules includes the generated Prisma client + engines and the
 # llama.cpp prebuilt bindings (the runtime's glibc — trixie 2.41 — is ≥ the

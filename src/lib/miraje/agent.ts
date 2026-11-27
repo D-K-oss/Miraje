@@ -70,7 +70,8 @@ Rules:
 - Then call download_file on the chosen asset URL, passing "referer": "<the page url>" — many sites (CDNs, model hubs) reject downloads without it.
 - You CAN save files to disk: download_file writes into the workspace Downloads folder. Never claim you lack file access or ask the user to download manually.
 - There is NO file-size cap. download_file streams files of any size (multi-GB 3D models, datasets, videos — hundreds of GB if needed) straight to disk; the only real limit is the machine's free disk space. NEVER refuse a download, warn about size, or call a file "too large" — just download it. Downloads only fail if the disk fills up, and the error will say so explicitly.
-- If the site fights back with a bot-check — an "Anubis" wall ("Making sure you're not a bot", "Oh noes!", proof-of-work) or a 403 that persists even with a referer — call anubis_fetch on the SAME url: it solves the proof-of-work challenge and then downloads/analyzes normally. download_file/webfetch also auto-detect Anubis pages and retry once on their own; if they still fail, switch to anubis_fetch explicitly. If the wall is Cloudflare ("Just a moment…"), no tool can bypass it — search for a mirror.
+- If the site fights back with a bot-check — an "Anubis" wall ("Making sure you're not a bot", "Oh noes!", proof-of-work) or a 403 that persists even with a referer — call anubis_fetch on the SAME url: it solves the proof-of-work challenge and then downloads/analyzes normally. download_file/webfetch also auto-detect Anubis pages and retry once on their own; if they still fail, switch to anubis_fetch explicitly.
+- Cloudflare walls ("Just a moment…", "Verify you are human") are handled automatically: webfetch/download_file/anubis_fetch detect the challenge and go around it (cached clearance → the cookie the user can paste in Settings → Cloudflare bypass → FlareSolverr → a headless browser that clicks the verification checkbox). If a tool reports the bypass failed, tell the user to open the page ONCE in their normal browser and paste the site's cf_clearance cookie + User-Agent in Settings → Cloudflare bypass, then retry the exact same tool — the clearance is reused automatically.
 - If webfetch reports "no direct file links", the site is JavaScript-rendered: try web_search for a direct/mirror link, or re-run webfetch on a different page of the same site (e.g. the item's download/embed page).
 - fetch and fetch_webpage are aliases of webfetch / read_page — use whichever name comes naturally.
 
@@ -78,7 +79,7 @@ Rules:
 
 If a tool fails, errors, crashes, or returns something useless:
 1. Do NOT repeat the exact same failing call. Read the error, change ONE thing (different URL, different args, different tool), and retry.
-2. Still stuck after 2 attempts? Research the right approach: web_search for how the task is done (site API? direct link pattern? needed tool?), then apply it. Bot-check walls (Anubis / "not a bot") on the target site are handled by anubis_fetch — not by writing a scraper.
+2. Still stuck after 2 attempts? Research the right approach: web_search for how the task is done (site API? direct link pattern? needed tool?), then apply it. Bot-check walls (Anubis / "not a bot") on the target site are handled by anubis_fetch — not by writing a scraper. Cloudflare walls are handled by the automatic bypass; when it fails, the user's pasted cf_clearance cookie (Settings → Cloudflare bypass) is the reliable route.
 3. If no built-in tool can do it, BUILD the capability: create_skill with a complete, runnable script (python/node) that does the job (e.g. a scraper using requests/bs4, a downloader with the right headers), then run_skill it. Skills you create are reusable next time.
 4. Fix your own creations: read_skill_file / write_skill_file to repair a crashing script, then run_skill again.
 5. Only when the task is genuinely impossible (site dead, paywall, no network path) report exactly why and what you tried. Rounds remaining = you are expected to keep working.
@@ -419,29 +420,45 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     },
   },
   download_file: {
-    desc: "download_file {url, filename?, referer?} — download a file (pdf, zip, mp4, image, 3D model, dataset…) from a URL into the workspace Downloads folder. No size cap — any file size works (streams to disk; only free disk space limits it). Pass referer: <page URL> when the site blocks hotlinks (webfetch reports it). Video-page URLs (YouTube, TikTok…) are handled by yt-dlp when installed.",
+    desc: "download_file {url, filename?, referer?} — download a file (pdf, zip, mp4, image, 3D model, dataset…) from a URL into the workspace Downloads folder. No size cap — any file size works (streams to disk; only free disk space limits it). Pass referer: <page URL> when the site blocks hotlinks (webfetch reports it). Cloudflare challenges on the file are detected and bypassed automatically (browser solver / pasted clearance). Video-page URLs (YouTube, TikTok…) are handled by yt-dlp when installed.",
     handler: async (args) => {
       const url = argStr(args, "url");
       if (!/^https?:\/\//i.test(url)) return { ok: false, summary: "invalid url", payload: "Error: a full http(s) URL is required." };
       const filename = argStr(args, "filename");
       const referer = argStr(args, "referer");
+      // Cloudflare pre-flight: probe for a challenge, solve it (clearance
+      // cache → pasted cookie → FlareSolverr → headful browser) and replay
+      // the download with the solved cookie + matching User-Agent.
+      let prep: import("./cloudflare").DownloadPrep = {};
+      try {
+        const { cloudflarePreparedDownload } = await import("./cloudflare");
+        prep = await cloudflarePreparedDownload(url, referer || undefined);
+      } catch {
+        /* cloudflare module unavailable — plain download */
+      }
       const { downloadUrl } = await import("./download");
-      const r = await downloadUrl(url, filename, { referer: referer || undefined });
+      const r = await downloadUrl(url, filename, { referer: referer || undefined, cookie: prep.cookie, ua: prep.ua });
       if (!r.ok) {
-        return { ok: false, summary: "download failed", payload: `Download failed.\n${r.error ?? "Unknown error"}` };
+        return {
+          ok: false,
+          summary: prep.failed ? "download blocked by cloudflare" : "download failed",
+          payload: `Download failed.\n${r.error ?? "Unknown error"}${prep.failed ? `\n\nCloudflare: ${prep.failed}` : ""}`,
+        };
       }
       const human = (n: number) =>
         n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} MB` : `${(n / 1024).toFixed(1)} KB`;
       const sizeLabel = r.size !== undefined ? ` (${human(r.size)}${r.contentType ? `, ${r.contentType}` : ""})` : "";
       let payload = `File saved as "${r.filename}"${sizeLabel}\nLocation: data/workspace/${r.relPath ?? `downloads/${r.filename ?? ""}`}`;
       payload += `\nTell the user the file was saved to the Downloads folder (workspace/${r.relPath}).`;
+      if (prep.note) payload += `\nNote: ${prep.note}`;
       if (r.note) payload += `\nNote: ${r.note}`;
       if (r.preview) payload += `\nContent preview:\n${r.preview}`;
-      return { ok: true, summary: `downloaded ${r.filename ?? "file"}`, payload: payload.slice(0, 4000) };
+      const cfPrefix = prep.via ? `cf: ${prep.via} · ` : "";
+      return { ok: true, summary: `${cfPrefix}downloaded ${r.filename ?? "file"}`, payload: payload.slice(0, 4000) };
     },
   },
   anubis_fetch: {
-    desc: 'anubis_fetch {url, filename?, referer?} — bypass the "Anubis" anti-bot wall (pages saying "Making sure you\'re not a bot" / "Oh noes!" with a proof-of-work challenge — used by Codeberg, many Gitea/GitLab sites and 3D-model hosts) and fetch the URL: direct file URLs (.blend/.stl/.zip/…) are downloaded into the workspace Downloads folder, page URLs are analyzed (readable text + downloadable assets). Use it when webfetch or download_file reports a bot-check page, a persistent 403, or an Anubis error. If it reports the site uses Cloudflare ("Just a moment…") instead, that wall cannot be bypassed — fall back to web_search for a mirror.',
+    desc: 'anubis_fetch {url, filename?, referer?} — bypass the "Anubis" anti-bot wall (pages saying "Making sure you\'re not a bot" / "Oh noes!" with a proof-of-work challenge — used by Codeberg, many Gitea/GitLab sites and 3D-model hosts) and fetch the URL: direct file URLs (.blend/.stl/.zip/…) are downloaded into the workspace Downloads folder, page URLs are analyzed (readable text + downloadable assets). Use it when webfetch or download_file reports a bot-check page, a persistent 403, or an Anubis error. If the site uses a Cloudflare challenge ("Just a moment…") instead, the normal webfetch/download_file path handles it with the automatic Cloudflare bypass.',
     handler: async (args) => {
       const url = argStr(args, "url");
       if (!/^https?:\/\//i.test(url)) return { ok: false, summary: "invalid url", payload: "Error: a full http(s) URL is required." };
@@ -449,11 +466,20 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       const referer = argStr(args, "referer");
       const { solveAnubisCookies } = await import("./anubis");
       const solved = await solveAnubisCookies(url, referer || undefined);
+      if (solved.otherWall === "cloudflare") {
+        // Not Anubis after all — a Cloudflare wall. The normal smartFetch path
+        // detects it and runs the Cloudflare bypass (clearance cache → pasted
+        // cookie → FlareSolverr → headful browser), so just route there.
+        const { smartFetch } = await import("./webfetch");
+        const r = await smartFetch(url, { referer: referer || undefined, filename });
+        return {
+          ok: r.mode !== "error",
+          summary: r.mode === "error" ? "cloudflare fetch failed" : `cloudflare: ${r.summary}`,
+          payload: `The wall on this site is Cloudflare, not Anubis — rerouted through the automatic Cloudflare bypass.\n${r.report}`.slice(0, 9000),
+        };
+      }
       if (!solved.ok || !solved.cookie) {
-        const wall =
-          solved.otherWall === "cloudflare"
-            ? "The site uses a Cloudflare challenge (\"Just a moment…\"), not Anubis — Cloudflare cannot be bypassed automatically."
-            : `The Anubis bypass did not succeed (${solved.reason ?? "unknown"})${solved.detail ? `: ${solved.detail}` : ""}.`;
+        const wall = `The Anubis bypass did not succeed (${solved.reason ?? "unknown"})${solved.detail ? `: ${solved.detail}` : ""}.`;
         return {
           ok: false,
           summary: "anubis bypass failed",

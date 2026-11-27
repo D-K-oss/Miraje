@@ -49,9 +49,9 @@ export const KNOWN_FILE_EXT_RE =
   /\.(mp4|webm|mkv|mov|avi|m4v|flv|ts|mpg|mpeg|3gp|mp3|m4a|wav|ogg|opus|flac|aac|wma|jpg|jpeg|png|gif|webp|svg|bmp|ico|avif|heic|tiff|stl|obj|glb|gltf|fbx|dae|blend|3ds|ply|usdz|step|stp|iges|igs|skp|x3d|amf|3mf|abc|usda|usdc|zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso|dmg|apk|deb|rpm|exe|msi|pdf|doc|docx|xls|xlsx|ppt|pptx|odt|ods|odp|epub|mobi|txt|md|rtf|csv|tsv|json|xml|yaml|yml)$/i;
 
 /** Extra headers some sites (3D model hubs, CDNs) require to allow downloads. */
-function strictHeaders(referer?: string): Record<string, string> {
+function strictHeaders(referer?: string, ua?: string): Record<string, string> {
   return {
-    "User-Agent": DOWNLOAD_UA,
+    "User-Agent": ua ?? DOWNLOAD_UA,
     Accept: "*/*",
     "Accept-Language": "en-US,en;q=0.9",
     "Sec-Fetch-Dest": "document",
@@ -66,6 +66,9 @@ export interface DownloadOptions {
   referer?: string;
   /** Cookie header value (e.g. a solved Anubis auth cookie) sent on every attempt. */
   cookie?: string;
+  /** User-Agent override — REQUIRED when replaying a Cloudflare cf_clearance
+      cookie (it is bound to the UA it was issued for; see cloudflare.ts). */
+  ua?: string;
 }
 
 /* ------------------------- live progress registry ------------------------- */
@@ -360,7 +363,8 @@ async function directDownload(
   isVideoPage = false,
   referer?: string,
   cookie?: string,
-  _retriedAnubis = false
+  _retriedAnubis = false,
+  ua?: string
 ): Promise<DownloadResult> {
   // Live-progress tracking id (finalised on every exit path below).
   const trackId = trackStart(url, filenameHint, "direct");
@@ -406,7 +410,7 @@ async function directDownload(
       armStall();
       res = await fetch(url, {
         headers: {
-          "User-Agent": DOWNLOAD_UA,
+          "User-Agent": ua ?? DOWNLOAD_UA,
           Accept: "*/*",
           "Accept-Language": "en-US,en;q=0.9",
           ...(cookie ? { Cookie: cookie } : {}),
@@ -419,7 +423,7 @@ async function directDownload(
         await res.body.cancel().catch(() => {});
         armStall();
         res = await fetch(url, {
-          headers: { ...strictHeaders(referer), ...(cookie ? { Cookie: cookie } : {}) },
+          headers: { ...strictHeaders(referer, ua), ...(cookie ? { Cookie: cookie } : {}) },
           redirect: "follow",
           signal: controller.signal,
         });
@@ -737,7 +741,7 @@ export async function downloadUrl(
       /* anubis module unavailable — plain path */
     }
   }
-  return directDownload(url, filenameHint, isVideoPage, opts.referer, cookie);
+  return directDownload(url, filenameHint, isVideoPage, opts.referer, cookie, false, opts.ua);
 }
 
 /** Live download limits for tool descriptions / status pages. */
