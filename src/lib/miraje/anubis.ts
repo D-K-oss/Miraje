@@ -25,7 +25,7 @@ import crypto from "node:crypto";
  */
 
 const ANUBIS_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
 const FETCH_TIMEOUT_MS = 25_000;
 const MAX_HTML_BYTES = 1_500_000;
@@ -56,10 +56,18 @@ interface ChallengeInfo {
 /* ------------------------------ detection --------------------------------- */
 
 export function looksLikeAnubis(html: string): boolean {
+  // Strong markers — only present on actual Anubis challenge pages.
+  if (html.toLowerCase().includes("within.website")) return true;
+  if (/<[^>]+id\s*=\s*["']?anubis_/i.test(html)) return true;
+  // Old versions inline the challenge seed in a script tag — unambiguous.
+  if (/const\s+challenge\s*=\s*["'][A-Za-z0-9_\-+/=.]{16,}["']/i.test(html)) return true;
+  // Weak heuristic — pages that merely MENTION Anubis (e.g. the Wikipedia
+  // article about anti-bot countermeasures) must not count. Real challenge
+  // pages are tiny shells carrying the wall's UI phrases.
   const h = html.slice(0, 300_000).toLowerCase();
-  if (h.includes("within.website") || h.includes('id="anubis_')) return true;
-  if (h.includes("anubis") && /(proof.?of.?work|not a bot|challenge)/.test(h)) return true;
-  return false;
+  if (!h.includes("anubis")) return false;
+  if (h.length > 100_000) return false; // actual challenge shells are a few KB
+  return /(making sure you('| a)re not a (bot|robot)|oh noes|anubis is checking)/.test(h);
 }
 
 /** Cloudflare's managed challenge ("Just a moment...") — different wall, no bypass. */
