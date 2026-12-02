@@ -170,7 +170,7 @@ const STEALTH_SCRIPT = (ua: string): string => `(function(){
 
 /* --------------------------- browser infrastructure ----------------------- */
 
-function findBrowserExecutable(): string | null {
+export function findBrowserExecutable(): string | null {
   const env = (process.env.CF_BROWSER_PATH ?? process.env.CHROME_PATH ?? "").trim();
   if (env && fs.existsSync(env)) return env;
   const candidates = [
@@ -239,7 +239,7 @@ interface ChromiumModule {
 
 let playwrightMod: ChromiumModule | null | undefined;
 
-async function loadPlaywright(): Promise<ChromiumModule | null> {
+export async function loadPlaywright(): Promise<ChromiumModule | null> {
   if (playwrightMod !== undefined) return playwrightMod;
   const names = ["rebrowser-playwright-core", "rebrowser-playwright", "playwright-core"];
   for (const name of names) {
@@ -294,7 +294,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** A virtual display makes the browser headful — dramatically better
     Cloudflare pass rates than any headless mode. Reused across solves. */
-async function ensureXvfb(): Promise<string | null> {
+export async function ensureXvfb(): Promise<string | null> {
   if (process.env.DISPLAY) return process.env.DISPLAY;
   if (g.__cfXvfb && g.__cfXvfb.child.exitCode === null && !g.__cfXvfb.child.killed) return g.__cfXvfb.display;
   let xvfbBin: string | null = null;

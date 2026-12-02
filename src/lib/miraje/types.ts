@@ -301,6 +301,81 @@ export interface AgentTrace {
   reasoning: string;
   /** workspace skills auto-selected for this task (name + match score). */
   skills?: { id: string; name: string; score: number; reasons: string[] }[];
+  /** live activity cards (web pages with screenshots, code being written,
+   *  GitHub operations) collected while the agent worked. */
+  activities?: ActivityCard[];
+}
+
+/* ---- Live activity cards — what the agent is DOING, made visible ----
+ * While a task runs, every meaningful tool action emits a card the chat
+ * renders live: pages it reads (with a real browser screenshot), files it
+ * writes (a live coding view — the code streams in as the model types it
+ * inside the tool call), and GitHub operations (branch / commit / PR …).
+ * Cards ride the SSE stream (`activity` events, upserted by id) and are
+ * persisted in the trace, so they stay attached to the answer forever. */
+
+export interface ActivityCardBase {
+  /** stable id — the same id replaces its card (live draft → final). */
+  id: string;
+  /** "live" while forming (code still streaming); "done" once the tool
+   *  finished; "error" when the action failed. */
+  status: "live" | "done" | "error";
+  at: number;
+}
+
+/** A web page the agent fetched / analyzed. May carry a real screenshot. */
+export interface WebActivityCard extends ActivityCardBase {
+  kind: "web";
+  url: string;
+  host: string;
+  title?: string;
+  note?: string;
+  /** /api/chat/screenshot?id=… — a captured browser screenshot of the page. */
+  screenshotUrl?: string;
+  /** true once the screenshot capture settled (set or failed). */
+  shotDone?: boolean;
+}
+
+/** A file the agent is writing — live coding view. */
+export interface CodeActivityCard extends ActivityCardBase {
+  kind: "code";
+  path: string;
+  /** language id for syntax highlighting (extension-derived). */
+  language?: string;
+  /** what this write targets — e.g. "owner/repo · branch" or "skill". */
+  target?: string;
+  /** link to the commit / branch / PR when known. */
+  url?: string;
+  content: string;
+  truncated?: boolean;
+  lines: number;
+}
+
+/** A GitHub operation (branch, PR, issue, commit, review …). */
+export interface GithubActivityCard extends ActivityCardBase {
+  kind: "github";
+  /** short action label — "branch", "PR", "commit", "issue", "merge", "read”… */
+  action: string;
+  title: string;
+  repo?: string;
+  detail?: string;
+  url?: string;
+}
+
+export type ActivityCard = WebActivityCard | CodeActivityCard | GithubActivityCard;
+
+/** Defensive parse for trace-loaded activities (old messages, hand-edited DBs). */
+export function parseActivities(raw: unknown): ActivityCard[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ActivityCard[] = [];
+  for (const c of raw) {
+    if (!c || typeof c !== "object") continue;
+    const k = (c as Record<string, unknown>).kind;
+    if (k === "web" || k === "code" || k === "github") {
+      out.push({ ...(c as ActivityCard), status: (c as ActivityCard).status === "live" ? "live" : (c as ActivityCard).status === "error" ? "error" : "done" });
+    }
+  }
+  return out;
 }
 
 export function parseTrace(json?: string): AgentTrace | null {
@@ -308,7 +383,7 @@ export function parseTrace(json?: string): AgentTrace | null {
   try {
     const t = JSON.parse(json) as AgentTrace;
     if (!t || typeof t !== "object" || !Array.isArray(t.phases) || !Array.isArray(t.tools)) return null;
-    return { ...t, reasoning: t.reasoning ?? "", rounds: t.rounds ?? 0, durationMs: t.durationMs ?? 0 };
+    return { ...t, reasoning: t.reasoning ?? "", rounds: t.rounds ?? 0, durationMs: t.durationMs ?? 0, activities: parseActivities(t.activities) };
   } catch {
     return null;
   }

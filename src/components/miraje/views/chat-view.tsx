@@ -16,21 +16,31 @@ import {
 import ReactMarkdown from "react-markdown";
 import { toast } from "sonner";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   BookOpen,
   Brain,
   Check,
   ChevronDown,
+  CircleDot,
   Clock,
   Cloud,
   Copy,
   CornerDownLeft,
   Cpu,
   Download,
+  ExternalLink,
+  Eye,
   FileAudio,
+  FileCode,
   FileText,
   FileVideo,
+  GitBranch,
+  GitCommitHorizontal,
+  GitFork,
+  GitMerge,
+  GitPullRequest,
   Globe,
   Info,
   Loader2,
@@ -53,6 +63,8 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
+import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 
 import { apiGet, apiSend, downloadText, relativeTime } from "@/lib/miraje/api";
 import { loadSettings, useMiraje } from "@/lib/miraje/store";
@@ -60,15 +72,19 @@ import { useChatStream } from "@/lib/miraje/chat-stream";
 import {
   PERSONAS,
   parseTrace,
+  type ActivityCard,
   type AgentTrace,
   type AiEngineInfo,
   type AttachmentMeta,
   type ChatMessage,
   type ChatSessionMeta,
+  type CodeActivityCard,
+  type GithubActivityCard,
   type PersonaDef,
   type PersonasResponse,
   type PromptItem,
   type SourceRef,
+  type WebActivityCard,
 } from "@/lib/miraje/types";
 
 import { Badge } from "@/components/ui/badge";
@@ -205,6 +221,237 @@ function SourcesRow({ sources }: { sources: SourceRef[] }) {
       {sources.map((s, i) => (
         <SourceChip key={`${s.ref || i}-${i}`} s={s} i={i} />
       ))}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Live activity cards — what the agent is DOING, made visible:        */
+/* • web: pages it reads, with a REAL browser screenshot of the page; */
+/* • code: a live coding view — the file streams in as the model types */
+/*   it inside the tool call (and is replaced by the committed result); */
+/* • github: every GitHub operation (branch / commit / PR / issue …).  */
+/* Cards arrive as `activity` SSE events during a run, then ride the  */
+/* persisted trace so they stay attached to the answer forever.       */
+/* ------------------------------------------------------------------ */
+
+function codeStatusBadge(status: "live" | "done" | "error", okLabel: string): ReactNode {
+  if (status === "live")
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-emerald-300">
+        <span className="size-1.5 animate-pulse rounded-full bg-emerald-300" aria-hidden /> writing
+      </span>
+    );
+  if (status === "error")
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-red-400/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-red-300">
+        <X className="size-2.5" aria-hidden /> failed
+      </span>
+    );
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-emerald-300">
+      <Check className="size-2.5" aria-hidden /> {okLabel}
+    </span>
+  );
+}
+
+function WebCardView({ card }: { card: WebActivityCard }) {
+  return (
+    <div className="max-w-md overflow-hidden rounded-xl border border-border bg-card">
+      {card.screenshotUrl ? (
+        <a
+          href={card.url}
+          target="_blank"
+          rel="noreferrer"
+          title={`Screenshot of ${card.title ?? card.host}`}
+          className="group relative block"
+        >
+          <img
+            src={card.screenshotUrl}
+            alt={`Screenshot of ${card.title ?? card.host}`}
+            className="aspect-[16/10] w-full object-cover object-top"
+            loading="lazy"
+          />
+          <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
+            <ExternalLink className="size-2.5" aria-hidden /> open page
+          </span>
+        </a>
+      ) : (
+        <div className="flex aspect-[16/10] max-h-40 w-full items-center justify-center bg-secondary/40">
+          <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            {card.shotDone ? <Globe className="size-3.5" aria-hidden /> : <Loader2 className="size-3.5 animate-spin" aria-hidden />}
+            {card.shotDone ? "no screenshot available" : "capturing screenshot…"}
+          </span>
+        </div>
+      )}
+      <div className="flex items-center gap-2 px-2.5 py-1.5">
+        <Globe className={cn("size-3.5 shrink-0", card.status === "error" ? "text-destructive" : "text-primary")} aria-hidden />
+        <span className="min-w-0 flex-1 truncate text-[11px]">
+          {card.title ? <span className="font-medium">{card.title}</span> : <span className="font-medium">{card.host}</span>}
+          {card.title && <span className="text-muted-foreground"> · {card.host}</span>}
+        </span>
+        <a
+          href={card.url}
+          target="_blank"
+          rel="noreferrer"
+          aria-label={`Open ${card.host}`}
+          className="shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <ExternalLink className="size-3" aria-hidden />
+        </a>
+      </div>
+      {card.status === "error" && card.note && (
+        <p className="border-t border-border/60 px-2.5 py-1 text-[10px] text-destructive">{card.note}</p>
+      )}
+    </div>
+  );
+}
+
+function CodeCardView({ card }: { card: CodeActivityCard }) {
+  const [open, setOpen] = useState(true);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  // While the file streams in, keep the tail visible (like watching someone type).
+  const len = card.content.length;
+  useEffect(() => {
+    if (card.status === "live" && open && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [len, card.status, open]);
+  return (
+    <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 text-zinc-200">
+      <div className="flex items-center gap-2 bg-zinc-900/80 px-2.5 py-1.5">
+        <span className="flex shrink-0 gap-1.5" aria-hidden>
+          <span className="size-2 rounded-full bg-red-400/70" />
+          <span className="size-2 rounded-full bg-amber-400/70" />
+          <span className="size-2 rounded-full bg-emerald-400/70" />
+        </span>
+        <FileCode className="size-3.5 shrink-0 text-zinc-500" aria-hidden />
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-300">{card.path}</span>
+        {card.target && (
+          <span className="hidden max-w-36 shrink-0 truncate text-[10px] text-zinc-500 sm:inline">{card.target}</span>
+        )}
+        {codeStatusBadge(card.status, "saved")}
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          aria-label={open ? `Collapse ${card.path}` : `Expand ${card.path}`}
+          className="shrink-0 rounded p-0.5 text-zinc-500 transition-colors hover:text-zinc-200"
+        >
+          <ChevronDown className={cn("size-3.5 transition-transform", open && "rotate-180")} aria-hidden />
+        </button>
+      </div>
+      {open && (
+        <div ref={scrollRef} className="max-h-64 overflow-auto">
+          <SyntaxHighlighter
+            language={card.language || "text"}
+            style={oneDark}
+            customStyle={{ margin: 0, background: "transparent", fontSize: "11px", padding: "10px 12px", minHeight: "3rem" }}
+            codeTagProps={{ style: { fontFamily: "var(--font-mono, ui-monospace, monospace)" } }}
+          >
+            {card.content || " "}
+          </SyntaxHighlighter>
+          {card.status === "live" && (
+            <span className="inline-block px-1 pb-1 font-mono text-[11px] text-emerald-300">
+              <span className="anim-pulse-soft">▍</span>
+            </span>
+          )}
+        </div>
+      )}
+      <div className="flex items-center justify-between gap-2 border-t border-zinc-800 px-2.5 py-1 text-[10px] text-zinc-500">
+        <span className="tabular-nums">
+          {card.lines.toLocaleString()} {card.lines === 1 ? "line" : "lines"} · {card.content.length.toLocaleString()} chars
+          {card.truncated ? " · truncated" : ""}
+        </span>
+        {card.url && (
+          <a
+            href={card.url}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 transition-colors hover:text-zinc-200"
+          >
+            view on GitHub <ExternalLink className="size-2.5" aria-hidden />
+          </a>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function GithubCardView({ card }: { card: GithubActivityCard }) {
+  const Icon =
+    card.action === "PR" ? GitPullRequest
+    : card.action === "branch" ? GitBranch
+    : card.action === "merge" ? GitMerge
+    : card.action === "fork" ? GitFork
+    : card.action === "issue" || card.action === "close" ? CircleDot
+    : card.action === "commit" || card.action === "push" ? GitCommitHorizontal
+    : card.action === "read" ? Eye
+    : card.action === "delete" ? Trash2
+    : card.action === "comment" ? MessageSquare
+    : FileCode;
+  const href = card.url ?? (card.repo ? `https://github.com/${card.repo}` : undefined);
+  const body = (
+    <>
+      <span
+        className={cn(
+          "flex size-7 shrink-0 items-center justify-center rounded-lg",
+          card.status === "error" ? "bg-destructive/15 text-destructive" : "bg-foreground text-background"
+        )}
+        aria-hidden
+      >
+        <Icon className="size-3.5" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5 text-xs font-medium">
+          {card.status === "error" && <AlertCircle className="size-3 shrink-0 text-destructive" aria-hidden />}
+          <span className="truncate">{card.title}</span>
+        </span>
+        {(card.detail || card.repo) && (
+          <span className="block truncate text-[10px] text-muted-foreground">
+            {[card.repo, card.detail].filter(Boolean).join(" · ")}
+          </span>
+        )}
+      </span>
+      <Badge variant="outline" className="shrink-0 border-border/70 text-[9px] uppercase tracking-wide">
+        {card.action}
+      </Badge>
+      {href && <ExternalLink className="size-3 shrink-0 text-muted-foreground" aria-hidden />}
+    </>
+  );
+  return href ? (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="flex max-w-md items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2 transition-colors hover:bg-accent/50"
+    >
+      {body}
+    </a>
+  ) : (
+    <div className="flex max-w-md items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-2">{body}</div>
+  );
+}
+
+export function ActivityCards({ cards, live }: { cards: ActivityCard[]; live?: boolean }) {
+  if (!cards.length) return null;
+  return (
+    <div className="mt-2 space-y-2" aria-label={live ? "Live activity" : "Agent activity"}>
+      {live && (
+        <p className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+          <span className="size-1.5 animate-pulse rounded-full bg-primary" aria-hidden />
+          Live — what Miraje is doing
+        </p>
+      )}
+      {cards.map((c) =>
+        c.kind === "web" ? (
+          <WebCardView key={c.id} card={c} />
+        ) : c.kind === "code" ? (
+          <CodeCardView key={c.id} card={c} />
+        ) : (
+          <GithubCardView key={c.id} card={c} />
+        )
+      )}
     </div>
   );
 }
@@ -894,6 +1141,7 @@ export default function ChatView() {
   const reasoningText = live?.reasoningText ?? "";
   const errorText = live?.error ?? null;
   const toolActivity = live?.tools ?? [];
+  const liveActivity = live?.activity ?? [];
 
   const [thinkOpen, setThinkOpen] = useState(false);
   const [engineMode, setEngineMode] = useState<AiEngineInfo["provider"]["mode"]>("openai");
@@ -1018,7 +1266,7 @@ export default function ChatView() {
     if (!atBottom) return;
     const el = scrollRef.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "auto" });
-  }, [messages, streamText, phase, toolActivity, reasoningText, atBottom]);
+  }, [messages, streamText, phase, toolActivity, reasoningText, liveActivity, atBottom]);
 
   // 1s ticker while a reply is being generated/streamed (drives elapsedSec)
   useEffect(() => {
@@ -1987,7 +2235,12 @@ export default function ChatView() {
                             attached to this answer forever. */}
                         {(() => {
                           const tr = parseTrace(m.trace);
-                          return tr ? <ProcessTrace trace={tr} /> : null;
+                          return (
+                            <>
+                              {tr ? <ProcessTrace trace={tr} /> : null}
+                              {tr?.activities?.length ? <ActivityCards cards={tr.activities} /> : null}
+                            </>
+                          );
                         })()}
                         <div className="md-body text-sm">
                           <MarkdownContent
@@ -2066,6 +2319,7 @@ export default function ChatView() {
                           )}
                         </div>
                       )}
+                      {liveActivity.length > 0 && <ActivityCards cards={liveActivity} live />}
                       {toolActivity.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
                           {toolActivity.map((t) => (

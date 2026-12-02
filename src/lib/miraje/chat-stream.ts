@@ -19,7 +19,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import { apiGet } from "./api";
-import type { ChatMessage, SourceRef } from "./types";
+import type { ActivityCard, ChatMessage, SourceRef } from "./types";
 
 export interface ToolActivity {
   id: string;
@@ -53,6 +53,9 @@ export interface ChatLiveState {
   statusDetail: string | null;
   sources: SourceRef[];
   tools: ToolActivity[];
+  /** live activity cards — pages read (with screenshots), code being written
+   *  (live coding view), GitHub operations — upserted by id. */
+  activity: ActivityCard[];
   error: string | null;
   startedAt: number;
   finishedAt: number | null;
@@ -153,6 +156,7 @@ function emptyLive(sessionId: string, sessionTitle = "Chat"): ChatLiveState {
     statusDetail: null,
     sources: [],
     tools: [],
+    activity: [],
     error: null,
     startedAt: Date.now(),
     finishedAt: null,
@@ -284,6 +288,17 @@ function applyStreamEvent(sessionId: string, block: string): void {
       patchLive(sessionId, (cur) => ({
         tools: cur.tools.map((t) => (t.id === id ? { ...t, status: status as ToolActivity["status"], summary } : t)),
       }));
+    }
+  } else if (event === "activity") {
+    // Live activity card — upserted by id (a live coding draft is replaced by
+    // its final card; a web card gains its screenshot once captured).
+    const card = obj.card as ActivityCard | undefined;
+    if (card && typeof card.id === "string" && (card.kind === "web" || card.kind === "code" || card.kind === "github")) {
+      patchLive(sessionId, (cur) => {
+        const i = cur.activity.findIndex((c) => c.id === card.id);
+        const next = i >= 0 ? cur.activity.map((c) => (c.id === card.id ? card : c)) : [...cur.activity, card];
+        return { activity: next.slice(-40) };
+      });
     }
   } else if (event === "delta") {
     if (typeof obj.text === "string") {

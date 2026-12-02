@@ -26,6 +26,9 @@ import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
 import { KNOWN_FILE_EXT_RE } from "@/lib/miraje/download";
+import { buildActivityCards, extractLiveCodeDraft, liveCodeCard, WEB_PAGE_TOOLS } from "@/lib/miraje/activity";
+import { captureScreenshot } from "@/lib/miraje/screenshot";
+import type { ActivityCard } from "@/lib/miraje/types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -195,11 +198,15 @@ export interface AgentTrace {
   reasoning: string;
   /** workspace skills auto-selected for this task (name + match score). */
   skills?: { id: string; name: string; score: number; reasons: string[] }[];
+  /** live activity cards — pages read (with screenshots), code written,
+   *  GitHub operations — the visible "what the agent is doing" trail. */
+  activities?: ActivityCard[];
 }
 
 const TRACE_PHASE_CAP = 240;
 const TRACE_TOOL_CAP = 120;
 const TRACE_REASONING_CAP = 24_000;
+const TRACE_ACTIVITY_CAP = 40;
 
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
@@ -311,6 +318,19 @@ export async function POST(req: NextRequest) {
         notePhase(payload.phase, payload.detail);
         push("status", payload);
       };
+
+      // ---- live activity cards (web pages + screenshots, code being written,
+      // GitHub operations) — pushed as `activity` SSE events, upserted by id,
+      // and persisted with the trace so they survive reloads. ----
+      const traceActivities: ActivityCard[] = [];
+      const emitActivity = (card: ActivityCard) => {
+        const i = traceActivities.findIndex((c) => c.id === card.id);
+        if (i >= 0) traceActivities[i] = card;
+        else if (traceActivities.length < TRACE_ACTIVITY_CAP) traceActivities.push(card);
+        push("activity", { card });
+      };
+      const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
       const attachmentNames = attRows.map((a) => a.name).join(", ");
       const finalUserContent =
         content ??
@@ -882,6 +902,33 @@ ${capped}`
           push("replace", { text });
         };
 
+        // ---- live code streaming ----
+        // While the model types a file-writing tool call (```tool JSON), the
+        // content string it is producing is extracted from the PARTIAL text
+        // and streamed into a live coding card — the user literally watches
+        // the file being written, token by token. Throttled (a card per
+        // ~250 ms / ~48 chars) — the final executed call replaces the draft.
+        const liveCodeThrottle = { at: 0, len: -1, path: "" };
+        const maybeEmitLiveCode = (roundText: string, round: number) => {
+          try {
+            const draft = extractLiveCodeDraft(roundText);
+            if (!draft || (!draft.code && !draft.path)) return;
+            const now = Date.now();
+            const changedEnough = draft.path !== liveCodeThrottle.path || draft.code.length - liveCodeThrottle.len >= 48;
+            if (!changedEnough || now - liveCodeThrottle.at < 250) return;
+            liveCodeThrottle.at = now;
+            liveCodeThrottle.len = draft.code.length;
+            liveCodeThrottle.path = draft.path;
+            const repo = roundText.match(/"repo"\s*:\s*"([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)"/)?.[1];
+            const branch = roundText.match(/"branch"\s*:\s*"([^"\\\n]{1,80})"/)?.[1];
+            const target =
+              repo && branch ? `${repo} · ${branch}` : repo || (draft.tool === "create_skill" || draft.tool === "write_skill_file" ? "workspace skill" : "writing…");
+            emitActivity(liveCodeCard(`code-R${round}-0`, draft, target));
+          } catch {
+            /* live view only — never disturb the round */
+          }
+        };
+
         /**
          * One streamed model round. Tokens flow to the user's screen as the
          * model writes them (real token streaming). When the model starts a
@@ -912,7 +959,12 @@ ${capped}`
             }
             if (d) emittedAny = true;
             roundText += d;
-            if (fenceSeen) return;
+            if (fenceSeen) {
+              // Inside a tool-call fence: keep streaming the LIVE coding view
+              // (the file content the model is typing inside the tool JSON).
+              maybeEmitLiveCode(roundText, roundsUsed);
+              return;
+            }
             const idx = roundText.indexOf(TOOL_FENCE_MARK);
             if (idx >= 0) {
               fenceSeen = true;
@@ -1380,6 +1432,16 @@ ${capped}`
           noteToolStart(`${roundsUsed}`, call.name, call.args);
           llmMessages.push({ role: "assistant", content: reply });
 
+          // Web-page tools: start the browser screenshot BEFORE the fetch —
+          // it renders in parallel with the tool, so a slow page, not the
+          // screenshot, sets the pace (a capture never blocks a task).
+          const normCallName = call.name.toLowerCase().replace(/[\s-]+/g, "_");
+          const webUrl =
+            WEB_PAGE_TOOLS.has(normCallName) && typeof call.args?.url === "string" && /^https?:\/\//i.test(call.args.url)
+              ? (call.args.url as string)
+              : "";
+          const shotPromise = webUrl ? captureScreenshot(webUrl).catch(() => null) : null;
+
           let outcome: ToolOutcome;
           try {
             outcome = await runToolCall(call);
@@ -1389,6 +1451,39 @@ ${capped}`
               summary: "tool crashed",
               payload: `Tool failed: ${err instanceof Error ? err.message : String(err)}`,
             };
+          }
+          // ---- live activity cards: pages read (with a screenshot), code
+          // written, GitHub operations — the visible "what it's doing" trail.
+          try {
+            for (const card of buildActivityCards(call, outcome, roundsUsed)) {
+              if (card.kind !== "web") {
+                emitActivity(card);
+                continue;
+              }
+              if (shotPromise) {
+                // Give the parallel screenshot a short grace window, then let
+                // the card through — if the capture lands later (the run is
+                // still streaming), the card is re-emitted with the shot.
+                const shot = await Promise.race([shotPromise, sleepMs(2600)]);
+                if (typeof shot === "string") card.screenshotUrl = shot;
+                card.shotDone = true;
+                emitActivity(card);
+                if (typeof shot !== "string") {
+                  void shotPromise.then((late) => {
+                    if (typeof late === "string") {
+                      card.screenshotUrl = late;
+                      card.shotDone = true;
+                      emitActivity({ ...card, at: Date.now() });
+                    }
+                  });
+                }
+              } else {
+                card.shotDone = true;
+                emitActivity(card);
+              }
+            }
+          } catch {
+            /* activity cards are decoration — never fail the round */
           }
           roundsUsed++;
           usedTools = roundsUsed;
@@ -1462,6 +1557,9 @@ ${capped}`
         // The full process trace rides WITH the persisted answer, so the
         // thinking box / tool steps / search phases survive chat switches,
         // reloads and come back with the message forever.
+        // Activity cards: unresolved "live" drafts (a streamed file write whose
+        // call never executed) are dropped — only what actually happened stays.
+        const persistedActivities = traceActivities.filter((c) => c.status !== "live");
         const trace: AgentTrace = {
           startedAt: runStartedAt,
           durationMs: Date.now() - runStartedAt,
@@ -1471,6 +1569,7 @@ ${capped}`
           tools: traceTools,
           reasoning: reasoningAccum.slice(0, TRACE_REASONING_CAP),
           skills: skillMatches.length ? skillMatches : undefined,
+          activities: persistedActivities.length ? persistedActivities : undefined,
         };
         const traceJson = JSON.stringify(trace);
 

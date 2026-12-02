@@ -3,9 +3,11 @@
 // Miraje — AI settings panel (chat header, top right): a free-floating,
 // DRAGGABLE window instead of a cramped anchored popover. Grab the header to
 // move it anywhere, pull the corner grip to widen it — it stays open while you
-// chat so knobs can be tuned mid-conversation. Every model-level knob in one
-// place — task effort, API pacing, temperature, output-token floor and context
-// depth. Saves instantly via PUT /api/ai-engine; position/size persist locally.
+// chat so knobs can be tuned mid-conversation. The sliders themselves are
+// draggable too (thumb + track-click jump) and save on release. Every
+// model-level knob in one place — task effort, API pacing, temperature,
+// output-token floor and context depth. Saves via PUT /api/ai-engine;
+// position/size persist locally.
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { toast } from "sonner";
@@ -123,16 +125,22 @@ export function AiSettingsPopover() {
   // drag/resize math runs on refs; state is just the render mirror
   const panelRef = useRef<HTMLDivElement | null>(null);
 
+  // Last value confirmed by the server — used to revert cleanly if a
+  // commit PUT fails (the optimistic local drag state is rolled back to it).
+  const savedRef = useRef<AgentState>(DEFAULTS);
+
   const load = useCallback(async () => {
     try {
       const info = await apiGet<AiEngineInfo>("/api/ai-engine");
-      setAgent({
+      const next: AgentState = {
         maxRounds: info.agent.maxRounds ?? "10",
         apiPacing: info.agent.apiPacing ?? "7000",
         temperature: info.agent.temperature ?? "0.7",
         maxTokens: info.agent.maxTokens ?? 8192,
         maxHistory: info.agent.maxHistory ?? 0,
-      });
+      };
+      savedRef.current = next;
+      setAgent(next);
       setEngineLine(engineSummary(info));
       setLoaded(true);
     } catch {
@@ -151,15 +159,29 @@ export function AiSettingsPopover() {
       setSaving(true);
       try {
         await apiSend("/api/ai-engine", "PUT", { agent: patch });
+        savedRef.current = next;
         toast.success(note);
       } catch (err) {
-        setAgent(agent); // revert
+        setAgent(savedRef.current); // revert to the last server-confirmed state
         toast.error(err instanceof Error ? err.message : "Could not save the setting");
       } finally {
         setSaving(false);
       }
     },
     [agent]
+  );
+
+  /* --------- slider drag helpers ---------
+   * The sliders are fully controlled, and a radix Slider with no
+   * `onValueChange` IGNORES mouse drags completely (pointer drags only update
+   * via the change callback; keyboard arrows bypass it via the commit path).
+   * So: `onValueChange` mirrors the thumb live into `agent` (drag works, the
+   * value label follows, track clicks jump), and `onValueCommit` — fired once
+   * on pointer release / keyboard step — persists the chosen value. No PUTs
+   * mid-drag. */
+  const dragTemp = useCallback(
+    (patch: Partial<AgentState>) => setAgent((cur) => ({ ...cur, ...patch })),
+    []
   );
 
   /* --------------------------- drag & resize --------------------------- */
@@ -356,6 +378,7 @@ export function AiSettingsPopover() {
                     max={2}
                     step={0.05}
                     disabled={tempAuto}
+                    onValueChange={([v]) => dragTemp({ temperature: String(v) })}
                     onValueCommit={(v) => save({ temperature: String(v[0]) }, `Temperature: ${v[0].toFixed(2)}`)}
                     aria-label="Temperature"
                     className="py-1"
@@ -381,6 +404,7 @@ export function AiSettingsPopover() {
                     min={512}
                     max={32768}
                     step={512}
+                    onValueChange={([v]) => dragTemp({ maxTokens: v })}
                     onValueCommit={(v) => save({ maxTokens: v[0] }, `Output tokens: ${v[0].toLocaleString()}`)}
                     aria-label="Output tokens"
                     className="py-1"
@@ -403,6 +427,7 @@ export function AiSettingsPopover() {
                     min={0}
                     max={100}
                     step={2}
+                    onValueChange={([v]) => dragTemp({ maxHistory: v })}
                     onValueCommit={(v) => save({ maxHistory: v[0] }, v[0] === 0 ? "Context window: auto (model default)" : `Context window: last ${v[0]} messages`)}
                     aria-label="Context window"
                     className="py-1"

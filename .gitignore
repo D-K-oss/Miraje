@@ -15,3 +15,6 @@ data/workspace/uploads/
 next-env.d.ts
 tsconfig.tsbuildinfo
 data/workspace/downloads/
+
+# Live-activity page screenshots (ephemeral, regenerated on demand)
+data/workspace/screenshots/
