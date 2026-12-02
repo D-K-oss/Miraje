@@ -28,11 +28,14 @@ import {
   CornerDownLeft,
   Cpu,
   Download,
+  FileAudio,
   FileText,
+  FileVideo,
   Globe,
   Info,
   Loader2,
   MessageSquare,
+  Mic,
   MoreHorizontal,
   Paperclip,
   PenLine,
@@ -151,6 +154,8 @@ function AttachmentChip({ att }: { att: AttachmentMeta }) {
       </a>
     );
   }
+  const Icon =
+    att.mime?.startsWith("video/") ? FileVideo : att.mime?.startsWith("audio/") ? FileAudio : FileText;
   return (
     <a
       href={url}
@@ -159,7 +164,7 @@ function AttachmentChip({ att }: { att: AttachmentMeta }) {
       title={`${att.name} · ${att.size > 1024 * 1024 ? `${(att.size / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(att.size / 1024))} KB`}`}
       className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
     >
-      <FileText className="size-3.5 shrink-0" />
+      <Icon className="size-3.5 shrink-0" />
       <span className="max-w-44 truncate">{att.name}</span>
     </a>
   );
@@ -847,6 +852,19 @@ export default function ChatView() {
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // drag & drop onto the conversation column
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
+
+  // voice recording (speech-to-text via /api/chat/transcribe)
+  const [recording, setRecording] = useState(false);
+  const [recSecs, setRecSecs] = useState(0);
+  const [transcribing, setTranscribing] = useState(false);
+  const recRef = useRef<MediaRecorder | null>(null);
+  const recChunksRef = useRef<BlobPart[]>([]);
+  const recCancelRef = useRef(false);
+  const recTimerRef = useRef<number | null>(null);
+
   // Gallery → chat handoff: an image generated in the Gallery that should be
   // attached to the next message here. Picked up once on mount.
   useEffect(() => {
@@ -1044,6 +1062,13 @@ export default function ChatView() {
   }, [sessions, query]);
 
   const activeSession = sessions.find((s) => s.id === activeId) ?? null;
+
+  // The persona driving the current conversation: its picture + name replace
+  // the default bot branding in the message list.
+  const activePersonaDef = personaOptions.find((p) => p.id === persona) ?? null;
+  const botName = activePersonaDef && activePersonaDef.id !== "assistant" ? activePersonaDef.name : "Miraje";
+  const botAvatar = activePersonaDef?.avatarUrl || "/miraje-logo.png";
+  const botAvatarCls = botAvatar === "/miraje-logo.png" ? "rounded-md" : "rounded-full object-cover";
 
   // ---------- session actions ----------
 
@@ -1364,9 +1389,8 @@ export default function ChatView() {
 
   const pickFiles = () => fileInputRef.current?.click();
 
-  const onFilesPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = ""; // allow re-picking the same file
+  /** Shared upload path for the paperclip picker AND drag & drop. */
+  const uploadFiles = async (files: File[]) => {
     if (!files.length || uploading) return;
     setUploading(true);
     try {
@@ -1389,6 +1413,142 @@ export default function ChatView() {
       toast.error(err instanceof Error ? err.message : "Could not upload the files");
     } finally {
       setUploading(false);
+    }
+  };
+
+  const onFilesPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = ""; // allow re-picking the same file
+    void uploadFiles(files);
+  };
+
+  /* ---------- drag & drop attachments ---------- */
+
+  const dragHasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types || []).includes("Files");
+
+  const onDragEnter = (e: React.DragEvent) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const onDragOverZone = (e: React.DragEvent) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setDragOver(true);
+  };
+
+  const onDragLeave = (e: React.DragEvent) => {
+    if (!dragHasFiles(e)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+
+  const onDrop = (e: React.DragEvent) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    void uploadFiles(Array.from(e.dataTransfer.files));
+  };
+
+  /* ---------- voice recording (speech-to-text) ---------- */
+
+  const transcribeBlob = async (blob: Blob) => {
+    setTranscribing(true);
+    try {
+      const ext = blob.type.includes("mp4") ? "m4a" : "webm";
+      const fd = new FormData();
+      fd.append("audio", blob, `voice-note.${ext}`);
+      const res = await fetch("/api/chat/transcribe", { method: "POST", body: fd });
+      const data = (await res.json().catch(() => null)) as { text?: string; error?: string } | null;
+      if (!res.ok || !data?.text) throw new Error(data?.error ?? `Transcription failed (${res.status})`);
+      const text = data.text.trim();
+      if (!text) throw new Error("The recording came back empty");
+      setInput((prev) => (prev.trim() ? `${prev.trimEnd()} ${text}` : text));
+      const ta = taRef.current;
+      if (ta) {
+        ta.style.height = "auto";
+        ta.style.height = `${Math.min(ta.scrollHeight, 144)}px`;
+        ta.focus();
+      }
+      toast.success("Voice note transcribed — review and send");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Transcription failed");
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const startRecording = async () => {
+    if (recording || transcribing) return;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      toast.error("Voice input is not supported in this browser");
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      toast.error("Microphone access was denied — check the browser's site permissions");
+      return;
+    }
+    const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(
+      (t) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(t)
+    );
+    let rec: MediaRecorder;
+    try {
+      rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    } catch {
+      toast.error("Could not start the microphone");
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    recChunksRef.current = [];
+    recCancelRef.current = false;
+    recRef.current = rec;
+    rec.ondataavailable = (ev) => {
+      if (ev.data.size > 0) recChunksRef.current.push(ev.data);
+    };
+    rec.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      if (recTimerRef.current) {
+        window.clearInterval(recTimerRef.current);
+        recTimerRef.current = null;
+      }
+      setRecording(false);
+      const chunks = recChunksRef.current;
+      recChunksRef.current = [];
+      if (recCancelRef.current) return;
+      const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
+      if (!blob.size) {
+        toast.error("Nothing was recorded");
+        return;
+      }
+      void transcribeBlob(blob);
+    };
+    rec.start(250); // timeslice so chunks arrive even on hard stops
+    setRecording(true);
+    setRecSecs(0);
+    recTimerRef.current = window.setInterval(() => setRecSecs((s) => s + 1), 1000);
+  };
+
+  const stopRecording = () => {
+    try {
+      recRef.current?.stop();
+    } catch {
+      /* already stopped */
+    }
+  };
+
+  const cancelRecording = () => {
+    recCancelRef.current = true;
+    try {
+      recRef.current?.stop();
+    } catch {
+      /* already stopped */
     }
   };
 
@@ -1555,8 +1715,15 @@ export default function ChatView() {
         </div>
       </aside>
 
-      {/* Conversation column */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      {/* Conversation column — files dropped anywhere on it become attachments */}
+      <div
+        data-dropzone="chat"
+        className="relative flex min-w-0 flex-1 flex-col"
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOverZone}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+      >
         {/* Header controls */}
         <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
           <Tooltip>
@@ -1603,7 +1770,11 @@ export default function ChatView() {
             <SelectContent>
               {personaOptions.map((p) => (
                 <SelectItem key={p.id} value={p.id} className="text-xs">
-                  <span className="mr-1.5">{p.emoji}</span>
+                  {p.avatarUrl ? (
+                    <img src={p.avatarUrl} alt="" className="mr-1.5 size-4 rounded-full object-cover" />
+                  ) : (
+                    <span className="mr-1.5">{p.emoji}</span>
+                  )}
                   {p.name}
                 </SelectItem>
               ))}
@@ -1795,13 +1966,13 @@ export default function ChatView() {
                   ) : (
                     <div key={m.id} className="flex gap-3">
                       <img
-                        src="/miraje-logo.png"
-                        alt="Miraje"
-                        className="mt-0.5 size-6 shrink-0 rounded-md border border-border bg-card"
+                        src={botAvatar}
+                        alt={botName}
+                        className={cn("mt-0.5 size-6 shrink-0 border border-border bg-card", botAvatarCls)}
                       />
                       <div className="min-w-0 max-w-[85%]">
                         <div className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-                          <span className="font-medium text-foreground/80">Miraje</span>
+                          <span className="font-medium text-foreground/80">{botName}</span>
                           <span>·</span>
                           <span>{modelShort(m.model) || "Core"}</span>
                           {showTimestamps && (
@@ -1841,9 +2012,9 @@ export default function ChatView() {
                 {(streaming || queued) && (
                   <div className="flex gap-3">
                     <img
-                      src="/miraje-logo.png"
-                      alt="Miraje"
-                      className="mt-0.5 size-6 shrink-0 rounded-md border border-border bg-card"
+                      src={botAvatar}
+                      alt={botName}
+                      className={cn("mt-0.5 size-6 shrink-0 border border-border bg-card", botAvatarCls)}
                     />
                     <div className="min-w-0 max-w-[85%]">
                       {queued && !streaming ? (
@@ -1997,11 +2168,27 @@ export default function ChatView() {
         <div className="border-t border-border">
           <div className="mx-auto w-full px-4 py-3" style={{ maxWidth: CHAT_WIDTHS[chatWidth] }}>
             <div className="rounded-2xl border border-border bg-card px-3 py-2 transition-shadow focus-within:ring-1 focus-within:ring-ring/40">
-              {(pending.length > 0 || uploading) && (
+              {(pending.length > 0 || uploading || recording) && (
                 <div className="mb-1.5 flex flex-wrap gap-1.5">
                   {uploading && (
                     <span className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted-foreground">
                       <Loader2 className="size-3.5 animate-spin" /> Uploading…
+                    </span>
+                  )}
+                  {recording && (
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+                      <span className="size-2 animate-pulse rounded-full bg-destructive" aria-hidden />
+                      <span className="tabular-nums">
+                        {Math.floor(recSecs / 60)}:{String(recSecs % 60).padStart(2, "0")}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={cancelRecording}
+                        aria-label="Discard recording"
+                        className="rounded p-0.5 transition-colors hover:bg-destructive/20"
+                      >
+                        <X className="size-3" />
+                      </button>
                     </span>
                   )}
                   {pending.map((a) => (
@@ -2011,6 +2198,10 @@ export default function ChatView() {
                     >
                       {a.kind === "image" ? (
                         <img src={`/api/attachments/${a.id}/file`} alt="" className="size-6 rounded object-cover" />
+                      ) : a.mime?.startsWith("video/") ? (
+                        <FileVideo className="size-3.5 shrink-0" />
+                      ) : a.mime?.startsWith("audio/") ? (
+                        <FileAudio className="size-3.5 shrink-0" />
                       ) : (
                         <FileText className="size-3.5 shrink-0" />
                       )}
@@ -2058,6 +2249,31 @@ export default function ChatView() {
                   >
                     <BookOpen className="size-4" />
                   </Button>
+                  {recording ? (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label="Stop recording and transcribe"
+                      title="Stop recording and transcribe"
+                      onClick={stopRecording}
+                      className="relative size-8 rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    >
+                      <span className="absolute inset-0 rounded-full bg-destructive/20 animate-pulse" aria-hidden />
+                      <Mic className="relative size-4" />
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label="Record a voice note"
+                      title="Record a voice note — transcribed to text"
+                      onClick={() => void startRecording()}
+                      disabled={transcribing || uploading}
+                      className="size-8 rounded-full text-muted-foreground hover:text-foreground"
+                    >
+                      {transcribing ? <Loader2 className="size-4 animate-spin" /> : <Mic className="size-4" />}
+                    </Button>
+                  )}
                   {streaming || queued ? (
                     <Button
                       size="icon"
@@ -2086,7 +2302,7 @@ export default function ChatView() {
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/*,.pdf,.doc,.docx,.txt,.md,.markdown,.csv,.tsv,.xlsx,.xls,.pptx,.odt,.ods,.json,.xml,.html,.htm,.log,.rtf,.py,.js,.ts,.sh,.yml,.yaml,.sql"
+              accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.md,.markdown,.csv,.tsv,.xlsx,.xls,.pptx,.odt,.ods,.json,.xml,.html,.htm,.log,.rtf,.py,.js,.ts,.sh,.yml,.yaml,.sql"
               className="hidden"
               onChange={onFilesPicked}
               tabIndex={-1}
@@ -2094,10 +2310,22 @@ export default function ChatView() {
             />
             <p className="mt-1.5 flex items-center justify-center gap-1 text-center text-[11px] text-muted-foreground">
               <MessageSquare className="size-3" />
-              Enter to send · Shift + Enter for a new line · Paperclip to attach files
+              Enter to send · Shift + Enter for a new line · drop files or use the paperclip · mic for voice
             </p>
           </div>
         </div>
+
+        {/* Drop zone overlay — visible while files hover the conversation */}
+        {dragOver && (
+          <div
+            className="pointer-events-none absolute inset-0 z-30 m-3 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-primary/60 bg-primary/10 backdrop-blur-[1px]"
+            aria-hidden
+          >
+            <Paperclip className="size-8 text-primary" />
+            <p className="text-sm font-medium text-primary">Drop files to attach</p>
+            <p className="text-xs text-muted-foreground">Images, videos, PDFs, documents — up to 8 files · 64 MB each</p>
+          </div>
+        )}
       </div>
 
       {/* Rename dialog */}

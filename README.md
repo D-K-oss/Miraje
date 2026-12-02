@@ -13,7 +13,7 @@
 ## Quick Start
 
 ```bash
-git clone https://github.com/Dark4331/Miraje.git
+git clone https://github.com/D-K-oss/Miraje.git
 cd Miraje
 docker compose up -d
 ```

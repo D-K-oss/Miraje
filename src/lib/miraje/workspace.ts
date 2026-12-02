@@ -36,6 +36,11 @@ export function galleryDir(): string {
   return path.join(dataDir(), "gallery");
 }
 
+/** Persona profile pictures land here. */
+export function avatarsDir(): string {
+  return path.join(dataDir(), "avatars");
+}
+
 /** On-demand tool binaries (e.g. the stable-diffusion.cpp image engine). */
 export function binDir(): string {
   return path.join(dataDir(), "bin");

@@ -59,7 +59,7 @@ const FETCH_UA =
 /** Honest identity for the anti-spoofing retry — Wikimedia & friends allow
     descriptive bot UAs but hard-block fake Chrome from server runtimes. */
 const BOT_UA =
-  "Mozilla/5.0 (compatible; MirajeAgent/2.0; self-hosted Miraje workspace; +https://github.com/Dark4331/Miraje)";
+  "Mozilla/5.0 (compatible; MirajeAgent/2.0; self-hosted Miraje workspace; +https://github.com/D-K-oss/Miraje)";
 
 const ANALYZE_TIMEOUT_MS = 45_000;
 const MAX_HTML_BYTES = 3 * 1024 * 1024; // only parse the first 3 MB of markup

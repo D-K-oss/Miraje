@@ -1,13 +1,20 @@
+import fsp from "node:fs/promises";
+import path from "node:path";
 import { db } from "@/lib/db";
+import { dataDir } from "./workspace";
 import { PERSONAS, type PersonaDef } from "./types";
 
 // Miraje — persona storage on top of the generic Setting table.
 // Built-in personas stay hardcoded in types.ts (PERSONAS); custom ones are
 // persisted as a JSON array under "personas.custom", the default persona id
-// for new chats under "persona.default".
+// for new chats under "persona.default". Profile pictures live on disk under
+// <data>/avatars and are tracked in a JSON map under "personas.avatars"
+// ({ personaId: { file, token } }) — the token makes the avatar URL change on
+// every re-upload so browsers can cache images immutably.
 
 const CUSTOM_KEY = "personas.custom";
 const DEFAULT_KEY = "persona.default";
+const AVATARS_KEY = "personas.avatars";
 
 const BUILTIN_IDS = new Set(PERSONAS.map((p) => p.id));
 const DEFAULT_EMOJI = "✧";
@@ -73,11 +80,103 @@ export async function getCustomPersonas(): Promise<PersonaDef[]> {
   }
 }
 
+/* ------------------------------ avatars ------------------------------ */
+
+export interface AvatarMeta {
+  file: string; // workspace-relative, e.g. "avatars/writer-a1b2c3d4.png"
+  token: string;
+}
+
+/** Defensive parse of the avatar map — never throws. */
+export async function getAvatarMap(): Promise<Record<string, AvatarMeta>> {
+  try {
+    const row = await db.setting.findUnique({ where: { key: AVATARS_KEY } });
+    if (!row?.value) return {};
+    const parsed = JSON.parse(row.value) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, AvatarMeta> = {};
+    for (const [id, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!id || !val || typeof val !== "object") continue;
+      const rec = val as Record<string, unknown>;
+      if (typeof rec.file !== "string") continue;
+      // only ever accept our own shape: avatars/<name>.<ext>, no traversal
+      if (!/^avatars\/[\w][\w.-]*$/.test(rec.file) || rec.file.includes("..")) continue;
+      if (typeof rec.token !== "string" || !rec.token.trim()) continue;
+      out[id] = { file: rec.file, token: rec.token };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function persistAvatarMap(map: Record<string, AvatarMeta>): Promise<void> {
+  const value = JSON.stringify(map);
+  await db.setting.upsert({
+    where: { key: AVATARS_KEY },
+    update: { value },
+    create: { key: AVATARS_KEY, value },
+  });
+}
+
+/** Avatar meta for one persona, or null. */
+export async function getPersonaAvatar(id: string): Promise<AvatarMeta | null> {
+  const map = await getAvatarMap();
+  return map[id] ?? null;
+}
+
+/** Absolute on-disk path for a stored avatar (safety-checked). */
+export function avatarAbsolutePath(meta: AvatarMeta): string {
+  return path.join(dataDir(), meta.file);
+}
+
+/** Save/replace a persona's avatar file record (the caller wrote the file). */
+export async function setPersonaAvatar(id: string, file: string, token: string): Promise<void> {
+  const map = await getAvatarMap();
+  const prev = map[id];
+  map[id] = { file, token };
+  await persistAvatarMap(map);
+  if (prev && prev.file !== file) {
+    try {
+      await fsp.unlink(path.join(dataDir(), prev.file));
+    } catch {
+      /* stale file — ignore */
+    }
+  }
+}
+
+/** Remove a persona's avatar (deletes the file). */
+export async function removePersonaAvatar(id: string): Promise<boolean> {
+  const map = await getAvatarMap();
+  const prev = map[id];
+  if (!prev) return false;
+  delete map[id];
+  await persistAvatarMap(map);
+  try {
+    await fsp.unlink(path.join(dataDir(), prev.file));
+  } catch {
+    /* already gone */
+  }
+  return true;
+}
+
 /** Built-ins first (builtin: true), then customs (builtin: false). */
 export async function getAllPersonas(): Promise<PersonaDef[]> {
   const builtins: PersonaDef[] = PERSONAS.map((p) => ({ ...p, builtin: true }));
   const customs = await getCustomPersonas();
-  return [...builtins, ...customs];
+  const all = [...builtins, ...customs];
+  try {
+    const map = await getAvatarMap();
+    if (Object.keys(map).length) {
+      for (const p of all) {
+        const meta = map[p.id];
+        if (meta) p.avatarUrl = `/api/personas/${p.id}/avatar?v=${meta.token}`;
+      }
+    }
+  } catch {
+    /* avatars are cosmetic — never fail the persona list */
+  }
+  return all;
 }
 
 /** Saved default persona if it still resolves, else "assistant". */
@@ -171,6 +270,13 @@ export async function deleteCustomPersona(id: string): Promise<void> {
   const next = customs.filter((p) => p.id !== id);
   if (next.length === customs.length) throw new PersonaError("Persona not found", 404);
   await persistCustoms(next);
+
+  // orphaned avatar cleanup — best effort
+  try {
+    await removePersonaAvatar(id);
+  } catch {
+    /* ignore */
+  }
 
   try {
     const saved = (await db.setting.findUnique({ where: { key: DEFAULT_KEY } }))?.value;

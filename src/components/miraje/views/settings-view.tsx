@@ -62,6 +62,8 @@ import {
   Plus,
   Users,
   Gauge,
+  ImageOff,
+  ImagePlus,
   ShieldCheck,
   KeyRound,
   Clock,
@@ -402,6 +404,11 @@ export function SettingsView() {
   const [personaSystem, setPersonaSystem] = useState("");
   const [personaBusy, setPersonaBusy] = useState(false);
 
+  // persona profile pictures (used as the assistant's avatar in chat)
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const avatarTargetRef = useRef<PersonaDef | null>(null);
+  const [avatarBusyId, setAvatarBusyId] = useState<string | null>(null);
+
   // ---- Software updates ----
   const [updater, setUpdater] = useState<UpdaterPayload | null>(null);
   const [checking, setChecking] = useState(false);
@@ -492,6 +499,50 @@ export function SettingsView() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not save the default persona");
       void fetchPersonas();
+    }
+  };
+
+  const openAvatarPicker = (p: PersonaDef) => {
+    avatarTargetRef.current = p;
+    avatarInputRef.current?.click();
+  };
+
+  const onAvatarPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const target = avatarTargetRef.current;
+    e.target.value = ""; // allow re-picking the same file
+    if (!file || !target) return;
+    if (!file.type.startsWith("image/")) {
+      toast.error("Choose an image file (PNG, JPG, WebP, GIF)");
+      return;
+    }
+    setAvatarBusyId(target.id);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch(`/api/personas/${target.id}/avatar`, { method: "POST", body: fd });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || !data?.ok) throw new Error(data?.error ?? `Upload failed (${res.status})`);
+      toast.success(`Picture set for “${target.name}” — it now shows on its chat replies`);
+      await fetchPersonas();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not set the picture");
+    } finally {
+      setAvatarBusyId(null);
+      avatarTargetRef.current = null;
+    }
+  };
+
+  const removePersonaAvatar = async (p: PersonaDef) => {
+    setAvatarBusyId(p.id);
+    try {
+      await apiSend(`api/personas/${p.id}/avatar`, "DELETE");
+      toast.success(`Picture removed from “${p.name}”`);
+      await fetchPersonas();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not remove the picture");
+    } finally {
+      setAvatarBusyId(null);
     }
   };
 
@@ -1516,7 +1567,21 @@ export function SettingsView() {
                       isDefault ? "border-emerald-500/40 bg-emerald-500/5" : "border-border"
                     )}
                   >
-                    <span className="shrink-0 text-sm" aria-hidden>{p.emoji}</span>
+                    <span
+                      className={cn(
+                        "flex shrink-0 items-center justify-center overflow-hidden",
+                        p.avatarUrl
+                          ? "size-8 rounded-full border border-border"
+                          : "size-8 rounded-lg border border-border bg-secondary/60"
+                      )}
+                      aria-hidden
+                    >
+                      {p.avatarUrl ? (
+                        <img src={p.avatarUrl} alt="" className="size-full object-cover" />
+                      ) : (
+                        <span className="text-sm">{p.emoji}</span>
+                      )}
+                    </span>
                     <span className="min-w-0 flex-1 truncate text-sm" title={p.name}>{p.name}</span>
                     {isDefault && (
                       <span className="flex shrink-0 items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
@@ -1529,28 +1594,58 @@ export function SettingsView() {
                     ) : (
                       <Badge className="shrink-0 border border-primary/30 bg-primary/15 text-[10px] text-primary">Custom</Badge>
                     )}
-                    {!p.builtin && (
-                      <span className="flex shrink-0 items-center gap-0.5">
+                    <span className="flex shrink-0 items-center gap-0.5">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        aria-label={`Set a profile picture for ${p.name}`}
+                        title="Profile picture (used in chat)"
+                        className="size-7 rounded-lg text-muted-foreground hover:text-foreground"
+                        onClick={() => openAvatarPicker(p)}
+                        disabled={avatarBusyId === p.id}
+                      >
+                        {avatarBusyId === p.id ? (
+                          <Loader2 className="size-3 animate-spin" />
+                        ) : (
+                          <ImagePlus className="size-3" />
+                        )}
+                      </Button>
+                      {p.avatarUrl && (
                         <Button
                           variant="ghost"
                           size="icon"
-                          aria-label={`Edit ${p.name}`}
-                          className="size-7 rounded-lg text-muted-foreground hover:text-foreground"
-                          onClick={() => openPersonaForm(p)}
-                        >
-                          <Pencil className="size-3" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          aria-label={`Delete ${p.name}`}
+                          aria-label={`Remove the picture from ${p.name}`}
+                          title="Remove picture"
                           className="size-7 rounded-lg text-muted-foreground hover:text-destructive"
-                          onClick={() => void deletePersona(p)}
+                          onClick={() => void removePersonaAvatar(p)}
+                          disabled={avatarBusyId === p.id}
                         >
-                          <Trash2 className="size-3" />
+                          <ImageOff className="size-3" />
                         </Button>
-                      </span>
-                    )}
+                      )}
+                      {!p.builtin && (
+                        <>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Edit ${p.name}`}
+                            className="size-7 rounded-lg text-muted-foreground hover:text-foreground"
+                            onClick={() => openPersonaForm(p)}
+                          >
+                            <Pencil className="size-3" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Delete ${p.name}`}
+                            className="size-7 rounded-lg text-muted-foreground hover:text-destructive"
+                            onClick={() => void deletePersona(p)}
+                          >
+                            <Trash2 className="size-3" />
+                          </Button>
+                        </>
+                      )}
+                    </span>
                   </div>
                 );
               })}
@@ -1637,7 +1732,17 @@ export function SettingsView() {
 
             <p className="text-xs text-muted-foreground">
               Custom personas are saved in your workspace and appear in the chat composer next to the built-ins.
+              Give any persona a profile picture — it is used as its avatar on chat replies.
             </p>
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              tabIndex={-1}
+              aria-hidden
+              onChange={(e) => void onAvatarPicked(e)}
+            />
           </CardContent>
         </Card>
 
@@ -1861,7 +1966,7 @@ export function SettingsView() {
                 </div>
 
                 <p className="text-xs text-muted-foreground">
-                  Last checked: {relativeTime(updater.check.checkedAt)} · source: github.com/Dark4331/Miraje
+                  Last checked: {relativeTime(updater.check.checkedAt)} · source: github.com/D-K-oss/Miraje
                 </p>
               </>
             )}
@@ -2229,7 +2334,7 @@ export function SettingsView() {
                     <AlertDialogDescription asChild>
                       <div className="text-sm space-y-2 text-muted-foreground">
                         <p>Miraje ships with a Dockerfile and docker-compose.yml:</p>
-                        <pre className="text-xs bg-secondary rounded-lg p-3 overflow-x-auto text-foreground">git clone https://github.com/Dark4331/Miraje.git
+                        <pre className="text-xs bg-secondary rounded-lg p-3 overflow-x-auto text-foreground">git clone https://github.com/D-K-oss/Miraje.git
 cd Miraje
 docker compose up -d</pre>
                         <p>Then open <span className="text-foreground">http://localhost:8000</span>. Data, skills and models persist in the mounted volumes.</p>

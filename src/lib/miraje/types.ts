@@ -673,6 +673,8 @@ export interface PersonaDef {
   emoji: string;
   system: string;
   builtin?: boolean;
+  /** Profile picture URL (/api/personas/<id>/avatar?v=…) — set when the user uploaded one. */
+  avatarUrl?: string;
 }
 
 /** GET /api/personas response shape. */

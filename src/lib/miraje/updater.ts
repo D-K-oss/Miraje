@@ -17,7 +17,7 @@ import { db } from "@/lib/db";
 /*          client polls GET /api/updater for job state.               */
 /* ------------------------------------------------------------------ */
 
-export const REPO_URL = process.env.MIRAJE_REPO_URL ?? "https://github.com/Dark4331/Miraje";
+export const REPO_URL = process.env.MIRAJE_REPO_URL ?? "https://github.com/D-K-oss/Miraje";
 
 const APP_ROOT = process.cwd();
 const BASELINE_KEY = "updater.baseline";
