@@ -255,6 +255,9 @@ model AgentRun {
   status              String      @default("running") // running | done | error | stopped
   anchorUserMessageId String      @default("") // the user message the run works on
   tail                String      @default("[]") // JSON [{role, content}] — in-loop messages
+  // JSON TaskStep[] — the run's live to-do list + executed-actions log,
+  // restored when an interrupted run is resumed ("Continue task").
+  steps               String      @default("[]")
   error               String      @default("")
   rounds              Int         @default(0)
   createdAt           DateTime    @default(now())

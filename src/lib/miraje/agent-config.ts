@@ -20,6 +20,13 @@ export const DEFAULT_EFFORT: EffortValue = "10";
 /** Absolute loop ceiling — protects even "infinite" mode from a true runaway. */
 export const HARD_ROUND_CAP = 500;
 
+/** Absolute WALL-CLOCK ceiling for one agent run (45 min). Even "infinite"
+ *  effort stops safely at this age: the loop forces a wrap-up answer so the
+ *  run finishes cleanly (resumable via "Continue task") instead of piling up
+ *  provider calls, browsers and memory inside a self-hosted container for
+ *  hours — the "container freezes after a few iterations" bug. */
+export const HARD_RUN_CEILING_MS = 45 * 60_000;
+
 export interface AgentEffort {
   value: EffortValue;
   /** null = infinite (bounded only by HARD_ROUND_CAP + user Stop). */
@@ -32,7 +39,7 @@ const LABELS: Record<EffortValue, string> = {
   "10": "Standard — up to 10 tool rounds",
   "25": "Thorough — up to 25 tool rounds",
   "60": "Relentless — up to 60 tool rounds",
-  infinite: "Infinite — works until the task is 100% done or you press Stop",
+  infinite: "Infinite — works until the task is done or you press Stop (45-min safety cap)",
 };
 
 export function normalizeEffort(value: unknown): EffortValue {

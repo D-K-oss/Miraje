@@ -260,6 +260,62 @@ export async function loadPlaywright(): Promise<ChromiumModule | null> {
   return null;
 }
 
+/* --------------------- global browser slot (cross-module) ------------------
+ * ONE Chromium at a time across the WHOLE app (screenshots + Cloudflare
+ * solves): every launch is a ~150-300 MB process tree, and a crashed browser
+ * orphans its children (re-parented to PID 1 — reaped only when the
+ * container runs an init). A shared semaphore keeps long agent runs from
+ * piling up browsers — the "container freezes after a few iterations" bug.
+ * Watchdogs around launch()/close() make a wedged Chromium fail fast instead
+ * of holding the slot (and the caller) hostage forever. */
+
+const gb = globalThis as typeof globalThis & { __mirajeBrowserLock?: Promise<unknown> };
+
+/** Wait for the single global browser slot. Returns a release fn — ALWAYS
+ *  call it (a missing release deadlocks every future launch). */
+export async function acquireBrowserSlot(): Promise<() => void> {
+  const prev = gb.__mirajeBrowserLock ?? Promise.resolve();
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  gb.__mirajeBrowserLock = gate;
+  await prev.catch(() => {});
+  return release;
+}
+
+/** Close a browser but never wait forever — a hung close (zombie renderer)
+ *  must not hold the browser slot / the solver lock hostage. */
+export async function closeBrowserWatchdog(browser: { close(): Promise<void> } | null): Promise<void> {
+  if (!browser) return;
+  try {
+    await Promise.race([
+      browser.close(),
+      new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+    ]);
+  } catch {
+    /* best effort — the process tree dies with the container or gets
+     * reaped by the init process */
+  }
+}
+
+/** Launch with a hard timeout — a wedged Chromium startup (resource
+ *  exhaustion, zombie pile-up) fails fast as null instead of hanging the
+ *  caller (and its lock) forever. Generic over the browser type so both the
+ *  Cloudflare solver and the screenshot module can use it. */
+export async function launchBrowserWatchdog<B>(
+  pw: { launch(opts: Record<string, unknown>): Promise<B> },
+  opts: Record<string, unknown>,
+  timeoutMs = 45_000
+): Promise<B | null> {
+  try {
+    return await Promise.race([
+      pw.launch(opts),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
 /* ------------------------------- Xvfb singleton --------------------------- */
 
 interface XvfbState {
@@ -599,10 +655,13 @@ async function browserSolve(url: string, opts: CfSolveOpts): Promise<CfSolveResu
   const budget = opts.timeoutMs ?? solveBudgetMs();
   const started = Date.now();
   const display = await ensureXvfb();
+  // Cross-module slot: ONE chromium at a time in the whole process
+  // (screenshots included) — long agent runs must not stack browsers.
+  const releaseSlot = await acquireBrowserSlot();
   let browser: BrowserLike | null = null;
   let clicks = 0;
   try {
-    browser = await pw.launch({
+    browser = await launchBrowserWatchdog(pw, {
       executablePath: exe,
       headless: !display, // headful under Xvfb passes far more challenges
       args: [
@@ -614,6 +673,14 @@ async function browserSolve(url: string, opts: CfSolveOpts): Promise<CfSolveResu
       ],
       ...(display ? { env: { ...process.env, DISPLAY: display } } : {}),
     });
+    if (!browser) {
+      return {
+        ok: false,
+        reason: "failed",
+        ms: Date.now() - started,
+        detail: "chromium failed to start (watchdog timeout) — too many browsers or the host is out of memory",
+      };
+    }
     const ctx = await browser.newContext({
       userAgent: ua,
       viewport: { width: 1366, height: 768 },
@@ -698,7 +765,8 @@ async function browserSolve(url: string, opts: CfSolveOpts): Promise<CfSolveResu
       detail: `browser solver error: ${err instanceof Error ? err.message : err}`,
     };
   } finally {
-    await browser?.close().catch(() => {});
+    await closeBrowserWatchdog(browser);
+    releaseSlot();
   }
 }
 

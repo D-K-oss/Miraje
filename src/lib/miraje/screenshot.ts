@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { ensureXvfb, findBrowserExecutable, loadPlaywright } from "./cloudflare";
+import { ensureXvfb, findBrowserExecutable, loadPlaywright, acquireBrowserSlot, closeBrowserWatchdog, launchBrowserWatchdog } from "./cloudflare";
 
 /* Minimal structural types (kept local — no playwright types dependency). */
 interface ShotPage {
@@ -47,14 +47,30 @@ const UA =
 /** Keep the newest captures on disk — screenshots are ephemeral decoration. */
 const KEEP_FILES = 40;
 const CACHE_TTL_MS = 30 * 60_000;
+/** Hard ceiling per capture (launch + navigate + shot + close) — a wedged
+ *  page or browser must never queue screenshots forever (container freeze). */
+const SHOT_HARD_TIMEOUT_MS = 50_000;
+/** Skip new captures when this many are already waiting — the queue must
+ *  stay bounded on fast agent loops (screenshots are decoration, not work). */
+const SHOT_MAX_PENDING = 6;
+/** Circuit breaker: after this many consecutive failed captures the whole
+ *  screenshot feature pauses for a cooldown — a broken browser environment
+ *  (no chromium, OOM host) must not relaunch a browser every round. */
+const SHOT_FAIL_STREAK = 4;
+const SHOT_COOLDOWN_MS = 10 * 60_000;
 
 const g = globalThis as typeof globalThis & {
-  __shots?: { cache: Map<string, { id: string; at: number }>; inflight: Map<string, Promise<string | null>>; lock: Promise<unknown> };
+  __shots?: {
+    cache: Map<string, { id: string; at: number }>;
+    inflight: Map<string, Promise<string | null>>;
+    failStreak: number;
+    cooldownUntil: number;
+  };
 };
 
 function state() {
   if (!g.__shots) {
-    g.__shots = { cache: new Map(), inflight: new Map(), lock: Promise.resolve() };
+    g.__shots = { cache: new Map(), inflight: new Map(), failStreak: 0, cooldownUntil: 0 };
     try {
       fs.mkdirSync(SHOT_DIR, { recursive: true });
     } catch {
@@ -66,20 +82,6 @@ function state() {
 
 function shotPath(id: string): string {
   return path.join(SHOT_DIR, `${id}.jpg`);
-}
-
-/** Serialize captures — one chromium rendering at a time keeps memory sane. */
-async function serialized<T>(fn: () => Promise<T>): Promise<T> {
-  const st = state();
-  const prev = st.lock;
-  let release: () => void = () => {};
-  st.lock = new Promise<void>((r) => (release = r));
-  await prev.catch(() => {});
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
 }
 
 function pruneOld(): void {
@@ -101,6 +103,10 @@ export async function captureScreenshot(url: string): Promise<string | null> {
   const key = url.split("#")[0];
   const st = state();
 
+  // Circuit breaker open — a broken browser environment pauses captures for
+  // the cooldown (an agent round must never relaunch a dead chromium).
+  if (st.cooldownUntil > Date.now()) return null;
+
   // Cache hit (fresh) — same page within the TTL.
   const hit = st.cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
@@ -111,20 +117,29 @@ export async function captureScreenshot(url: string): Promise<string | null> {
     }
   }
 
+  // Queue depth cap — the capture queue must stay bounded (decoration must
+  // never outpace the agent loop it decorates).
+  if (st.inflight.size >= SHOT_MAX_PENDING) return null;
+
   // In-flight dedupe — one capture per URL even across concurrent rounds.
   const running = st.inflight.get(key);
   if (running) return running;
 
-  const job = serialized<string | null>(async () => {
+  const job = (async (): Promise<string | null> => {
     const id = createHash("sha1").update(key).digest("hex").slice(0, 24);
-    try {
+    // Cross-module browser slot: ONE chromium in the whole process
+    // (Cloudflare solves included) + a hard timeout so a wedged capture can
+    // never block the agent loop forever.
+    const releaseSlot = await acquireBrowserSlot();
+    let ok = false;
+    const capture = async (): Promise<string | null> => {
       const pw = (await loadPlaywright()) as ShotModule | null;
       const exe = findBrowserExecutable();
       if (!pw || !exe) return null;
       const display = await ensureXvfb();
       let browser: ShotBrowser | null = null;
       try {
-        browser = await pw.launch({
+        browser = await launchBrowserWatchdog(pw, {
           executablePath: exe,
           headless: !display,
           args: [
@@ -137,6 +152,7 @@ export async function captureScreenshot(url: string): Promise<string | null> {
           ],
           ...(display ? { env: { ...process.env, DISPLAY: display } } : {}),
         });
+        if (!browser) return null;
         const ctx = await browser.newContext({
           userAgent: UA,
           viewport: { width: 1280, height: 800 },
@@ -158,12 +174,34 @@ export async function captureScreenshot(url: string): Promise<string | null> {
         pruneOld();
         return `/api/chat/screenshot?id=${id}`;
       } finally {
-        await browser?.close().catch(() => {});
+        await closeBrowserWatchdog(browser);
       }
+    };
+    const capturePromise = capture();
+    try {
+      const result = await Promise.race([
+        capturePromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), SHOT_HARD_TIMEOUT_MS)),
+      ]);
+      ok = typeof result === "string";
+      return result;
     } catch {
       return null; // never fail a task over a screenshot
+    } finally {
+      // Hold the slot until the browser is REALLY gone (every step inside
+      // capture is timeout-bounded, and the close is watchdogged) — releasing
+      // early would let a still-alive browser overlap the next launch.
+      await capturePromise.catch(() => {});
+      releaseSlot();
+      st.inflight.delete(key);
+      // Circuit breaker bookkeeping — consecutive failures pause the feature.
+      st.failStreak = ok ? 0 : st.failStreak + 1;
+      if (st.failStreak >= SHOT_FAIL_STREAK) {
+        st.failStreak = 0;
+        st.cooldownUntil = Date.now() + SHOT_COOLDOWN_MS;
+      }
     }
-  }).finally(() => st.inflight.delete(key));
+  })();
 
   st.inflight.set(key, job);
   return job;

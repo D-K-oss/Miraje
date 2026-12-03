@@ -23,7 +23,12 @@ function sseChunk(content?: string, reasoning?: string): string {
 
 const TOOL_ROUND_REPLY =
   "Let me search the web for that right away.\n\n```tool\n" +
-  JSON.stringify({ name: "web_search", args: { query: "today's top AI news" } }) +
+  JSON.stringify({
+    name: "web_search",
+    args: { query: "today's top AI news" },
+    // exercises the live task-plan panel (the to-do list of steps)
+    plan: ["Search the web for AI news", "Summarize the top headlines"],
+  }) +
   "\n```";
 
 const FINAL_ANSWER =

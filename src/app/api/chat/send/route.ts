@@ -23,12 +23,13 @@ import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteT
 import { setGithubChatContext } from "@/lib/miraje/github";
 import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
-import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, HARD_ROUND_CAP } from "@/lib/miraje/agent-config";
+import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
 import { KNOWN_FILE_EXT_RE } from "@/lib/miraje/download";
 import { buildActivityCards, extractLiveCodeDraft, liveCodeCard, WEB_PAGE_TOOLS } from "@/lib/miraje/activity";
 import { captureScreenshot } from "@/lib/miraje/screenshot";
-import type { ActivityCard } from "@/lib/miraje/types";
+import type { ActivityCard, TaskStep } from "@/lib/miraje/types";
+import { parseSteps } from "@/lib/miraje/types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -139,6 +140,36 @@ const GH_PR_PROOF_TOOLS = new Set([
   "github_ci_logs",
 ]);
 
+/** github_* READ-ONLY calls — counted against the reading budget below. */
+const GH_READ_TOOLS = new Set([
+  "github_list_repos",
+  "github_list_files",
+  "github_read_file",
+  "github_search_code",
+  "github_list_commits",
+  "github_get_commit",
+  "github_compare",
+  "github_list_prs",
+  "github_pr_diff",
+  "github_pr_checks",
+  "github_ci_logs",
+  "github_verify_pr",
+  "github_guide",
+  "github_list_issues",
+  "github_repo_info",
+]);
+/** How many successful github reads a WRITE task may spend before the loop
+ *  force-steers the model from reading to WRITING (the "reads forever, never
+ *  commits" failure). Generous: a legit change needs ≤ 5 reads. */
+const GH_READ_BUDGET = 6;
+
+/** Grace after the SSE client disappears before the run is aborted: brief
+ *  network blips must not kill a task, but a run nobody is watching must not
+ *  keep launching provider calls and browsers for hours (zombie loops were
+ *  the #1 container-freeze path — `push` silently swallowed the gone client
+ *  and the loop ran to the 500-round cap). */
+const CLIENT_GONE_GRACE_MS = 120_000;
+
 function looksLikeGiveUp(reply: string, userTask: string): boolean {
   if (!reply || reply.length > 4000) return false; // real answers are rarely a short refusal
   return GIVE_UP_RE.test(reply) && ACTION_TASK_RE.test(userTask);
@@ -201,6 +232,8 @@ export interface AgentTrace {
   /** live activity cards — pages read (with screenshots), code written,
    *  GitHub operations — the visible "what the agent is doing" trail. */
   activities?: ActivityCard[];
+  /** live task plan — the model's to-do list + the executed-actions log. */
+  steps?: TaskStep[];
 }
 
 const TRACE_PHASE_CAP = 240;
@@ -269,11 +302,30 @@ export async function POST(req: NextRequest) {
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      /* ---- client-gone watchdog ----------------------------------------
+       * The old `push` swallowed enqueue failures silently ("client gone"),
+       * so an agent run whose tab was closed kept looping — up to 500 rounds
+       * of provider calls + browser launches nobody watched. Now the moment
+       * the connection is really gone (grace period for blips), the loop
+       * aborts cleanly and saves the transcript for "Continue task". */
+      let clientGoneAt = 0;
+      try {
+        // Next.js fires this when the browser disconnects mid-request.
+        req.signal?.addEventListener(
+          "abort",
+          () => {
+            if (!clientGoneAt) clientGoneAt = Date.now();
+          },
+          { once: true }
+        );
+      } catch {
+        /* signal unavailable in this runtime — enqueue failures still catch it */
+      }
       const push = (event: string, data: unknown) => {
         try {
           controller.enqueue(sse(event, data));
         } catch {
-          /* client gone */
+          if (!clientGoneAt) clientGoneAt = Date.now(); /* client gone */
         }
       };
 
@@ -330,6 +382,74 @@ export async function POST(req: NextRequest) {
         push("activity", { card });
       };
       const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+      // ---- live task plan (to-do list + action log) ----
+      // "todo" steps come from the model (the optional "plan" array attached
+      // to tool calls); "log" steps are the executed actions. Both ride the
+      // SSE stream as full-replace `steps` events, persist with the trace and
+      // on the AgentRun row — the "what it did / what it'll do next" panel.
+      const taskSteps: TaskStep[] = [];
+      const emitSteps = () => push("steps", { steps: taskSteps.slice(0, 120) });
+      const stepKey = (label: string) => label.trim().toLowerCase().replace(/[.!\s]+$/g, "");
+      /** Merge a fresh "plan" array from a tool call into the to-do list:
+       *  steps that vanished from the plan are completed; new ones are added;
+       *  the first pending one is the active step. */
+      const setPlan = (plan: string[]) => {
+        const fresh = plan.map((s) => s.trim()).filter(Boolean).slice(0, 10);
+        if (!fresh.length) return;
+        const freshKeys = new Set(fresh.map(stepKey));
+        for (const t of taskSteps) {
+          if (t.kind !== "todo" || t.status === "done") continue;
+          if (!freshKeys.has(stepKey(t.label))) {
+            t.status = "done"; // dropped from the plan — the model finished it
+            t.at = Date.now();
+          }
+        }
+        fresh.forEach((label, i) => {
+          const key = stepKey(label);
+          const existing = taskSteps.find(
+            (t) => t.kind === "todo" && stepKey(t.label) === key
+          );
+          if (existing) {
+            if (i === 0) existing.status = "active";
+          } else {
+            taskSteps.push({
+              kind: "todo",
+              id: `todo-${taskSteps.length}`,
+              label,
+              status: i === 0 ? "active" : "pending",
+              at: Date.now(),
+            });
+          }
+        });
+        // Exactly one active step: the first not-done one.
+        const open = taskSteps.filter((t) => t.kind === "todo" && t.status !== "done");
+        if (open.length) {
+          open[0].status = "active";
+          for (const s of open.slice(1)) s.status = "pending";
+        }
+        emitSteps();
+      };
+      /** Append an executed action to the activity log (bounded). */
+      const logStep = (label: string, ok: boolean, detail: string) => {
+        taskSteps.push({
+          kind: "log",
+          id: `log-${taskSteps.length}`,
+          label,
+          status: ok ? "done" : "error",
+          detail: detail.slice(0, 160),
+          at: Date.now(),
+        });
+        // Bound the log: keep the newest 100 entries, always keep all todos.
+        const logs = taskSteps.filter((t) => t.kind === "log");
+        if (logs.length > 100) {
+          const drop = new Set(logs.slice(0, logs.length - 100));
+          for (let i = taskSteps.length - 1; i >= 0; i--) {
+            if (drop.has(taskSteps[i]!)) taskSteps.splice(i, 1);
+          }
+        }
+        emitSteps();
+      };
 
       const attachmentNames = attRows.map((a) => a.name).join(", ");
       const finalUserContent =
@@ -652,6 +772,7 @@ ${capped}`
         let giveUpRetries = 0; // capitulation corrections injected
         let actNudges = 0; // "stop planning, ACT" corrections injected
         let rescueAttempted = false; // server-side auto-rescue (URL in user msg)
+        let clientAbandoned = false; // the SSE client vanished mid-run
 
         /* ---------- GitHub verification state (the "did it actually
          * happen?" gates) ---------- */
@@ -663,6 +784,9 @@ ${capped}`
         let ghLastRepo = ""; // repo arg of the most recent github_* call
         let verifyGates = 0; // verification corrections injected (shared cap)
         let ghFailures = 0; // failed github_* calls (error-aware nudges)
+        let ghReadCalls = 0; // successful github READ calls (reading budget)
+        let ghReadNudges = 0; // "stop reading, WRITE" corrections injected
+        let ceilingAnnounced = false; // wall-clock budget exhausted (wrap-up)
         const ghRepoOf = (args: Record<string, unknown>): string => {
           const raw =
             (typeof args.repo === "string" && args.repo) ||
@@ -765,6 +889,16 @@ ${capped}`
                 /* corrupt tail — fall back to a fresh continue */
               }
             }
+            // The interrupted run's to-do list / action log survives the
+            // resume — the panel continues where it left off.
+            try {
+              for (const s of parseSteps((prev as { steps?: string } | null)?.steps)) {
+                taskSteps.push(s);
+              }
+              if (taskSteps.length) emitSteps();
+            } catch {
+              /* steps are decoration — never fail the continue */
+            }
           }
           const run = await db.agentRun.create({
             data: { sessionId, status: "running", anchorUserMessageId, rounds: 0 },
@@ -799,7 +933,7 @@ ${capped}`
           void db.agentRun
             .update({
               where: { id: agentRunId },
-              data: { status, error: error.slice(0, 500), tail: JSON.stringify(tail.slice(cut)), rounds: roundsUsed },
+              data: { status, error: error.slice(0, 500), tail: JSON.stringify(tail.slice(cut)), rounds: roundsUsed, steps: JSON.stringify(taskSteps.slice(0, 120)) },
             })
             .catch(() => {});
           if (status === "done") {
@@ -1029,6 +1163,32 @@ ${capped}`
             stoppedByUser = true;
             break;
           }
+          // FAIL-SAFE — zombie-run guard: the SSE client is gone (tab closed,
+          // connection dropped) for longer than the grace period → abort the
+          // run cleanly. The transcript is saved (status "stopped"), so
+          // "Continue task" resumes it with full knowledge. Without this, a
+          // run nobody watches keeps looping (provider calls + browsers) until
+          // the 500-round cap — the reported container freeze.
+          if (clientGoneAt && Date.now() - clientGoneAt > CLIENT_GONE_GRACE_MS) {
+            stopController.abort();
+            stoppedByUser = true;
+            clientAbandoned = true;
+            break;
+          }
+          // FAIL-SAFE — wall-clock ceiling: even "infinite" effort must not
+          // run for hours inside a self-hosted container. At the ceiling the
+          // model gets ONE wrap-up instruction; a tool call after it hits the
+          // round-limit path below and forces the final answer.
+          if (!ceilingAnnounced && Date.now() - runStartedAt > HARD_RUN_CEILING_MS) {
+            ceilingAnnounced = true;
+            llmMessages.push({
+              role: "user",
+              content:
+                `[TIME BUDGET] This run has reached its maximum wall-clock time (45 min). ` +
+                `Stop calling tools NOW and write your final answer: report exactly what was COMPLETED (with concrete links/IDs — PR #, commit SHA) and clearly list what remains unfinished. No tool block.`,
+            });
+            pushStatus({ phase: "thinking", detail: "run time budget reached — wrapping up" });
+          }
           // Persist the transcript of everything done so far (crash-safety:
           // an interrupted run can be resumed with full knowledge).
           saveRunTail();
@@ -1117,13 +1277,17 @@ ${capped}`
 
           // Round budget exhausted but the model still wants tools → force a
           // wrap-up answer instead of silently dropping the tool call.
-          if (calls.length && toolsEnabled && roundsUsed >= roundLimit) {
+          // (Also fires when the wall-clock ceiling was announced.)
+          if (calls.length && toolsEnabled && (roundsUsed >= roundLimit || ceilingAnnounced)) {
             llmMessages.push({ role: "assistant", content: reply });
             llmMessages.push({
               role: "user",
               content:
-                `You have reached the tool-round limit (${roundLimit}) for this task. Stop calling tools and write your final answer now: ` +
-                `report what was completed, and clearly list anything that remains unfinished. No tool blocks.`,
+                ceilingAnnounced && roundsUsed < roundLimit
+                  ? `The run's TIME BUDGET is exhausted. Stop calling tools and write your final answer now: ` +
+                    `report what was completed, and clearly list anything that remains unfinished. No tool blocks.`
+                  : `You have reached the tool-round limit (${roundLimit}) for this task. Stop calling tools and write your final answer now: ` +
+                    `report what was completed, and clearly list anything that remains unfinished. No tool blocks.`,
             });
             pushStatus({ phase: "thinking", detail: "wrapping up" });
             const wrap = await streamRound();
@@ -1231,6 +1395,11 @@ ${capped}`
                   roundsUsed++;
                   usedTools = roundsUsed;
                   consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
+                  try {
+                    logStep(`${toolName} (auto-rescue)`, outcome.ok, outcome.summary);
+                  } catch {
+                    /* log is decoration */
+                  }
                   noteToolEnd("auto", outcome.ok, outcome.summary);
                   push("tool_result", { id: "auto", ok: outcome.ok, summary: outcome.summary, source: toolName });
                   llmMessages.push({
@@ -1294,6 +1463,12 @@ ${capped}`
                 roundsUsed++;
                 usedTools = roundsUsed;
                 consecutiveFailures = draftOutcome.ok ? 0 : consecutiveFailures + 1;
+                try {
+                  logStep(`${draft.name} (from plan)`, draftOutcome.ok, draftOutcome.summary);
+                  if (draft.plan?.length) setPlan(draft.plan);
+                } catch {
+                  /* log is decoration */
+                }
                 noteToolEnd(`draft${actNudges}`, draftOutcome.ok, draftOutcome.summary);
                 push("tool_result", { id: `draft${actNudges}`, ok: draftOutcome.ok, summary: draftOutcome.summary, source: draft.name });
                 llmMessages.push({ role: "assistant", content: reply });
@@ -1420,6 +1595,14 @@ ${capped}`
 
           const call: ToolCall = calls[0];
 
+          // The model's declared plan ("plan": [...]) refreshes the live
+          // to-do list panel — what it'll do next, updated every round.
+          try {
+            if (call.plan?.length) setPlan(call.plan);
+          } catch {
+            /* plan merge is decoration — never fail the round */
+          }
+
           // ALT-FORMAT bubble cleanup: a ```json tool draft (gpt-oss style) was
           // streamed to the user's screen before it was recognized as a tool
           // call — strip the raw JSON now so only the narration stays visible.
@@ -1488,6 +1671,12 @@ ${capped}`
           roundsUsed++;
           usedTools = roundsUsed;
           consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
+          // The executed action lands in the task log (what it DID).
+          try {
+            logStep(call.name, outcome.ok, outcome.summary);
+          } catch {
+            /* log is decoration */
+          }
           // GitHub verification bookkeeping: which writes happened, on which repo.
           const callNameNorm = call.name.toLowerCase().replace(/[\s-]+/g, "_");
           if (callNameNorm.startsWith("github_") || call.name.startsWith("github_")) {
@@ -1495,6 +1684,7 @@ ${capped}`
             const repoArg = ghRepoOf(call.args);
             if (repoArg) ghLastRepo = repoArg;
             if (outcome.ok) {
+              if (GH_READ_TOOLS.has(callNameNorm) || GH_READ_TOOLS.has(call.name)) ghReadCalls++;
               if (GH_WRITE_TOOLS.has(callNameNorm) || GH_WRITE_TOOLS.has(call.name)) ghWriteOk = true;
               if (GH_PR_PROOF_TOOLS.has(callNameNorm) || GH_PR_PROOF_TOOLS.has(call.name)) ghPrProof = true;
             } else {
@@ -1532,12 +1722,53 @@ ${capped}`
               `TOOL RESULT for ${call.name} (ok=${outcome.ok}):\n${outcome.payload.slice(0, 9000)}\n\n` +
               `Continue. If you now have everything needed, write your final answer in Markdown — no tool block unless another call is truly necessary. ` +
               `If the result is an error, fix the cause and retry rather than giving up (rounds used: ${roundsUsed}/${effort.value === "infinite" ? "∞" : roundLimit}).` +
-              (consecutiveFailures >= 2 ? `\n\n${ghFailures >= 2 ? GH_STUCK_NUDGE : STUCK_NUDGE}` : ""),
+              (consecutiveFailures >= 2 ? `\n\n${ghFailures >= 2 ? GH_STUCK_NUDGE : STUCK_NUDGE}` : "") +
+              // READING BUDGET — the "reads forever, never commits" course
+              // correction: a GitHub WRITE task that spent its read budget with
+              // zero writes is steered to github_commit_files NOW.
+              (() => {
+                if (
+                  !toolsEnabled ||
+                  !ghWriteTask ||
+                  ghWriteOk ||
+                  ghReadCalls < GH_READ_BUDGET ||
+                  ghReadNudges >= 2 ||
+                  ceilingAnnounced
+                ) {
+                  return "";
+                }
+                ghReadNudges++;
+                pushStatus({ phase: "thinking", detail: "reading budget spent — forcing the write phase" });
+                return (
+                  `\n\nCOURSE CORRECTION: you have made ${ghReadCalls} GitHub READ calls and ZERO writes — this task requires REAL changes (commit / PR), and reading more will not make them. ` +
+                  `STOP reading NOW. Your next call MUST be github_commit_files with the FULL new file contents:\n` +
+                  "```tool\n" +
+                  `{"name":"github_commit_files","args":{"repo":"${ghLastRepo || "owner/name"}","files":[{"path":"src/file.ts","content":"…full new content…"}],"message":"fix: what changed","pr_title":"Short title","pr_body":"What and why"}}` +
+                  "\n```\n" +
+                  `ONE call = branch + commits + verified PR. You already have enough context from the reads above — write the complete new version of the file(s) now.`
+                );
+              })(),
           });
           pushStatus({ phase: "thinking", detail: `step ${roundsUsed + 1}` });
         }
 
         if (isChatStopRequested(sessionId)) stoppedByUser = true;
+
+        // FAIL-SAFE — the client vanished mid-run (tab closed / connection
+        // dropped): the task is NOT lost — the AgentRun row keeps the full
+        // transcript + to-do list (status "stopped") and "Continue task"
+        // resumes it. Do NOT persist a placeholder answer nobody will read
+        // (and skip the learning pass — the exchange never completed).
+        if (clientAbandoned) {
+          finishRun("stopped", "client disconnected");
+          clearChatStop(sessionId);
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+          return;
+        }
         if (stoppedByUser && !finalAnswer.trim()) {
           finalAnswer = clientBubble.trim() || "*(Stopped by user before completion.)*";
         } else if (stoppedByUser && finalAnswer.trim() && !clientBubble.trim()) {
@@ -1553,6 +1784,18 @@ ${capped}`
         // interrupted ones keep status error/stopped WITH the transcript so
         // "Continue task" can resume with full knowledge of what was done.
         finishRun(stoppedByUser ? "stopped" : "done");
+
+        // A finished run has no "active" step anymore — downgrade leftovers to
+        // pending so the panel honestly shows what remains undone (the spinner
+        // would suggest work that is no longer running).
+        let stepsTouched = false;
+        for (const s of taskSteps) {
+          if (s.kind === "todo" && s.status === "active") {
+            s.status = "pending";
+            stepsTouched = true;
+          }
+        }
+        if (stepsTouched) emitSteps();
 
         // The full process trace rides WITH the persisted answer, so the
         // thinking box / tool steps / search phases survive chat switches,
@@ -1570,6 +1813,7 @@ ${capped}`
           reasoning: reasoningAccum.slice(0, TRACE_REASONING_CAP),
           skills: skillMatches.length ? skillMatches : undefined,
           activities: persistedActivities.length ? persistedActivities : undefined,
+          steps: taskSteps.length ? taskSteps.slice(0, 120) : undefined,
         };
         const traceJson = JSON.stringify(trace);
 

@@ -19,7 +19,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import { apiGet } from "./api";
-import type { ActivityCard, ChatMessage, SourceRef } from "./types";
+import type { ActivityCard, ChatMessage, SourceRef, TaskStep } from "./types";
 
 export interface ToolActivity {
   id: string;
@@ -56,6 +56,9 @@ export interface ChatLiveState {
   /** live activity cards — pages read (with screenshots), code being written
    *  (live coding view), GitHub operations — upserted by id. */
   activity: ActivityCard[];
+  /** live task plan — the model's to-do list + the log of executed actions
+   *  (the "what it did / what it'll do next" panel). Full-replace updates. */
+  steps: TaskStep[];
   error: string | null;
   startedAt: number;
   finishedAt: number | null;
@@ -157,6 +160,7 @@ function emptyLive(sessionId: string, sessionTitle = "Chat"): ChatLiveState {
     sources: [],
     tools: [],
     activity: [],
+    steps: [],
     error: null,
     startedAt: Date.now(),
     finishedAt: null,
@@ -299,6 +303,18 @@ function applyStreamEvent(sessionId: string, block: string): void {
         const next = i >= 0 ? cur.activity.map((c) => (c.id === card.id ? card : c)) : [...cur.activity, card];
         return { activity: next.slice(-40) };
       });
+    }
+  } else if (event === "steps") {
+    // Live task plan — full-replace semantics (the server always sends the
+    // whole list: model-declared todos + the executed-actions log).
+    if (Array.isArray(obj.steps)) {
+      const steps = (obj.steps as unknown[]).filter(
+        (s): s is TaskStep =>
+          Boolean(s) &&
+          typeof (s as TaskStep).label === "string" &&
+          typeof (s as TaskStep).kind === "string"
+      );
+      patchLive(sessionId, { steps });
     }
   } else if (event === "delta") {
     if (typeof obj.text === "string") {

@@ -22,7 +22,9 @@ import {
   BookOpen,
   Brain,
   Check,
+  CheckCircle2,
   ChevronDown,
+  Circle,
   CircleDot,
   Clock,
   Cloud,
@@ -43,6 +45,7 @@ import {
   GitPullRequest,
   Globe,
   Info,
+  ListTodo,
   Loader2,
   MessageSquare,
   Mic,
@@ -84,6 +87,7 @@ import {
   type PersonasResponse,
   type PromptItem,
   type SourceRef,
+  type TaskStep,
   type WebActivityCard,
 } from "@/lib/miraje/types";
 
@@ -456,6 +460,119 @@ export function ActivityCards({ cards, live }: { cards: ActivityCard[]; live?: b
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Task plan panel — the to-do list of steps: what the agent DID       */
+/* (action log, timestamped) and what it WILL DO NEXT (the model's     */
+/* declared plan, checked off as it progresses). Shown live while the  */
+/* run streams, and persisted in the Process panel after.             */
+/* ------------------------------------------------------------------ */
+
+function stepTime(at: number): string {
+  if (!at) return "";
+  try {
+    return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+export function TaskStepsPanel({ steps, live }: { steps: TaskStep[]; live?: boolean }) {
+  const todos = steps.filter((s) => s.kind === "todo");
+  const logs = steps.filter((s) => s.kind === "log");
+  const [logOpen, setLogOpen] = useState(false);
+  if (!todos.length && !logs.length) return null;
+
+  const doneCount = todos.filter((t) => t.status === "done").length;
+  const pct = todos.length ? Math.round((doneCount / todos.length) * 100) : 0;
+  const activeStep = todos.find((t) => t.status === "active");
+
+  return (
+    <div
+      className="mt-2 overflow-hidden rounded-xl border border-border/70 bg-card"
+      aria-label={live ? "Live task plan" : "Task plan"}
+    >
+      {/* header: title + progress */}
+      <div className="flex items-center gap-2 px-3 py-2">
+        <ListTodo className="size-3.5 shrink-0 text-primary" />
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+          Task plan
+        </span>
+        {todos.length > 0 && (
+          <span className="text-[11px] tabular-nums text-muted-foreground">
+            {doneCount}/{todos.length} done
+          </span>
+        )}
+        {live && activeStep && (
+          <span className="max-w-[240px] truncate text-[11px] text-foreground/70">— {activeStep.label}</span>
+        )}
+        {logs.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setLogOpen((v) => !v)}
+            aria-expanded={logOpen}
+            className="ml-auto flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+          >
+            Activity log ({logs.length})
+            <ChevronDown className={cn("size-3 transition-transform", logOpen && "rotate-180")} />
+          </button>
+        )}
+      </div>
+
+      {/* to-do list */}
+      {todos.length > 0 && (
+        <ul className="space-y-1 px-3 pb-2" aria-label="Steps">
+          {todos.map((t) => (
+            <li key={t.id} className="flex items-start gap-2 text-[12px] leading-5">
+              {t.status === "done" ? (
+                <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-primary" />
+              ) : t.status === "active" ? (
+                <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-primary" />
+              ) : (
+                <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/50" />
+              )}
+              <span
+                className={cn(
+                  "min-w-0 flex-1",
+                  t.status === "done" && "text-muted-foreground/70 line-through",
+                  t.status === "active" && "font-medium text-foreground",
+                  t.status === "pending" && "text-muted-foreground"
+                )}
+              >
+                {t.label}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {/* thin progress bar */}
+      {todos.length > 1 && (
+        <div className="h-0.5 w-full bg-secondary" aria-hidden>
+          <div className="h-full bg-primary transition-all duration-500" style={{ width: `${pct}%` }} />
+        </div>
+      )}
+
+      {/* activity log — what actually ran, newest first */}
+      {logOpen && logs.length > 0 && (
+        <ul className="max-h-44 space-y-1 overflow-y-auto border-t border-border/60 bg-secondary/20 px-3 py-2">
+          {[...logs].reverse().map((l) => (
+            <li key={l.id} className="flex items-start gap-2 text-[11px] leading-4">
+              {l.status === "error" ? (
+                <X className="mt-0.5 size-3 shrink-0 text-destructive" />
+              ) : (
+                <Check className="mt-0.5 size-3 shrink-0 text-primary" />
+              )}
+              <span className="shrink-0 font-mono text-foreground/80">{l.label}</span>
+              {l.detail && <span className="min-w-0 flex-1 truncate text-muted-foreground">{l.detail}</span>}
+              {stepTime(l.at) && <span className="shrink-0 tabular-nums text-muted-foreground/60">{stepTime(l.at)}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 interface SessionRow extends ChatSessionMeta {
   _count?: { messages: number };
 }
@@ -548,6 +665,8 @@ function ProcessTrace({ trace, defaultOpen = false }: { trace: AgentTrace; defau
       </button>
       {open && (
         <div className="max-h-72 space-y-2.5 overflow-y-auto border-t border-border/60 px-3 py-2.5">
+          {/* the run's to-do list + action log (what it did / would do next) */}
+          {trace.steps?.length ? <TaskStepsPanel steps={trace.steps} /> : null}
           {/* skills Miraje auto-selected for this task (the "which skill and
               tool should be used" visibility the user asked for) */}
           {skills.length > 0 && (
@@ -1142,6 +1261,7 @@ export default function ChatView() {
   const errorText = live?.error ?? null;
   const toolActivity = live?.tools ?? [];
   const liveActivity = live?.activity ?? [];
+  const liveSteps = live?.steps ?? [];
 
   const [thinkOpen, setThinkOpen] = useState(false);
   const [engineMode, setEngineMode] = useState<AiEngineInfo["provider"]["mode"]>("openai");
@@ -2299,6 +2419,8 @@ export default function ChatView() {
                               )}
                             </p>
                           )}
+                      {/* live to-do list — what it did / what it'll do next */}
+                      {liveSteps.length > 0 && <TaskStepsPanel steps={liveSteps} live />}
                       {reasoningText && (
                         <div className="mt-2 overflow-hidden rounded-lg border border-border/70 bg-secondary/30">
                           <button

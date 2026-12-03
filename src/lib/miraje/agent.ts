@@ -23,6 +23,9 @@ export interface ToolCall {
   name: string;
   args: Record<string, unknown>;
   raw: string;
+  /** optional "to-do" the model attaches to a tool call — the remaining
+   *  steps of the task, rendered as the live task-plan panel in the chat. */
+  plan?: string[];
 }
 
 export interface ToolOutcome {
@@ -51,6 +54,8 @@ Rules:
 - Emit AT MOST ONE tool block per reply, as the LAST thing in your reply. After the block, write nothing else and stop.
 - Keep the JSON COMPACT and emit it COMPLETE in one go — never split a tool call across turns; short string args; repo names as "owner/name".
 - BUDGET: keep every reply SHORT. Plan in at most 2 brief sentences (or none), then immediately emit the tool call. Never write draft tool JSON in prose, never narrate a multi-step plan before acting — execute the steps one at a time through tool calls. A plan is NOT an answer; the tool call IS.
+- To keep the user's live to-do list current, attach a top-level "plan" array of the REMAINING steps (short imperative phrases, ≤ 8 items) to EVERY tool call, and update it every call — drop completed steps, add newly discovered ones. The first entry is the step this very call performs. Example:
+  {"name": "github_read_file", "args": {"repo": "owner/name", "path": "src/app.ts"}, "plan": ["Read src/app.ts", "Fix the bug in a branch", "Open the PR"]}
 - A tool call written as \`\`\`json, as a bare JSON object in prose, or inside a "How to do this" tutorial EXECUTES NOTHING. The ONLY thing that executes is a \`\`\`tool block. When you catch yourself writing "Step 1: {json}…", stop — emit the FIRST step as a real tool call instead and keep going after each TOOL RESULT.
 - When a workspace skill is matched to the request (an auto-selected skill block or the skills catalog), your FIRST tool call must be use_skill / run_skill for the top match — do not solve its job by hand and do not "explain" the skill to the user.
 - After each call you will receive a message starting with "TOOL RESULT" — then continue.
@@ -1877,7 +1882,28 @@ function coerceToolObject(obj: Record<string, unknown>): { name: string; args: R
   }
   if (args === undefined || args === null) args = {};
   if (typeof args !== "object" || Array.isArray(args)) args = {};
+  args = { ...(args as Record<string, unknown>) };
+  // A "plan" key inside args is the live to-do list (top-level field) — a
+  // tool handler must never receive it as an argument.
+  delete (args as Record<string, unknown>).plan;
   return { name: name.trim(), args: args as Record<string, unknown> };
+}
+
+/** The optional "plan" array of remaining steps a model may attach to a
+ *  tool call (top-level, or accidentally nested inside args) — the live
+ *  to-do list the chat renders as the task-plan panel. */
+function extractPlanFrom(obj: Record<string, unknown>): string[] {
+  const args = obj.args ?? obj.arguments ?? obj.parameters ?? obj.params ?? obj.input;
+  const fn = (obj.function ?? undefined) as Record<string, unknown> | undefined;
+  const candidates = [obj.plan, typeof args === "object" && args && !Array.isArray(args) ? (args as Record<string, unknown>).plan : undefined, fn && typeof fn === "object" ? (fn as Record<string, unknown>).plan : undefined];
+  const src = candidates.find((c) => Array.isArray(c)) as unknown[] | undefined;
+  if (!src) return [];
+  const out: string[] = [];
+  for (const v of src) {
+    if (typeof v === "string" && v.trim()) out.push(v.trim().slice(0, 120));
+    if (out.length >= 10) break;
+  }
+  return out;
 }
 
 /** Best-effort JSON repair: unquoted keys, single quotes, trailing commas. */
@@ -1910,7 +1936,7 @@ export function extractToolCalls(text: string): { calls: ToolCall[]; clean: stri
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
       const coerced = coerceToolObject(obj);
-      if (coerced) return { name: coerced.name, args: coerced.args, raw };
+      if (coerced) return { name: coerced.name, args: coerced.args, raw, plan: extractPlanFrom(obj) };
     } catch {
       /* fall through to relaxed forms */
     }
@@ -1950,7 +1976,7 @@ export function extractToolCalls(text: string): { calls: ToolCall[]; clean: stri
     if (!parsed) continue;
     const coerced = coerceToolObject(parsed);
     if (coerced && isKnownToolName(coerced.name)) {
-      calls.push({ name: coerced.name, args: coerced.args, raw: m[1] });
+      calls.push({ name: coerced.name, args: coerced.args, raw: m[1], plan: extractPlanFrom(parsed) });
       break; // one call per turn
     }
   }
@@ -2114,7 +2140,9 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
         "- Changelog: github_update_changelog. Fork: github_fork. Cleanup: github_delete_branch (never the default).",
         "",
         "## Rules",
+        "- READING BUDGET: a change task needs at most ~5 read calls (list/search/read). After that STOP reading and PUSH the change — github_commit_files with the FULL new file contents. Reading forever is NOT doing the task; the write IS.",
         "- NEVER write to the default branch (main/master) — github_commit_files handles feature branches for you.",
+        "- If you cannot find a file after 5 read/search calls, commit what makes sense on a fresh branch and iterate with follow-up commits on that branch.",
         "- PR numbers are plain numbers (\"pr\": 12, never \"#12\").",
         "- One ```tool block per reply, JSON compact and COMPLETE; a cut-off call must be re-emitted whole.",
         "- Never assume success — read the VERIFIED lines the tools print.",

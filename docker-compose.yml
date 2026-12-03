@@ -13,6 +13,10 @@ services:
         # clearances still work).
         WITH_CHROMIUM: ${WITH_CHROMIUM:-1}
     container_name: miraje
+    # tini as PID 1 — reaps the orphan/zombie children left behind when a
+    # Chromium or Xvfb process crashes inside the container. Without it the
+    # agent's browser runs pile up zombies until the container freezes.
+    init: true
     ports:
       - "8000:8000"
     volumes:

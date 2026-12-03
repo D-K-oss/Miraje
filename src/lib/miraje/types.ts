@@ -304,6 +304,52 @@ export interface AgentTrace {
   /** live activity cards (web pages with screenshots, code being written,
    *  GitHub operations) collected while the agent worked. */
   activities?: ActivityCard[];
+  /** live task plan — the to-do list the model declared ("todo" entries) plus
+   *  the log of executed actions ("log" entries), as shown in the UI. */
+  steps?: TaskStep[];
+}
+
+/* ---- Live task plan — "what it did / what it'll do next" ----
+ * The chat renders a to-do list panel while the agent works:
+ *  - "todo" steps come from the model (the optional "plan" array it emits
+ *    inside every tool call) — the first pending one is the active step;
+ *  - "log" steps are the executed actions (tool name + outcome + timestamp).
+ * Steps ride the SSE stream (`steps` events, full-replace semantics), are
+ * persisted with the trace and on the AgentRun row, so the list survives
+ * reloads and interrupted runs can be resumed with their plan intact. */
+export interface TaskStep {
+  /** "todo" = model-declared plan step; "log" = executed action. */
+  kind: "todo" | "log";
+  id: string;
+  label: string;
+  status: "active" | "pending" | "done" | "error";
+  detail?: string;
+  at: number;
+}
+
+/** Defensive parse for step lists (old traces, hand-edited DBs). */
+export function parseSteps(raw: unknown): TaskStep[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TaskStep[] = [];
+  for (const s of raw) {
+    if (!s || typeof s !== "object") continue;
+    const o = s as Record<string, unknown>;
+    if (typeof o.label !== "string" || !o.label.trim()) continue;
+    const status =
+      o.status === "active" || o.status === "pending" || o.status === "error"
+        ? o.status
+        : "done";
+    out.push({
+      kind: o.kind === "log" ? "log" : "todo",
+      id: typeof o.id === "string" && o.id ? o.id : `s${out.length}`,
+      label: o.label.slice(0, 160),
+      status,
+      detail: typeof o.detail === "string" ? o.detail.slice(0, 200) : undefined,
+      at: typeof o.at === "number" && Number.isFinite(o.at) ? o.at : 0,
+    });
+    if (out.length >= 200) break;
+  }
+  return out;
 }
 
 /* ---- Live activity cards — what the agent is DOING, made visible ----
@@ -383,7 +429,7 @@ export function parseTrace(json?: string): AgentTrace | null {
   try {
     const t = JSON.parse(json) as AgentTrace;
     if (!t || typeof t !== "object" || !Array.isArray(t.phases) || !Array.isArray(t.tools)) return null;
-    return { ...t, reasoning: t.reasoning ?? "", rounds: t.rounds ?? 0, durationMs: t.durationMs ?? 0, activities: parseActivities(t.activities) };
+    return { ...t, reasoning: t.reasoning ?? "", rounds: t.rounds ?? 0, durationMs: t.durationMs ?? 0, activities: parseActivities(t.activities), steps: parseSteps(t.steps) };
   } catch {
     return null;
   }
