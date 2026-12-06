@@ -13,6 +13,7 @@ import {
   llmCompleteUnified,
   llmStreamUnified,
   getProviderSettings,
+  providerSpacingWaitMs,
   type StreamHandlers,
   type StreamResult,
 } from "@/lib/miraje/providers";
@@ -23,7 +24,7 @@ import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteT
 import { setGithubChatContext } from "@/lib/miraje/github";
 import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
-import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
+import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, registerRun, unregisterRun, RUN_WATCH_KEEPALIVE_MS, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
 import { KNOWN_FILE_EXT_RE } from "@/lib/miraje/download";
 import { buildActivityCards, extractLiveCodeDraft, liveCodeCard, WEB_PAGE_TOOLS } from "@/lib/miraje/activity";
@@ -273,6 +274,30 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  /* ---- FAIL-SAFE: one live run per session, server-enforced ------------
+   * The client queues its own tasks, but a page reload, a second tab or a
+   * resent message would otherwise start a SECOND agent loop on the same
+   * session: two loops share the provider spacing, trip each other's rate
+   * limits, sit in growing backoff ladders for minutes and double the DB /
+   * memory pressure — the "third task froze, then everything was stuck"
+   * failure. The registry is also the re-attach anchor for a reloaded UI
+   * (GET /api/chat/active keeps showing the live run + its to-do list). */
+  const runSnap = registerRun(sessionId, sessionId);
+  if (!runSnap) {
+    return new Response(
+      JSON.stringify({
+        error: "A task is already running in this conversation — press Stop first, or watch it in the chat.",
+        activeRun: true,
+      }),
+      { status: 409, headers: { "Content-Type": "application/json" } }
+    );
+  }
+  // The slot is ALWAYS released: when the pre-stream section throws it is
+  // unregistered here; once the stream is live, the stream's own finally
+  // releases it when the agent loop ends.
+  try {
+    return await (async (): Promise<Response> => {
+
   let userMessage: { id: string } | null = null;
   if (!regenerate && !continueTask) {
     const created = await db.message.create({
@@ -325,7 +350,10 @@ export async function POST(req: NextRequest) {
         try {
           controller.enqueue(sse(event, data));
         } catch {
-          if (!clientGoneAt) clientGoneAt = Date.now(); /* client gone */
+          if (!clientGoneAt) {
+            clientGoneAt = Date.now();
+            runSnap.clientGoneAt = clientGoneAt; /* client gone */
+          }
         }
       };
 
@@ -365,9 +393,13 @@ export async function POST(req: NextRequest) {
           t.summary = summary.slice(0, 200);
         }
       };
-      /** status push that ALSO lands in the persisted trace */
+      /** status push that ALSO lands in the persisted trace AND the run
+       * registry (re-attached clients poll it via /api/chat/active). */
       const pushStatus = (payload: { phase: string; detail?: string; deep?: boolean }) => {
         notePhase(payload.phase, payload.detail);
+        runSnap.phase = payload.phase;
+        runSnap.detail = payload.detail ?? "";
+        runSnap.updatedAt = Date.now();
         push("status", payload);
       };
 
@@ -389,6 +421,9 @@ export async function POST(req: NextRequest) {
       // SSE stream as full-replace `steps` events, persist with the trace and
       // on the AgentRun row — the "what it did / what it'll do next" panel.
       const taskSteps: TaskStep[] = [];
+      // The registry snapshot shares THIS array — pollers (/api/chat/active)
+      // serialize whatever it currently holds (live view after a reload).
+      runSnap.steps = taskSteps;
       const emitSteps = () => push("steps", { steps: taskSteps.slice(0, 120) });
       const stepKey = (label: string) => label.trim().toLowerCase().replace(/[.!\s]+$/g, "");
       /** Merge a fresh "plan" array from a tool call into the to-do list:
@@ -904,6 +939,7 @@ ${capped}`
             data: { sessionId, status: "running", anchorUserMessageId, rounds: 0 },
           });
           agentRunId = run.id;
+          runSnap.runId = run.id;
           // Superseded interrupted runs of the same task are stale — the
           // transcript now lives in THIS row (copied above on continue).
           void db.agentRun
@@ -1029,10 +1065,15 @@ ${capped}`
         const pushDelta = (text: string) => {
           if (!text) return;
           clientBubble += text;
+          // Long runs must not grow this mirror without bound (memory).
+          if (clientBubble.length > 240_000) clientBubble = clientBubble.slice(-120_000);
+          runSnap.streamTail = clientBubble.slice(-600);
+          runSnap.updatedAt = Date.now();
           push("delta", { text });
         };
         const pushReplace = (text: string) => {
           clientBubble = text;
+          runSnap.streamTail = clientBubble.slice(-600);
           push("replace", { text });
         };
 
@@ -1169,11 +1210,19 @@ ${capped}`
           // "Continue task" resumes it with full knowledge. Without this, a
           // run nobody watches keeps looping (provider calls + browsers) until
           // the 500-round cap — the reported container freeze.
+          // RE-ATTACH: a client that polls /api/chat/active (page reload →
+          // live view of the run) counts as watching — a workplace task
+          // survives the reload instead of dying with the SSE connection.
           if (clientGoneAt && Date.now() - clientGoneAt > CLIENT_GONE_GRACE_MS) {
-            stopController.abort();
-            stoppedByUser = true;
-            clientAbandoned = true;
-            break;
+            if (Date.now() - runSnap.lastWatchedAt < RUN_WATCH_KEEPALIVE_MS) {
+              clientGoneAt = 0; // still watched (polling) — keep going
+              runSnap.clientGoneAt = 0;
+            } else {
+              stopController.abort();
+              stoppedByUser = true;
+              clientAbandoned = true;
+              break;
+            }
           }
           // FAIL-SAFE — wall-clock ceiling: even "infinite" effort must not
           // run for hours inside a self-hosted container. At the ceiling the
@@ -1192,6 +1241,9 @@ ${capped}`
           // Persist the transcript of everything done so far (crash-safety:
           // an interrupted run can be resumed with full knowledge).
           saveRunTail();
+          // Registry heartbeat — re-attached clients see the current round.
+          runSnap.rounds = roundsUsed;
+          runSnap.updatedAt = Date.now();
           // FAIL-SAFE — proactive compaction: keep the prompt inside small
           // context windows before the provider rejects it with a 400.
           if (llmChars() > 600_000 && contextCompactions < 4) {
@@ -1207,10 +1259,22 @@ ${capped}`
               detail: `API pacing — pausing ${Math.round(pacingMs / 1000)}s between requests`,
             });
           } else {
-            pushStatus({
-              phase: "thinking",
-              detail: roundsUsed > 0 ? `step ${roundsUsed + 1}` : undefined,
-            });
+            // FAIL-SAFE — provider-side cooldown visibility: with API pacing
+            // off (0s), a LEARNED spacing wait or a long provider gap used to
+            // show as a silent "thinking" — indistinguishable from a freeze.
+            // Always say WHY the loop is about to pause.
+            const spacingWait = await providerSpacingWaitMs().catch(() => 0);
+            if (spacingWait > 2500) {
+              pushStatus({
+                phase: "thinking",
+                detail: `provider cooldown — resuming in ${Math.ceil(spacingWait / 1000)}s`,
+              });
+            } else {
+              pushStatus({
+                phase: "thinking",
+                detail: roundsUsed > 0 ? `step ${roundsUsed + 1}` : undefined,
+              });
+            }
           }
           let reply: string;
           let finishReason: string | undefined;
@@ -1700,6 +1764,9 @@ ${capped}`
             truncRetries = 0;
           }
           noteToolEnd(`${roundsUsed - 1}`, outcome.ok, outcome.summary);
+          runSnap.lastToolName = call.name;
+          runSnap.lastToolOk = outcome.ok;
+          runSnap.updatedAt = Date.now();
           if (outcome.sources?.length) {
             collectedSources.push(
               ...outcome.sources
@@ -1863,6 +1930,10 @@ ${capped}`
         push("error", { message: errMsg });
       } finally {
         clearChatStop(sessionId);
+        // Release the server-side run slot — a leaked slot would 409 every
+        // future send on this session until a container restart (the "chat
+        // won't send anymore" failure mode).
+        unregisterRun(sessionId);
         try {
           controller.close();
         } catch {
@@ -1880,4 +1951,15 @@ ${capped}`
       "X-Accel-Buffering": "no",
     },
   });
+    })();
+  } catch (err) {
+    // The pre-stream section threw (message persistence, provider settings,
+    // retrieval…): the run slot must not leak — a leaked slot would make
+    // every future send on this session 409 until a container restart.
+    unregisterRun(sessionId);
+    return new Response(
+      JSON.stringify({ error: err instanceof Error ? err.message : "Generation failed" }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
+  }
 }

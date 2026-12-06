@@ -260,3 +260,107 @@ export function isChatStopRequested(sessionId: string): boolean {
 export function clearChatStop(sessionId: string): void {
   stopRegistry().delete(sessionId);
 }
+
+/* ------------------------------ run registry ------------------------------ */
+/* The client already runs tasks one at a time — but that guarantee evaporates
+ * on a page reload, a second browser tab, or a resent message: the server
+ * would happily start a SECOND agent loop on the same session. Two loops
+ * sharing one provider endpoint trip each other's rate limits, sit in
+ * growing backoff ladders for minutes ("stuck on thinking") and double the
+ * memory/DB pressure of every task — the reported "container froze" pattern.
+ * This registry is the server-side source of truth for WHO is running. */
+
+import type { TaskStep } from "./types";
+
+/** How many agent runs may execute at the same time, app-wide. */
+export const MAX_CONCURRENT_RUNS = 2;
+/** A registry row without a heartbeat for this long is a corpse (the run
+ *  updates it every round + every status push). */
+export const RUN_HEARTBEAT_STALE_MS = 120_000;
+/** How long a watcher's "I'm looking at this run" ping keeps a clientless
+ *  run alive (page reload + re-attach must not kill the task). */
+export const RUN_WATCH_KEEPALIVE_MS = 90_000;
+
+export interface RunSnapshot {
+  sessionId: string;
+  runId: string;
+  startedAt: number;
+  /** last heartbeat from the run loop (rounds, status pushes) */
+  updatedAt: number;
+  rounds: number;
+  phase: string;
+  detail: string;
+  /** the run's live to-do list + action log (same array the loop mutates) */
+  steps: TaskStep[];
+  /** tail of the live answer text (what the user would be seeing) */
+  streamTail: string;
+  lastToolName: string;
+  lastToolOk: boolean | null;
+  /** 0 = an SSE client is attached; otherwise when it disconnected */
+  clientGoneAt: number;
+  /** last time any client polled this run (re-attach after a reload) */
+  lastWatchedAt: number;
+}
+
+function runRegistry(): Map<string, RunSnapshot> {
+  const g = globalThis as typeof globalThis & { __mirajeChatRuns?: Map<string, RunSnapshot> };
+  if (!g.__mirajeChatRuns) g.__mirajeChatRuns = new Map();
+  return g.__mirajeChatRuns;
+}
+
+/** Claim the run slot for a session. Returns the snapshot to keep updating,
+ *  or null when this session (or the app-wide cap) already has a live run. */
+export function registerRun(sessionId: string, runId: string): RunSnapshot | null {
+  const reg = runRegistry();
+  const existing = reg.get(sessionId);
+  if (existing && Date.now() - existing.updatedAt < RUN_HEARTBEAT_STALE_MS) return null;
+  if (!existing && reg.size >= MAX_CONCURRENT_RUNS) {
+    // Count only fresh rows against the cap.
+    const fresh = [...reg.values()].filter((r) => Date.now() - r.updatedAt < RUN_HEARTBEAT_STALE_MS);
+    if (fresh.length >= MAX_CONCURRENT_RUNS) return null;
+  }
+  const snap: RunSnapshot = {
+    sessionId,
+    runId,
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    rounds: 0,
+    phase: "thinking",
+    detail: "",
+    steps: [],
+    streamTail: "",
+    lastToolName: "",
+    lastToolOk: null,
+    clientGoneAt: 0,
+    lastWatchedAt: 0,
+  };
+  reg.set(sessionId, snap);
+  return snap;
+}
+
+/** Release the run slot (always called from the send route's finally). */
+export function unregisterRun(sessionId: string): void {
+  runRegistry().delete(sessionId);
+}
+
+/** The live run for a session, when its heartbeat is fresh. */
+export function getActiveRun(sessionId: string): RunSnapshot | undefined {
+  const snap = runRegistry().get(sessionId);
+  if (!snap) return undefined;
+  if (Date.now() - snap.updatedAt > RUN_HEARTBEAT_STALE_MS) return undefined;
+  return snap;
+}
+
+/** All live runs (fresh heartbeats only). */
+export function activeRuns(): RunSnapshot[] {
+  const now = Date.now();
+  return [...runRegistry().values()].filter((r) => now - r.updatedAt < RUN_HEARTBEAT_STALE_MS);
+}
+
+/** A client is watching this run (polling after a reload / from another tab) —
+ *  bumps lastWatchedAt so the clientless watchdog keeps the task alive. */
+export function touchRunWatch(sessionId: string): RunSnapshot | undefined {
+  const snap = getActiveRun(sessionId);
+  if (snap) snap.lastWatchedAt = Date.now();
+  return snap;
+}

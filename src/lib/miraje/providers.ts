@@ -317,6 +317,12 @@ const MAX_ATTEMPTS = 4;
 const DEFAULT_COOLDOWN_S = 7;
 const RATE_LIMIT_RE = /rate limit|too many requests|seconds between messages/i;
 const COOLDOWN_RE = /(\d+(?:\.\d+)?)\s*seconds/i;
+/** Hard ceiling on the LEARNED spacing. One ugly 429 ("please wait 300
+ * seconds") used to poison every future request for the process lifetime —
+ * the "third task stuck on thinking for half an hour" failure. The learned
+ * value may climb to this at most, and decays back after every clean
+ * response (see decaySpacing). */
+const MAX_LEARNED_SPACING_MS = 60_000;
 
 function rateStateFor(baseUrl: string): OpenaiRateState {
   const key = baseUrl.replace(/\/+$/, "").toLowerCase();
@@ -326,6 +332,29 @@ function rateStateFor(baseUrl: string): OpenaiRateState {
     rateStates.set(key, st);
   }
   return st;
+}
+
+/** A request went through WITHOUT a rate limit — relax the learned spacing
+ * (halve it) so a single bad cooldown doesn't tax every later request. */
+function decaySpacing(st: OpenaiRateState): void {
+  if (st.minIntervalMs > 500) st.minIntervalMs = Math.floor(st.minIntervalMs / 2);
+}
+
+/** How long the next request to the active provider would WAIT before it
+ * even starts (learned spacing + user pacing, relative to now). Display
+ * only — the send route shows it so a spacing pause is never mistaken for
+ * a freeze ("stuck on thinking" with zero feedback). */
+export async function providerSpacingWaitMs(): Promise<number> {
+  try {
+    const cfg = await getProviderSettings();
+    if (cfg.mode !== "openai" || !cfg.baseUrl) return 0;
+    const st = rateStateFor(cfg.baseUrl);
+    const pacing = await getApiPacingMs().catch(() => 0);
+    const spacing = Math.max(st.minIntervalMs, pacing);
+    return Math.max(0, st.lastStartAt + spacing - Date.now());
+  } catch {
+    return 0;
+  }
 }
 
 function endpointHost(baseUrl: string): string {
@@ -481,10 +510,13 @@ async function openaiFetch(
         }
       }
 
-      if (!limited) return rebuildResponse(res, bodyText);
+      if (!limited) {
+        decaySpacing(st);
+        return rebuildResponse(res, bodyText);
+      }
 
       const seconds = cooldownSeconds(res, bodyText);
-      st.minIntervalMs = Math.round(seconds * 1000) + 250;
+      st.minIntervalMs = Math.min(MAX_LEARNED_SPACING_MS, Math.round(seconds * 1000) + 250);
 
       if (attempt >= MAX_ATTEMPTS) {
         throw new Error(
@@ -715,6 +747,23 @@ async function openaiStreamInner(
     attempt++;
     st.lastStartAt = Date.now();
     let res: Response;
+    // FAIL-SAFE — first-byte timeout: a provider that accepts the connection
+    // but never sends headers (wedged gateway, black-holed upload of a very
+    // large prompt) used to hang the round for the FULL 10-minute abort
+    // budget — the "stuck on thinking, no plan, nothing" failure. Fail the
+    // attempt at 150s instead; the retry ladder takes over visibly.
+    const HEADERS_TIMEOUT_MS = 150_000;
+    const wire = new AbortController();
+    const onOuterAbort = () => wire.abort();
+    if (signal) {
+      if (signal.aborted) wire.abort();
+      else signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    let headersTimedOut = false;
+    const headersTimer = setTimeout(() => {
+      headersTimedOut = true;
+      wire.abort();
+    }, HEADERS_TIMEOUT_MS);
     try {
       res = await fetch(cfg.baseUrl.replace(/\/+$/, "") + "/chat/completions", {
         method: "POST",
@@ -730,13 +779,22 @@ async function openaiStreamInner(
           max_tokens: maxTokens,
           ...(agentTemp !== null ? { temperature: agentTemp } : {}),
         }),
-        signal,
+        signal: wire.signal,
       });
     } catch (err) {
       if (signal?.aborted) throw err;
+      if (headersTimedOut) {
+        throw new Error(
+          `Provider connection timed out after ${Math.round(HEADERS_TIMEOUT_MS / 1000)}s without a response — ` +
+            `the endpoint is not answering (very large request or an outage). Miraje will retry automatically.`
+        );
+      }
       if (attempt >= MAX_ATTEMPTS) throw err;
       await sleep(1200 * attempt, signal).catch(() => {});
       continue;
+    } finally {
+      clearTimeout(headersTimer);
+      signal?.removeEventListener("abort", onOuterAbort);
     }
 
     if (!res.ok) {
@@ -756,7 +814,7 @@ async function openaiStreamInner(
       const limited = res.status === 429 || RATE_LIMIT_RE.test(bodyText) || RATE_LIMIT_RE.test(res.statusText);
       if (limited) {
         const seconds = cooldownSeconds(res, bodyText);
-        st.minIntervalMs = Math.round(seconds * 1000) + 250;
+        st.minIntervalMs = Math.min(MAX_LEARNED_SPACING_MS, Math.round(seconds * 1000) + 250);
         if (attempt >= MAX_ATTEMPTS) {
           throw new Error(
             `Provider cooldown: ${endpointHost(cfg.baseUrl)} enforces ~${Math.ceil(seconds)}s between requests. ` +
@@ -857,7 +915,10 @@ async function openaiStreamInner(
       textIsReasoning = true;
       handlers.onContent(text);
     }
-    if (text.trim()) return { text, reasoning, streamed: true, finishReason: finishReason || undefined, textIsReasoning };
+    if (text.trim()) {
+      decaySpacing(st);
+      return { text, reasoning, streamed: true, finishReason: finishReason || undefined, textIsReasoning };
+    }
 
     // Empty stream — same recovery ladder as openaiComplete.
     if (attempt < 3) {

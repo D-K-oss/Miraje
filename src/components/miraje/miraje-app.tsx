@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 import { useMiraje, viewFromHash } from "@/lib/miraje/store";
+import { syncRemoteRuns } from "@/lib/miraje/chat-stream";
 import { Sidebar } from "@/components/miraje/sidebar";
 import { TopBar } from "@/components/miraje/top-bar";
 import { StatusFooter } from "@/components/miraje/status-footer";
@@ -67,6 +68,14 @@ export function MirajeApp() {
       body: JSON.stringify({ view }),
     }).catch(() => {});
   }, [view]);
+
+  // Re-attach to any server-side agent run this tab doesn't know about (a
+  // page reload kills the SSE stream but NOT the task). The poller keeps
+  // the run alive and its live to-do list visible — a workplace task must
+  // survive the user reloading or switching sections.
+  useEffect(() => {
+    void syncRemoteRuns();
+  }, []);
 
   // Focus mode hides the footer via settings; keep Escape as a quick exit.
   useEffect(() => {

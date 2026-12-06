@@ -1296,6 +1296,15 @@ export default function ChatView() {
     try {
       const rows = await apiGet<SessionRow[]>("/api/chat/sessions");
       setSessions(rows);
+      // Remote (re-attached) live states were seeded with a fallback title —
+      // now the real session title is known: name the running task properly.
+      for (const row of rows) {
+        useChatStream.setState((s) => {
+          const live = s.live[row.id];
+          if (!live?.remote || live.sessionTitle === row.title) return s;
+          return { live: { ...s.live, [row.id]: { ...live, sessionTitle: row.title } } };
+        });
+      }
       return rows;
     } catch {
       toast.error("Could not load conversations");
@@ -2039,6 +2048,12 @@ export default function ChatView() {
                     <span className="flex w-full items-center gap-1.5">
                       {s.pinned && <Pin className="size-3 shrink-0 text-primary" />}
                       <span className="truncate text-[13px] font-medium">{s.title}</span>
+                      {(liveMap[s.id]?.running || liveMap[s.id]?.queued) && (
+                        <span
+                          className="ml-auto size-1.5 shrink-0 animate-pulse rounded-full bg-primary"
+                          title={liveMap[s.id]?.remote ? "Task running in the background" : "Task running"}
+                        />
+                      )}
                     </span>
                     <span className="text-[11px] text-muted-foreground">
                       {relativeTime(s.updatedAt)}

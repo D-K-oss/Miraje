@@ -47,6 +47,9 @@ export interface ChatLiveState {
   queued: boolean;
   /** display title of the session (used by notifications) */
   sessionTitle: string;
+  /** true when this state mirrors a SERVER-side run via polling (the page
+   *  reloaded and lost its SSE stream — the task itself is still running). */
+  remote: boolean;
   streamText: string;
   reasoningText: string;
   phase: string | null;
@@ -153,6 +156,7 @@ function emptyLive(sessionId: string, sessionTitle = "Chat"): ChatLiveState {
     running: true,
     queued: false,
     sessionTitle,
+    remote: false,
     streamText: "",
     reasoningText: "",
     phase: "thinking",
@@ -363,7 +367,8 @@ function applyStreamEvent(sessionId: string, block: string): void {
 async function runStream(run: QueuedRun): Promise<void> {
   const { sessionId, content, attachmentIds, model } = run;
   activeSessionId = sessionId;
-  aborters.set(sessionId, new AbortController());
+  const aborter = new AbortController();
+  aborters.set(sessionId, aborter);
   try {
     const res = await fetch("/api/chat/send", {
       method: "POST",
@@ -374,8 +379,33 @@ async function runStream(run: QueuedRun): Promise<void> {
         attachmentIds,
         ...(run.continueTask ? { continue: true } : {}),
       }),
+      // Stop must kill the connection TOO — the old code never passed the
+      // signal, so the in-flight provider call only died at the server's
+      // next round check (a hung provider looked un-stoppable).
+      signal: aborter.signal,
     });
-    if (!res.ok || !res.body) throw new Error(`Request failed (${res.status})`);
+    if (!res.ok || !res.body) {
+      // Surface the server's own message (e.g. the 409 "task already
+      // running in this conversation") instead of a bare status code.
+      let msg = `Request failed (${res.status})`;
+      let activeRun = false;
+      try {
+        const data = (await res.json()) as { error?: string; activeRun?: boolean };
+        if (data?.error) msg = data.error;
+        activeRun = Boolean(data?.activeRun);
+      } catch {
+        /* non-JSON error body */
+      }
+      if (activeRun) {
+        // Another run already owns this session server-side (started before
+        // a reload, or from another tab) — mirror it instead of erroring: the
+        // live poller shows the real task, and Stop still works.
+        patchLive(sessionId, { running: false, queued: false, finishedAt: Date.now() });
+        attachRemoteRun(sessionId);
+        return;
+      }
+      throw new Error(msg);
+    }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -457,6 +487,135 @@ function pumpQueue(): void {
   void runStream(next);
 }
 
+/* --------------------- remote runs (re-attach) ---------------------
+ * The SSE stream lives in the page that started it. When that page
+ * reloads (F5, browser crash), the connection dies — but the SERVER-side
+ * agent loop keeps working. These helpers re-attach the UI to such runs
+ * by polling /api/chat/active: the to-do list, phase and answer tail come
+ * back live, and every poll tells the server somebody is still watching
+ * (which keeps the run alive — see the send route's watchdog). */
+
+const remotePollers = new Set<string>();
+const REMOTE_POLL_MS = 2000;
+
+interface RemoteRunInfo {
+  sessionId: string;
+  runId: string;
+  startedAt: number;
+  updatedAt: number;
+  rounds: number;
+  phase: string;
+  detail: string;
+  steps: TaskStep[];
+  streamTail: string;
+  lastToolName: string;
+  lastToolOk: boolean | null;
+}
+
+/** Follow one server-side run: poll until it finishes, then reconcile the
+ *  conversation (the finished answer is persisted server-side). */
+function attachRemoteRun(sessionId: string, sessionTitle?: string): void {
+  if (remotePollers.has(sessionId)) return;
+  const st = useChatStream.getState();
+  if (st.live[sessionId]?.running || st.live[sessionId]?.queued) return; // we own an SSE stream for it
+  remotePollers.add(sessionId);
+  const title = sessionTitle || st.live[sessionId]?.sessionTitle || "Chat";
+  useChatStream.setState((s) => ({
+    live: {
+      ...s.live,
+      [sessionId]: {
+        ...emptyLive(sessionId, title),
+        remote: true,
+        phase: "thinking",
+        statusDetail: "re-attached — task is running in the background",
+      },
+    },
+  }));
+
+  const stopPolling = () => {
+    remotePollers.delete(sessionId);
+  };
+
+  const tick = async (): Promise<void> => {
+    let finished = false;
+    try {
+      const res = await fetch("/api/chat/active", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          run: RemoteRunInfo | null;
+          lastRun?: { status: string; error: string } | null;
+        };
+        const run = data?.run;
+        if (!run) {
+          // The run ended while we were away — pull the persisted answer.
+          finished = true;
+          stopPolling();
+          await reconcileSession(sessionId);
+          // An interrupted remote run (rate-limit cut, server restart, stop)
+          // surfaces the "Continue task" affordance — the transcript and
+          // to-do list were saved server-side.
+          const last = data?.lastRun;
+          const ended =
+            last?.status === "error"
+              ? `Task failed${last.error ? `: ${last.error}` : ""}`
+              : last?.status === "stopped"
+                ? last.error || "Task stopped before completion"
+                : null;
+          patchLive(sessionId, {
+            running: false,
+            finishedAt: Date.now(),
+            ...(ended ? { error: ended } : {}),
+          });
+          useChatStream.setState((s) => ({ sessionsVersion: s.sessionsVersion + 1 }));
+          pumpQueue(); // a queued local task may now start
+        } else {
+          patchLive(sessionId, (cur) => ({
+            phase: run.phase ?? null,
+            statusDetail: run.detail || null,
+            steps: Array.isArray(run.steps) ? run.steps : [],
+            streamText: run.streamTail || "",
+            startedAt: run.startedAt,
+            tools: run.lastToolName
+              ? [
+                  ...cur.tools.filter((t) => t.id !== "remote-last"),
+                  {
+                    id: "remote-last",
+                    name: run.lastToolName,
+                    status: run.lastToolOk == null ? ("running" as const) : run.lastToolOk ? ("done" as const) : ("error" as const),
+                  },
+                ]
+              : cur.tools,
+          }));
+        }
+      }
+    } catch {
+      /* transient poll failure — retry on the next tick */
+    }
+    if (!finished && remotePollers.has(sessionId)) {
+      window.setTimeout(() => void tick(), REMOTE_POLL_MS);
+    }
+  };
+  void tick();
+}
+
+/** Discover server-side runs this tab doesn't know about (after a reload,
+ *  or started from another tab) and attach a live poller to each. Called on
+ *  app mount — a workplace task must survive the page being reloaded. */
+export async function syncRemoteRuns(): Promise<void> {
+  try {
+    const data = await apiGet<{ runs: RemoteRunInfo[] }>("/api/chat/active");
+    for (const run of data.runs ?? []) {
+      if (run?.sessionId) attachRemoteRun(run.sessionId);
+    }
+  } catch {
+    /* offline / older server — no remote runs to attach */
+  }
+}
+
 export const useChatStream = create<ChatStreamState>((set) => ({
   live: {},
   messages: {},
@@ -487,12 +646,19 @@ export const useChatStream = create<ChatStreamState>((set) => ({
   isBusy: (sessionId) => {
     const st = useChatStream.getState();
     if (sessionId && (st.live[sessionId]?.running || st.live[sessionId]?.queued)) return true;
+    if (sessionId && remotePollers.has(sessionId)) return true; // server-side run
     return Boolean(activeSessionId) || runQueue.length > 0;
   },
 
   startStream: ({ sessionId, content, attachmentIds, userMessage, model, sessionTitle }) => {
     const st = useChatStream.getState();
     if (st.live[sessionId]?.running || st.live[sessionId]?.queued) return;
+    // A server-side run owns this session (started before a reload, or from
+    // another tab) — follow it instead of racing it with a second loop.
+    if (remotePollers.has(sessionId)) {
+      toast(`A task is already running in this conversation — watch it below or press Stop first`);
+      return;
+    }
     const title = sessionTitle || st.live[sessionId]?.sessionTitle || "Chat";
     const run: QueuedRun = { sessionId, content, attachmentIds, model, sessionTitle: title };
 
