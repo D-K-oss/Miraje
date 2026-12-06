@@ -11,6 +11,7 @@ import {
   Clock,
   Copy,
   FileText,
+  Globe,
   Folder,
   Loader2,
   Pencil,
@@ -127,6 +128,17 @@ function HermesBadge() {
     <Badge className="gap-1 border-violet-500/30 bg-violet-500/10 px-1.5 font-normal text-violet-600 dark:text-violet-400">
       <Bot className="size-3" aria-hidden />
       hermes
+    </Badge>
+  );
+}
+
+/** Recorded live in the Browser section — a browsing workflow the user
+ *  performed that Miraje can replay (browser_replay). */
+function BrowserLearnedBadge() {
+  return (
+    <Badge className="gap-1 border-amber-500/30 bg-amber-500/10 px-1.5 font-normal text-amber-600 dark:text-amber-400">
+      <Globe className="size-3" aria-hidden />
+      browser-learned
     </Badge>
   );
 }
@@ -267,6 +279,7 @@ function SkillRow({
         <span className="min-w-0 flex-1 truncate text-sm font-medium">{skill.name}</span>
         {skill.source === "auto" && <LearnedBadge />}
         {skill.source === "hermes" && <HermesBadge />}
+        {skill.source === "learned" && <BrowserLearnedBadge />}
       </span>
       {skill.description && (
         <span className="mt-0.5 line-clamp-1 block text-xs text-muted-foreground">
@@ -563,7 +576,7 @@ export default function SkillsView() {
     return skills.filter((s) => {
       if (filter === "instructions" && s.type !== "instructions") return false;
       if (filter === "tools" && s.type !== "tool" && s.tools.length === 0) return false;
-      if (filter === "learned" && s.source !== "auto") return false;
+      if (filter === "learned" && s.source !== "auto" && s.source !== "learned") return false;
       if (filter === "hermes" && s.source !== "hermes") return false;
       if (!q) return true;
       return (
@@ -774,6 +787,7 @@ export default function SkillsView() {
                       <TypeBadge type={skill.type} />
                       {skill.source === "auto" && <LearnedBadge />}
                       {skill.source === "hermes" && <HermesBadge />}
+                      {skill.source === "learned" && <BrowserLearnedBadge />}
                     </div>
                     {skill.description && (
                       <p className="mt-1 text-sm text-muted-foreground">{skill.description}</p>

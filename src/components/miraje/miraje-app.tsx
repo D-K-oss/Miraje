@@ -13,6 +13,7 @@ import { HomeView } from "@/components/miraje/views/home-view";
 import ChatView from "@/components/miraje/views/chat-view";
 import ResearchView from "@/components/miraje/views/research-view";
 import { ExploreView } from "@/components/miraje/views/explore-view";
+import { BrowserView } from "@/components/miraje/views/browser-view";
 import BrainView from "@/components/miraje/views/brain-view";
 import SkillsView from "@/components/miraje/views/skills-view";
 import CookbookView from "@/components/miraje/views/cookbook-view";
@@ -31,6 +32,7 @@ const VIEWS = {
   chat: ChatView,
   research: ResearchView,
   explore: ExploreView,
+  browser: BrowserView,
   brain: BrainView,
   skills: SkillsView,
   cookbook: CookbookView,

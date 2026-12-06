@@ -11,8 +11,10 @@ import { skillsDir, dataDir, ensureWorkspace } from "./workspace";
 export type SkillType = "instructions" | "tool" | "folder";
 
 /** Where a skill came from: "user" (dropped/created by the user), "auto"
- *  (learned by the AI) or "hermes" (imported from a Hermes_skills folder). */
-export type SkillSource = "user" | "auto" | "hermes";
+ *  (learned by the AI), "hermes" (imported from a Hermes_skills folder) or
+ *  "learned" (recorded live in the Browser section — a browsing workflow the
+ *  user performed that Miraje can replicate via browser_replay). */
+export type SkillSource = "user" | "auto" | "hermes" | "learned";
 
 export interface SkillTool {
   name: string; // file name e.g. "count.py"
@@ -611,7 +613,7 @@ export async function scanSkills(): Promise<Skill[]> {
         tools,
         files,
         usage: state.usage[relBase] ?? 0,
-        source: opts?.source ?? (state.auto[relBase] ? "auto" : "user"),
+        source: opts?.source ?? (meta.source === "learned" ? "learned" : state.auto[relBase] ? "auto" : "user"),
         updatedAt: fs.statSync(dir).mtime.toISOString(),
       };
       // Rename doc-less tool folders to their folder name unless an explicit

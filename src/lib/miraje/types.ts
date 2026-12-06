@@ -7,6 +7,7 @@ export type ViewId =
   | "chat"
   | "research"
   | "explore"
+  | "browser"
   | "github"
   | "notes"
   | "tasks"
