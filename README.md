@@ -82,7 +82,21 @@ After conversations, Miraje quietly extracts durable facts into the **Brain** an
 
 ### Everything from v1
 
-Streaming chat with personas & profiles · Web & Deep Search modes with [n]/[D1]/[A1] citations · file attachments (images + documents, vision-described & text-extracted) · Documents library upload the AI can cite · blind Compare · Notes · Tasks · Calendar · Brain memory · Mail drafts · image Gallery · ⌘K palette · global search · themes, accents, font scale & density · full backup/restore.
+Streaming chat with personas & profiles · Web & Deep Search modes with [n]/[D1]/[A1] citations · file attachments (images + documents, vision-described & text-extracted) · Documents library upload the AI can cite · Notes · Tasks · Calendar · Brain memory · Mail drafts · image Gallery · ⌘K palette · global search · themes, accents, font scale & density · full backup/restore.
+
+### 🛟 Anti-freeze self-heal
+
+Long agent tasks (hundreds of tool rounds, big contexts, page screenshots) used to be able to leave the workspace "alive but frozen" — every section hanging until the container was restarted by hand. Miraje now guards itself:
+
+- **Server health** — `GET /api/health` reports event-loop lag, heap/RSS pressure, live agent runs and live browsers (Settings → System → *Server health* shows the same numbers live).
+- **Supervisor** — `scripts/supervisor.mjs` is the container's main process. Every 15 s it probes the server; when it stops answering, sits at ≥92% of its heap (GC thrash) or exceeds `MIRAJE_MAX_RSS_MB`, it restarts the server process. The interrupted task is saved and the chat offers **Continue task**. Typical recovery: under a minute, no manual restart.
+- **Stream hygiene** — tokens are coalesced server- and client-side, the live answer is rendered in bounded blocks (no full re-parse of a 250k-char bubble per token), screenshot browsers are closed even when a launch times out, and one agent run per conversation is enforced server-side.
+
+```bash
+# optional, in .env — see .env.example for the full list
+MIRAJE_MAX_RSS_MB=2500   # restart the server above this RSS (MB); 0 = off
+MIRAJE_HEAP_MB=1536      # V8 heap cap for small hosts; 0 = Node default
+```
 
 ## Configuration
 
@@ -94,6 +108,9 @@ Environment variables (set in `docker-compose.yml` or `.env`):
 | `DATABASE_URL`   | `file:/app/db/miraje.db`   | SQLite location (persistent volume)                 |
 | `MIRAJE_DATA_DIR`| `/app/data/workspace`      | Skills + models root (mounted from `./data`)        |
 | `MIRAJE_MAX_DOWNLOAD_MB` | `0` (no cap)       | Optional per-file download cap in MB; `0`/unset = unlimited, free disk space is the only limit |
+| `MIRAJE_MAX_RSS_MB` | `0` (off)             | Supervisor: restart the server above this RSS in MB |
+| `MIRAJE_HEAP_MB` | `0` (Node default)         | Supervisor: V8 heap cap (`--max-old-space-size`) in MB |
+| `MIRAJE_NO_SUPERVISOR` | `0`                  | `1` = plain `next start` without the self-heal supervisor |
 
 ## Development (without Docker)
 

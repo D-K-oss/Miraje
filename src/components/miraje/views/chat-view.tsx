@@ -5,6 +5,7 @@
 import {
   Children,
   isValidElement,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -347,14 +348,26 @@ function CodeCardView({ card }: { card: CodeActivityCard }) {
       </div>
       {open && (
         <div ref={scrollRef} className="max-h-64 overflow-auto">
-          <SyntaxHighlighter
-            language={card.language || "text"}
-            style={oneDark}
-            customStyle={{ margin: 0, background: "transparent", fontSize: "11px", padding: "10px 12px", minHeight: "3rem" }}
-            codeTagProps={{ style: { fontFamily: "var(--font-mono, ui-monospace, monospace)" } }}
-          >
-            {card.content || " "}
-          </SyntaxHighlighter>
+          {/* While the model is still typing a big file, highlight only the
+              finished version: re-running Prism over 30k chars on every draft
+              tick (~4/s) pinned the browser's main thread during long writes. */}
+          {card.status === "live" && card.content.length > 3000 ? (
+            <pre
+              className="font-mono text-[11px] leading-relaxed text-zinc-200"
+              style={{ margin: 0, background: "transparent", padding: "10px 12px", minHeight: "3rem", whiteSpace: "pre" }}
+            >
+              {card.content || " "}
+            </pre>
+          ) : (
+            <SyntaxHighlighter
+              language={card.language || "text"}
+              style={oneDark}
+              customStyle={{ margin: 0, background: "transparent", fontSize: "11px", padding: "10px 12px", minHeight: "3rem" }}
+              codeTagProps={{ style: { fontFamily: "var(--font-mono, ui-monospace, monospace)" } }}
+            >
+              {card.content || " "}
+            </SyntaxHighlighter>
+          )}
           {card.status === "live" && (
             <span className="inline-block px-1 pb-1 font-mono text-[11px] text-emerald-300">
               <span className="anim-pulse-soft">▍</span>
@@ -1194,6 +1207,84 @@ function MarkdownContent({
     >
       {content}
     </ReactMarkdown>
+  );
+}
+
+/* ----------------------- streaming markdown -----------------------
+ * Re-parsing a 250k-char bubble with react-markdown on EVERY token blocked
+ * the browser's main thread for most of a long run (measured: >50% of the
+ * time at 260k chars — the UI half of "long tasks freeze the app"). The
+ * text is split at its last finished block: the stable head is rendered by
+ * a memoized parser (re-parsed only when a block completes), only the small
+ * growing tail is re-parsed per update. A split never lands inside an open
+ * code fence (odd number of fence markers → move it before the fence). */
+const MemoMarkdown = memo(MarkdownContent, (a, b) => a.content === b.content && a.exec === b.exec);
+
+const STREAM_SPLIT_MIN = 4000;
+/** The streaming DOM is bounded: only the newest part of the stable head is
+ *  laid out while the answer streams (layout cost of a 250k-char DOM was the
+ *  remaining jank). The complete text renders the moment the answer is done. */
+const STREAM_HEAD_MAX = 20_000;
+
+function splitStableMarkdown(text: string): { head: string; tail: string; folded: boolean } {
+  if (text.length < STREAM_SPLIT_MIN) return { head: "", tail: text, folded: false };
+  let cut = text.lastIndexOf("\n\n");
+  if (cut <= 0) return { head: "", tail: text, folded: false };
+  cut += 2;
+  // Count fence markers before the cut: an odd count means we would split
+  // inside a code block being typed — move the cut to the fence's opening.
+  const head = text.slice(0, cut);
+  let fences = 0;
+  for (let i = head.indexOf("```"); i >= 0; i = head.indexOf("```", i + 3)) fences++;
+  if (fences % 2 === 1) {
+    cut = head.lastIndexOf("```");
+    if (cut <= 0) return { head: "", tail: text, folded: false };
+  }
+  let headText = text.slice(0, cut);
+  let folded = false;
+  if (headText.length > STREAM_HEAD_MAX) {
+    // Keep only the newest blocks of the head; the cut must not land inside
+    // a code fence either (count markers in the dropped part).
+    let from = headText.indexOf("\n\n", headText.length - STREAM_HEAD_MAX);
+    if (from > 0) {
+      from += 2;
+      let droppedFences = 0;
+      const dropped = headText.slice(0, from);
+      for (let i = dropped.indexOf("```"); i >= 0; i = dropped.indexOf("```", i + 3)) droppedFences++;
+      if (droppedFences % 2 === 1) {
+        const fenceAt = headText.lastIndexOf("```", from);
+        const fenceLineStart = fenceAt > 0 ? headText.lastIndexOf("\n", fenceAt) : -1;
+        from = fenceLineStart > 0 ? fenceLineStart + 1 : 0;
+      }
+      if (from > 0) {
+        headText = headText.slice(from);
+        folded = true;
+      }
+    }
+  }
+  return { head: headText, tail: text.slice(cut), folded };
+}
+
+function StreamingMarkdown(props: {
+  content: string;
+  exec: Record<string, ExecState>;
+  onRun: (apiLang: string, code: string) => void;
+  onClear: (key: string) => void;
+  onInput: (key: string, text: string) => void;
+  onStop: (key: string) => void;
+}) {
+  const { content, ...rest } = props;
+  const { head, tail, folded } = useMemo(() => splitStableMarkdown(content), [content]);
+  return (
+    <>
+      {folded && (
+        <p className="mb-2 text-xs italic text-muted-foreground/70">
+          Earlier text is folded while the answer streams — the complete answer appears when it finishes.
+        </p>
+      )}
+      {head ? <MemoMarkdown content={head} {...rest} /> : null}
+      <MarkdownContent content={tail} {...rest} />
+    </>
   );
 }
 
@@ -2493,7 +2584,7 @@ export default function ChatView() {
                         <>
                           {liveSources.length > 0 && <SourcesRow sources={liveSources} />}
                           <div className="md-body md-caret mt-1 text-sm">
-                            <MarkdownContent
+                            <StreamingMarkdown
                               content={streamText}
                               exec={codeExec}
                               onRun={(lang, code) => void runCodeBlock(lang, code)}

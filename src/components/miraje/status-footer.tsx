@@ -5,6 +5,7 @@ import { useMiraje, loadSettings } from "@/lib/miraje/store";
 import { useChatStream, type ChatLiveState } from "@/lib/miraje/chat-stream";
 import { NAV_ITEMS } from "./nav-config";
 import { Zap, Bot } from "lucide-react";
+import { cn } from "@/lib/utils";
 
 export function StatusFooter() {
   const { view, togglePaletteOpen } = useMiraje();
@@ -12,6 +13,41 @@ export function StatusFooter() {
   const [name, setName] = useState("");
   const liveMap: Record<string, ChatLiveState> = useChatStream((st) => st.live);
   const [nowTick, setNowTick] = useState(0);
+  // Real server liveness (the anti-freeze watchdog's probe): "online" is no
+  // longer a static label — when the server stops answering the footer says so
+  // and keeps re-checking, so the user knows a self-restart is under way
+  // instead of wondering why sections do not load.
+  const [server, setServer] = useState<"online" | "busy" | "down">("online");
+
+  useEffect(() => {
+    let alive = true;
+    let busy = false;
+    let timer = 0;
+    const tick = async () => {
+      if (busy || document.hidden) {
+        timer = window.setTimeout(tick, 3000);
+        return;
+      }
+      busy = true;
+      let next: "online" | "busy" | "down" = "down";
+      try {
+        const res = await fetch("/api/health?probe=1", { signal: AbortSignal.timeout(6000), cache: "no-store" });
+        const body = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+        next = res.ok && body?.ok !== false ? "online" : "busy";
+      } catch {
+        next = "down";
+      }
+      busy = false;
+      if (!alive) return;
+      setServer(next);
+      timer = window.setTimeout(tick, next === "online" ? 10_000 : 3000);
+    };
+    timer = window.setTimeout(tick, 1500);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   useEffect(() => {
     const sync = () => {
@@ -54,9 +90,30 @@ export function StatusFooter() {
   return (
     <footer className="mt-auto shrink-0 border-t border-border bg-background/80 backdrop-blur supports-[backdrop-filter]:bg-background/60">
       <div className="flex items-center gap-3 px-4 h-8 text-[11px] text-muted-foreground">
-        <span className="flex items-center gap-1.5">
-          <span className="size-1.5 rounded-full bg-emerald-500 anim-pulse-soft" aria-hidden />
-          Miraje online
+        <span
+          className="flex items-center gap-1.5"
+          role="status"
+          aria-live="polite"
+          title={
+            server === "down"
+              ? "The server is not answering. In Docker it restarts itself automatically — this clears within about a minute."
+              : server === "busy"
+                ? "The server is under memory or event-loop pressure (Settings → System → Server health)."
+                : "Server healthy"
+          }
+        >
+          <span
+            className={cn(
+              "size-1.5 rounded-full",
+              server === "online" ? "bg-emerald-500 anim-pulse-soft" : server === "busy" ? "bg-amber-500" : "bg-destructive animate-pulse"
+            )}
+            aria-hidden
+          />
+          {server === "online"
+            ? "Miraje online"
+            : server === "busy"
+              ? "Server under pressure — tasks may slow down"
+              : "Server not answering — restarting, hold on…"}
         </span>
         {running && (
           <>

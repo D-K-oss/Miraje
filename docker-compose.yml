@@ -43,13 +43,23 @@ services:
       - FLARESOLVERR_URL=${FLARESOLVERR_URL:-}
       - CF_BROWSER_PATH=${CF_BROWSER_PATH:-/usr/bin/chromium}
       - CF_BYPASS_TIMEOUT_MS=${CF_BYPASS_TIMEOUT_MS:-70000}
+      # Anti-freeze self-heal (scripts/supervisor.mjs): restart the server when
+      # it stops answering, sits at >=92% of its heap, or exceeds this RSS
+      # ceiling in MB (0 = off). MIRAJE_HEAP_MB caps the V8 heap
+      # (--max-old-space-size) on small hosts; 0 = Node's default.
+      - MIRAJE_MAX_RSS_MB=${MIRAJE_MAX_RSS_MB:-0}
+      - MIRAJE_HEAP_MB=${MIRAJE_HEAP_MB:-0}
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/').then(r=>process.exit(0)).catch(()=>process.exit(1))"]
+      # The supervisor heals the server itself; this healthcheck is for
+      # `docker ps` / orchestrators: it fails only when the app does not answer
+      # its liveness probe within 8 s (a restart by the supervisor is a brief
+      # blip well under retries x interval).
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/api/health?probe=1',{signal:AbortSignal.timeout(8000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
-      timeout: 10s
+      timeout: 15s
       retries: 5
-      start_period: 30s
+      start_period: 60s
 
   # Cloudflare challenge solver (optional). Enable with:
   #   docker compose --profile flaresolverr up -d

@@ -67,6 +67,8 @@ import {
   ShieldCheck,
   KeyRound,
   Clock,
+  Activity,
+  HeartPulse,
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -115,6 +117,161 @@ interface SearchTestResult {
   count: number;
   titles: string[];
   error?: string;
+}
+
+/* Miraje /api/health — the anti-freeze watchdog's numbers, live. */
+interface ServerHealth {
+  ok: boolean;
+  reasons: string[];
+  uptimeSec: number;
+  heapUsedMb: number;
+  heapLimitMb: number;
+  heapRatio: number;
+  rssMb: number;
+  loopP99Ms: number;
+  loopMaxMs: number;
+  activeRuns: number;
+  runs: { sessionId: string; rounds: number; phase: string; ageSec: number }[];
+  browsers: { live: number; launched: number; leaked: number };
+  node: string;
+  supervised: boolean;
+}
+
+function ServerHealthCard() {
+  const [health, setHealth] = useState<ServerHealth | null>(null);
+  const [unreachable, setUnreachable] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    let busy = false;
+    const tick = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const res = await fetch("/api/health", { signal: AbortSignal.timeout(8000), cache: "no-store" });
+        const data = (await res.json()) as ServerHealth;
+        if (!alive) return;
+        setHealth(data);
+        setUnreachable(false);
+      } catch {
+        if (alive) setUnreachable(true);
+      } finally {
+        busy = false;
+      }
+    };
+    void tick();
+    const iv = window.setInterval(() => void tick(), 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(iv);
+    };
+  }, []);
+
+  const heapPct = health ? Math.round(health.heapRatio * 100) : 0;
+  const lagBad = (health?.loopMaxMs ?? 0) >= 1000;
+  const uptime = health
+    ? health.uptimeSec >= 3600
+      ? `${Math.floor(health.uptimeSec / 3600)}h ${Math.round((health.uptimeSec % 3600) / 60)}m`
+      : health.uptimeSec >= 60
+        ? `${Math.floor(health.uptimeSec / 60)}m ${health.uptimeSec % 60}s`
+        : `${health.uptimeSec}s`
+    : "—";
+
+  return (
+    <Card className="rounded-xl" aria-label="Server health">
+      <CardContent className="p-6 space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Activity className="size-4 text-primary" />
+          <h2 className="text-sm font-semibold">Server health</h2>
+          <span className="text-xs text-muted-foreground">anti-freeze watchdog · live</span>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            {unreachable ? (
+              <Badge variant="destructive" className="gap-1">
+                <AlertTriangle className="size-3" /> server not answering
+              </Badge>
+            ) : health?.ok ? (
+              <Badge variant="secondary" className="gap-1">
+                <CheckCircle2 className="size-3" /> healthy
+              </Badge>
+            ) : health ? (
+              <Badge variant="destructive" className="gap-1">
+                <AlertTriangle className="size-3" /> {health.reasons[0] ?? "under pressure"}
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="gap-1">
+                <Loader2 className="size-3 animate-spin" /> checking
+              </Badge>
+            )}
+            <Badge variant={health?.supervised ? "secondary" : "outline"} className="gap-1">
+              <HeartPulse className="size-3" />
+              {health?.supervised ? "auto-restart armed" : "auto-restart: Docker only"}
+            </Badge>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="rounded-lg border border-border p-3">
+            <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Event loop</p>
+            <p className={cn("mt-1 text-lg font-semibold tabular-nums", lagBad && "text-amber-600 dark:text-amber-400")}>
+              {health ? `${health.loopMaxMs} ms` : "—"}
+            </p>
+            <p className="text-[11px] text-muted-foreground">worst delay in the last 10 s (p99 {health?.loopP99Ms ?? 0} ms)</p>
+          </div>
+          <div className="rounded-lg border border-border p-3">
+            <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Heap</p>
+            <p className={cn("mt-1 text-lg font-semibold tabular-nums", heapPct >= 80 && "text-amber-600 dark:text-amber-400")}>
+              {health ? `${health.heapUsedMb} MB` : "—"}
+            </p>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted" aria-hidden>
+              <div
+                className={cn("h-full rounded-full transition-all", heapPct >= 80 ? "bg-amber-500" : "bg-primary")}
+                style={{ width: `${Math.min(100, heapPct)}%` }}
+              />
+            </div>
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              {heapPct}% of the {health?.heapLimitMb ?? 0} MB limit · the supervisor restarts at 92%
+            </p>
+          </div>
+          <div className="rounded-lg border border-border p-3">
+            <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Process memory</p>
+            <p className="mt-1 text-lg font-semibold tabular-nums">{health ? `${health.rssMb} MB` : "—"}</p>
+            <p className="text-[11px] text-muted-foreground">RSS incl. browsers · up {uptime}</p>
+          </div>
+          <div className="rounded-lg border border-border p-3">
+            <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Agent runs · browsers</p>
+            <p className="mt-1 text-lg font-semibold tabular-nums">
+              {health ? `${health.activeRuns} · ${health.browsers.live}` : "—"}
+            </p>
+            <p className="text-[11px] text-muted-foreground">
+              {health ? `${health.browsers.launched} launched, ${health.browsers.leaked} leaked since start` : ""}
+            </p>
+          </div>
+        </div>
+
+        {health && health.runs.length > 0 ? (
+          <ul className="space-y-1" aria-label="Live agent runs">
+            {health.runs.map((r) => (
+              <li key={r.sessionId} className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-3 animate-spin text-primary" />
+                <span className="font-mono">{r.sessionId.slice(-6)}</span>
+                <span>
+                  round {r.rounds} · {r.phase} · {r.ageSec >= 60 ? `${Math.floor(r.ageSec / 60)}m ${r.ageSec % 60}s` : `${r.ageSec}s`}
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+
+        <p className="text-xs text-muted-foreground">
+          Every 15 s the container&apos;s supervisor asks this endpoint. If the server stops answering, sits at 92% of its heap (the
+          garbage-collection spiral that looks like a freeze) or exceeds <span className="font-mono">MIRAJE_MAX_RSS_MB</span>, it is
+          restarted automatically — within about a minute instead of a manual container restart. An interrupted task keeps its
+          transcript: the chat offers <strong>Continue task</strong>. Outside Docker (no supervisor) the numbers still show what the
+          server is doing.
+        </p>
+      </CardContent>
+    </Card>
+  );
 }
 
 /* Miraje /api/cf-bypass — Cloudflare bypass status + manual clearances. */
@@ -1438,6 +1595,9 @@ export function SettingsView() {
             </p>
           </CardContent>
         </Card>
+
+        {/* Server health (anti-freeze watchdog) */}
+        <ServerHealthCard />
 
         {/* Cloudflare bypass */}
         <Card className="rounded-xl">

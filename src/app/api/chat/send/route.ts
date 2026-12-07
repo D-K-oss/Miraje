@@ -171,6 +171,10 @@ const GH_READ_BUDGET = 6;
  *  and the loop ran to the 500-round cap). */
 const CLIENT_GONE_GRACE_MS = 120_000;
 
+/** Upper bound of the live answer bubble the server mirrors for the client
+ *  (chars). Above it the oldest half is dropped (mirrored with one replace). */
+const BUBBLE_CAP = 240_000;
+
 function looksLikeGiveUp(reply: string, userTask: string): boolean {
   if (!reply || reply.length > 4000) return false; // real answers are rarely a short refusal
   return GIVE_UP_RE.test(reply) && ACTION_TASK_RE.test(userTask);
@@ -346,7 +350,18 @@ export async function POST(req: NextRequest) {
       } catch {
         /* signal unavailable in this runtime — enqueue failures still catch it */
       }
-      const push = (event: string, data: unknown) => {
+      /* Token coalescing — `delta`/`thinking` events are buffered for ≤50 ms
+       * and flushed as ONE event. A reasoning model at max output tokens
+       * otherwise emits 50-100 tiny SSE events per second, and every one of
+       * them re-rendered the whole (growing) chat bubble in the browser —
+       * the UI-side half of the "long task freezes the app" report: at a
+       * 260k-char bubble the tab's main thread was blocked >50% of the time.
+       * Ordering is preserved: every other event flushes the buffer first,
+       * and the stream end flushes too. */
+      const pendingDeltas: string[] = [];
+      const pendingThinking: string[] = [];
+      let flushTimer: NodeJS.Timeout | null = null;
+      const enqueue = (event: string, data: unknown) => {
         try {
           controller.enqueue(sse(event, data));
         } catch {
@@ -355,6 +370,43 @@ export async function POST(req: NextRequest) {
             runSnap.clientGoneAt = clientGoneAt; /* client gone */
           }
         }
+      };
+      const flushPending = () => {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (pendingDeltas.length) {
+          const text = pendingDeltas.join("");
+          pendingDeltas.length = 0;
+          enqueue("delta", { text });
+        }
+        if (pendingThinking.length) {
+          const text = pendingThinking.join("");
+          pendingThinking.length = 0;
+          enqueue("thinking", { text });
+        }
+      };
+      const scheduleFlush = () => {
+        if (flushTimer) return;
+        flushTimer = setTimeout(flushPending, 50);
+        flushTimer.unref?.();
+      };
+      const push = (event: string, data: unknown) => {
+        if (event === "delta") {
+          const text = (data as { text?: string } | null)?.text;
+          if (text) pendingDeltas.push(text);
+          scheduleFlush();
+          return;
+        }
+        if (event === "thinking") {
+          const text = (data as { text?: string } | null)?.text;
+          if (text) pendingThinking.push(text);
+          scheduleFlush();
+          return;
+        }
+        flushPending();
+        enqueue(event, data);
       };
 
       type SourceRef = WebSearchResult & { kind?: "web" | "doc" | "attachment"; ref?: string };
@@ -1064,9 +1116,17 @@ ${capped}`
         let clientBubble = "";
         const pushDelta = (text: string) => {
           if (!text) return;
+          // Long runs must not grow this mirror without bound (memory). The
+          // cap is mirrored to the client with ONE replace so the server's
+          // belief of the client's text stays exact (deltas stay append-only).
+          if (clientBubble.length + text.length > BUBBLE_CAP) {
+            clientBubble = clientBubble.slice(-BUBBLE_CAP / 2) + text;
+            runSnap.streamTail = clientBubble.slice(-600);
+            runSnap.updatedAt = Date.now();
+            pushReplace(clientBubble);
+            return;
+          }
           clientBubble += text;
-          // Long runs must not grow this mirror without bound (memory).
-          if (clientBubble.length > 240_000) clientBubble = clientBubble.slice(-120_000);
           runSnap.streamTail = clientBubble.slice(-600);
           runSnap.updatedAt = Date.now();
           push("delta", { text });
@@ -1143,7 +1203,14 @@ ${capped}`
             const idx = roundText.indexOf(TOOL_FENCE_MARK);
             if (idx >= 0) {
               fenceSeen = true;
-              pushReplace(prefix + roundText.slice(0, idx).trimEnd());
+              // Reconcile the bubble to the narration before the fence. The
+              // client already holds prefix + everything pushed so far, so
+              // only the remainder is sent — a full `replace` of a 200k-char
+              // bubble on every tool round used to be most of a long run's
+              // SSE traffic AND a full re-parse of the bubble in the browser.
+              const target = prefix + roundText.slice(0, idx);
+              if (target.startsWith(clientBubble)) pushDelta(target.slice(clientBubble.length));
+              else pushReplace(target);
               return;
             }
             // Withhold a small tail — it may be the start of the fence marker.
@@ -1934,6 +2001,11 @@ ${capped}`
         // future send on this session until a container restart (the "chat
         // won't send anymore" failure mode).
         unregisterRun(sessionId);
+        try {
+          flushPending(); // never lose the last coalesced tokens
+        } catch {
+          /* client gone — nothing to flush to */
+        }
         try {
           controller.close();
         } catch {

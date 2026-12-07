@@ -286,31 +286,73 @@ export async function acquireBrowserSlot(): Promise<() => void> {
  *  must not hold the browser slot / the solver lock hostage. */
 export async function closeBrowserWatchdog(browser: { close(): Promise<void> } | null): Promise<void> {
   if (!browser) return;
+  const stats = browserStatsState();
   try {
     await Promise.race([
       browser.close(),
       new Promise<void>((resolve) => setTimeout(resolve, 8000)),
     ]);
+    stats.live = Math.max(0, stats.live - 1);
   } catch {
+    stats.live = Math.max(0, stats.live - 1);
     /* best effort — the process tree dies with the container or gets
      * reaped by the init process */
   }
 }
 
+/* Live-browser accounting — surfaced by /api/health so a leak is VISIBLE
+ * (the user can see "live: 7" climbing while the container dies) instead of
+ * being deduced from a freeze. */
+const gbs = globalThis as typeof globalThis & {
+  __mirajeBrowserStats?: { live: number; launched: number; leaked: number };
+};
+function browserStatsState() {
+  gbs.__mirajeBrowserStats ??= { live: 0, launched: 0, leaked: 0 };
+  return gbs.__mirajeBrowserStats;
+}
+export function browserStats(): { live: number; launched: number; leaked: number } {
+  const s = browserStatsState();
+  return { live: s.live, launched: s.launched, leaked: s.leaked };
+}
+
 /** Launch with a hard timeout — a wedged Chromium startup (resource
  *  exhaustion, zombie pile-up) fails fast as null instead of hanging the
  *  caller (and its lock) forever. Generic over the browser type so both the
- *  Cloudflare solver and the screenshot module can use it. */
+ *  Cloudflare solver and the screenshot module can use it.
+ *
+ * LEAK FIX: the timeout only gives up WAITING — the launch itself keeps
+ *  running underneath, and a Chromium that comes up late used to stay alive
+ *  forever with nobody holding a reference (one leaked browser per timed-out
+ *  launch: hundreds of MB each, the "freezes after a few iterations" leak).
+ *  The late browser is now closed the moment it resolves. */
 export async function launchBrowserWatchdog<B>(
   pw: { launch(opts: Record<string, unknown>): Promise<B> },
   opts: Record<string, unknown>,
   timeoutMs = 45_000
 ): Promise<B | null> {
+  const stats = browserStatsState();
+  stats.launched++;
+  let launch: Promise<B>;
   try {
-    return await Promise.race([
-      pw.launch(opts),
+    launch = pw.launch(opts);
+  } catch {
+    return null;
+  }
+  try {
+    const browser = await Promise.race([
+      launch,
       new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
     ]);
+    if (browser) {
+      stats.live++;
+      return browser;
+    }
+    stats.leaked++;
+    // Nobody will ever use this browser — close it when it finally comes up.
+    launch
+      .then((late) => closeBrowserWatchdog(late as unknown as { close(): Promise<void> }))
+      .catch(() => {});
+    return null;
   } catch {
     return null;
   }

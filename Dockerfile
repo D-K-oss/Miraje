@@ -128,6 +128,7 @@ COPY --from=builder /app/next.config.ts ./next.config.ts
 # ---------------------------------------------------------------
 COPY --from=builder /app/.git ./.git
 COPY --from=builder /app/src ./src
+COPY --from=builder /app/scripts ./scripts
 COPY --from=builder /app/tsconfig.json ./tsconfig.json
 COPY --from=builder /app/postcss.config.mjs ./postcss.config.mjs
 COPY --from=builder /app/bun.lock ./bun.lock
@@ -143,4 +144,11 @@ VOLUME ["/app/db", "/app/data"]
 # directly with node (node_modules/prisma/build/index.js is what
 # node_modules/.bin/prisma points to — no bunx, no npx, no network
 # access needed at boot; bun is present for skills + the updater).
-CMD ["sh", "-c", "node node_modules/prisma/build/index.js db push --skip-generate --accept-data-loss && exec node node_modules/next/dist/bin/next start -p 8000 -H 0.0.0.0"]
+#
+# ANTI-FREEZE: scripts/supervisor.mjs is the container's main process. It
+# runs `next start` as a child and probes /api/health every 15 s; a server
+# that stops answering (or sits at ≥92% of its heap limit, or above
+# MIRAJE_MAX_RSS_MB) is restarted automatically — the app self-heals in
+# under a minute instead of waiting for a manual container restart.
+# Set MIRAJE_NO_SUPERVISOR=1 for the plain `next start` behaviour.
+CMD ["sh", "-c", "node node_modules/prisma/build/index.js db push --skip-generate --accept-data-loss && exec node scripts/supervisor.mjs"]

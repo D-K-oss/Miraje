@@ -195,6 +195,50 @@ function appendMessageTo(sessionId: string, msg: ChatMessage): void {
   });
 }
 
+/* ---------------------------- token batching ----------------------------
+ * Streamed chunks arrive 20-60×/s (the server coalesces at 50 ms; bursts
+ * still cross events). Every store update re-renders the chat bubble, so
+ * `delta`/`thinking` chunks are folded into ONE store update per ~60 ms.
+ * `replace`/`done` define the bubble's whole text and discard what is
+ * pending; the end-of-stream paths flush first so no streamed text is lost. */
+const tokenBuffers = new Map<string, { text: string; reasoning: string; timer: number | null }>();
+const TOKEN_FLUSH_MS = 60;
+
+function flushTokens(sessionId: string): void {
+  const buf = tokenBuffers.get(sessionId);
+  if (!buf) return;
+  if (buf.timer !== null) {
+    window.clearTimeout(buf.timer);
+    buf.timer = null;
+  }
+  const text = buf.text;
+  const reasoning = buf.reasoning;
+  buf.text = "";
+  buf.reasoning = "";
+  if (!text && !reasoning) return;
+  patchLive(sessionId, (cur) => ({
+    ...(text ? { streamText: cur.streamText + text } : {}),
+    ...(reasoning ? { reasoningText: (cur.reasoningText + reasoning).slice(0, 40_000) } : {}),
+  }));
+}
+
+function bufferTokens(sessionId: string, kind: "text" | "reasoning", chunk: string): void {
+  let buf = tokenBuffers.get(sessionId);
+  if (!buf) {
+    buf = { text: "", reasoning: "", timer: null };
+    tokenBuffers.set(sessionId, buf);
+  }
+  buf[kind] += chunk;
+  if (buf.timer === null) buf.timer = window.setTimeout(() => flushTokens(sessionId), TOKEN_FLUSH_MS);
+}
+
+function dropTokens(sessionId: string): void {
+  const buf = tokenBuffers.get(sessionId);
+  if (!buf) return;
+  if (buf.timer !== null) window.clearTimeout(buf.timer);
+  tokenBuffers.delete(sessionId);
+}
+
 /** Push a bottom-right notification for a finished / failed run. */
 function pushNotification(sessionId: string, kind: "done" | "error", preview: string): void {
   const live = useChatStream.getState().live[sessionId];
@@ -258,11 +302,12 @@ function applyStreamEvent(sessionId: string, block: string): void {
   } else if (event === "title") {
     useChatStream.setState((s) => ({ sessionsVersion: s.sessionsVersion + 1 }));
   } else if (event === "thinking") {
-    if (typeof obj.text === "string" && obj.text) {
-      patchLive(sessionId, (cur) => ({ reasoningText: (cur.reasoningText + obj.text).slice(0, 40_000) }));
-    }
+    if (typeof obj.text === "string" && obj.text) bufferTokens(sessionId, "reasoning", obj.text);
   } else if (event === "replace") {
-    if (typeof obj.text === "string") patchLive(sessionId, { streamText: obj.text });
+    if (typeof obj.text === "string") {
+      dropTokens(sessionId);
+      patchLive(sessionId, { streamText: obj.text });
+    }
   } else if (event === "sources") {
     if (Array.isArray(obj.results)) {
       const refs = obj.results as SourceRef[];
@@ -321,10 +366,9 @@ function applyStreamEvent(sessionId: string, block: string): void {
       patchLive(sessionId, { steps });
     }
   } else if (event === "delta") {
-    if (typeof obj.text === "string") {
-      patchLive(sessionId, (cur) => ({ streamText: cur.streamText + obj.text }));
-    }
+    if (typeof obj.text === "string" && obj.text) bufferTokens(sessionId, "text", obj.text);
   } else if (event === "done") {
+    dropTokens(sessionId);
     const msg: ChatMessage = {
       id: typeof obj.messageId === "string" ? obj.messageId : crypto.randomUUID(),
       sessionId,
@@ -352,6 +396,7 @@ function applyStreamEvent(sessionId: string, block: string): void {
     pushNotification(sessionId, "done", msg.content);
   } else if (event === "error") {
     const msg = typeof obj.message === "string" ? obj.message : "Generation failed";
+    flushTokens(sessionId); // keep every token that already streamed
     patchLive(sessionId, { running: false, error: msg, finishedAt: Date.now() });
     useChatStream.setState((s) => ({ sessionsVersion: s.sessionsVersion + 1 }));
     pushNotification(sessionId, "error", msg);
@@ -418,6 +463,7 @@ async function runStream(run: QueuedRun): Promise<void> {
       for (const block of blocks) applyStreamEvent(sessionId, block);
     }
     // Stream ended without a done/error event (e.g. server closed early).
+    flushTokens(sessionId);
     const cur = useChatStream.getState().live[sessionId];
     if (cur?.running) {
       patchLive(sessionId, { running: false, finishedAt: Date.now() });
@@ -439,6 +485,7 @@ async function runStream(run: QueuedRun): Promise<void> {
     }
   } catch (err) {
     const aborted = err instanceof DOMException && err.name === "AbortError";
+    flushTokens(sessionId);
     const live = useChatStream.getState().live[sessionId];
     if (aborted && live) {
       // User pressed Stop: keep the partial answer as a local message, then
@@ -466,6 +513,7 @@ async function runStream(run: QueuedRun): Promise<void> {
       toast.error(msg);
     }
   } finally {
+    dropTokens(sessionId);
     aborters.delete(sessionId);
     activeSessionId = null;
     pumpQueue();
