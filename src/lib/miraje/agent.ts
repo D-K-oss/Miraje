@@ -92,7 +92,6 @@ If a tool fails, errors, crashes, or returns something useless:
 # Workspace skills — how to choose and use them
 
 - When the request matches a workspace skill, USE that skill (use_skill, then run_skill for its scripts) instead of redoing its work by hand.
-- Browser-learned skills (marked "browser-learned" — web workflows the user recorded live in the Browser section) are replicated with browser_replay {"id": "<skill id>"}: it drives Miraje's real browser through the recorded navigations, clicks and typing; the user can watch it run live in the Browser section. Recorded passwords are never part of a replay.
 - Not sure which skill fits, or nothing obviously matches? Call find_skill with the user's task phrasing — it reads every skill and ranks the closest matches with reasons.
 - If a skill's script crashes, is unknown, or outputs nonsense, do NOT create a new skill as a workaround. Repair loop: read_skill_file to inspect the source, write_skill_file to fix the bug, then run_skill again — repeat until it works.
 - Only call create_skill when NO existing skill is close to the task AND the need is genuinely reusable. If a similar skill exists, use or fix it instead; create_skill refuses near-duplicates unless you pass "force": true.
@@ -854,35 +853,6 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
         ok: true,
         summary: `${skills} skills, ${tasks} open tasks…`,
         payload: `Workspace: ${notes} notes, ${docs} documents, ${tasks} open tasks, ${events} events, ${chats} chats, ${memories} memories, ${skills} active skills.`,
-      };
-    },
-  },
-  browser_replay: {
-    desc: "browser_replay {id} — replay a browser-learned skill (a web workflow the user recorded live in the Browser section: navigations, clicks, typed text, keys, scrolls) in Miraje's real browser, step by step. The user can watch it live in the Browser section. Use it for skills marked 'browser-learned' in the skill catalog.",
-    handler: async (args) => {
-      const id = argStr(args, "id");
-      if (!id) {
-        return { ok: false, summary: "missing id", payload: "Error: provide the skill 'id' to replay (from the skill catalog)." };
-      }
-      const rb = await import("./remote-browser");
-      const started = await rb.startReplay(id);
-      if (!started.ok || !started.started) {
-        return {
-          ok: false,
-          summary: `replay not started: ${started.error ?? "unknown"}`,
-          payload: `Could not replay "${id}": ${started.error ?? "unknown error"}.`,
-        };
-      }
-      const last = await rb.awaitReplay();
-      if (!last) {
-        return { ok: true, summary: "replay running", payload: `Replay of "${id}" is running — watch it live in the Browser section.` };
-      }
-      return {
-        ok: last.ok,
-        summary: `replayed ${last.steps} step${last.steps === 1 ? "" : "s"}${last.ok ? " — ok" : " — stopped early"}`,
-        payload: last.ok
-          ? `Replay of "${last.skill}" finished — ${last.steps} steps executed in Miraje's live browser (visible in the Browser section).`
-          : `Replay of "${last.skill}" stopped at step ${last.steps}: ${last.error ?? "unknown error"}.`,
       };
     },
   },
