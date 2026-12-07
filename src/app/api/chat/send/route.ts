@@ -21,7 +21,7 @@ import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
-import { setGithubChatContext } from "@/lib/miraje/github";
+import { setGithubChatContext, finishIssueTasksForSession } from "@/lib/miraje/github";
 import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, registerRun, unregisterRun, RUN_WATCH_KEEPALIVE_MS, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
@@ -1984,6 +1984,9 @@ ${capped}`
           const taskFailed = stoppedByUser || budgetExhausted;
           void learnFromExchange(finalUserContent, finalAnswer, { failed: taskFailed }).catch(() => {});
         }
+        // "Assign to Miraje" bookkeeping: the issue's task row gets its final
+        // status + the pull request the run opened (GitHub → Issues tab).
+        void finishIssueTasksForSession(sessionId, stoppedByUser ? "stopped" : "done").catch(() => {});
       } catch (err) {
         // FAIL-SAFE — the run died (persistent provider failure, bug…):
         // persist its transcript as an interrupted task so the "Continue
@@ -1994,6 +1997,7 @@ ${capped}`
         } catch {
           /* best-effort */
         }
+        void finishIssueTasksForSession(sessionId, "failed", errMsg).catch(() => {});
         push("error", { message: errMsg });
       } finally {
         clearChatStop(sessionId);

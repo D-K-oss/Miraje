@@ -242,6 +242,31 @@ model GithubRepo {
   pushedAt      String         @default("")
   lastSyncedAt  DateTime       @default(now())
   activity      GithubActivity[]
+  issueTasks    GithubIssueTask[]
+}
+
+// "Assign to Miraje" — a GitHub issue handed to the coding agent (the
+// Copilot-style issue → pull request flow). The row links the issue to the
+// chat that works on it (live progress, transcript, Continue task) and, when
+// the run ends, to the pull request it opened.
+model GithubIssueTask {
+  id         String       @id @default(cuid())
+  repoId     String
+  repo       GithubRepo   @relation(fields: [repoId], references: [id], onDelete: Cascade)
+  number     Int
+  title      String       @default("")
+  url        String       @default("")
+  sessionId  String       @default("") // the chat working on the issue
+  status     String       @default("running") // running | done | stopped | failed
+  prUrl      String       @default("")
+  prNumber   Int          @default(0)
+  error      String       @default("")
+  startedAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+  finishedAt DateTime?
+
+  @@index([repoId, number])
+  @@index([sessionId, status])
 }
 
 // One agent execution in a chat: the IN-LOOP transcript (assistant tool

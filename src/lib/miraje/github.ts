@@ -15,7 +15,9 @@
 
 import { db } from "@/lib/db";
 
-const API = "https://api.github.com";
+/** GitHub REST base. GITHUB_API_URL points the integration at a GitHub
+ *  Enterprise Server (e.g. https://github.company.com/api/v3); unset = github.com. */
+const API = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
 const GH_HEADERS = {
   Accept: "application/vnd.github+json",
   "X-GitHub-Api-Version": "2022-11-28",
@@ -819,4 +821,157 @@ export async function updateChangelog(fullName: string, token: string, branch: s
     branch,
   });
   return { entry: entry.trim(), commitSha: res.commitSha, url: res.url };
+}
+
+/* ------------------------- issue → pull request ------------------------- */
+/* "Assign to Miraje" — the Copilot-style coding agent flow: a GitHub issue
+ * is handed to the agent, which explores the repository, implements the
+ * change on a branch, commits, and opens a pull request that closes the
+ * issue. The chat that does the work is a normal agent run (live activity,
+ * to-do plan, transcript, Continue task); the GithubIssueTask row links the
+ * issue to that chat and, once the run ends, to the pull request. */
+
+/** One issue with its body (the list endpoint omits nothing we need, but the
+ *  single-issue endpoint is the honest source for the task prompt). */
+export async function getIssue(fullName: string, token: string, number: number): Promise<GhIssue & { body?: string; created_at?: string; updated_at?: string }> {
+  return gh<GhIssue & { body?: string; created_at?: string; updated_at?: string }>(
+    token,
+    `/repos/${fullName}/issues/${number}`,
+    { timeoutMs: 20_000 }
+  );
+}
+
+/** The task prompt handed to the agent. Plain, ordered, and explicit about the
+ *  deliverable (a pull request) so the loop's write/PR verification gates
+ *  engage — the model may not end with a tutorial. */
+export function buildIssueTaskPrompt(input: {
+  fullName: string;
+  defaultBranch: string;
+  number: number;
+  title: string;
+  body: string;
+  labels: string[];
+  url: string;
+  author: string;
+}): string {
+  const body = (input.body || "").trim().slice(0, 6000) || "(no description provided)";
+  return (
+    `Resolve GitHub issue #${input.number} in ${input.fullName} and open a pull request for it.\n\n` +
+    `ISSUE #${input.number}: ${input.title}\n` +
+    `${input.author ? `Opened by @${input.author}. ` : ""}${input.labels.length ? `Labels: ${input.labels.join(", ")}. ` : ""}${input.url}\n\n` +
+    `--- Issue description ---\n${body}\n--- End of description ---\n\n` +
+    `Work on the default branch "${input.defaultBranch}" as the base. Steps:\n` +
+    `1. Understand the request and locate the relevant code (github_list_files, github_read_file, github_search_code). Read enough of the surrounding code to match its style and conventions.\n` +
+    `2. Implement the change with github_commit_files — it creates the branch (use "miraje/issue-${input.number}" as the branch name), commits every file and opens the pull request in one call. Give the PR a short, descriptive pr_title starting with "Fix #${input.number}: " or "Add #${input.number}: " and a pr_body that summarizes what changed and why, ending with "Closes #${input.number}".\n` +
+    `3. Verify your work: github_verify_pr / github_list_prs, and if the repository runs checks, github_pr_checks — fix anything that fails and push again to the same branch.\n` +
+    `4. Finish with a short report: what you changed, the pull request number and link, and anything a maintainer should review.\n\n` +
+    `Rules: change only what the issue needs — no unrelated refactors or formatting sweeps. Never force-push, delete branches or merge. If the issue is ambiguous in a way that changes the scope significantly, implement the most reasonable interpretation and state the assumption in the PR body. Do not stop at a plan: the deliverable is the pull request.`
+  );
+}
+
+export interface IssueTaskRow {
+  id: string;
+  repoId: string;
+  number: number;
+  title: string;
+  url: string;
+  sessionId: string;
+  status: string;
+  prUrl: string;
+  prNumber: number;
+  error: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+export function serializeIssueTask(t: {
+  id: string;
+  repoId: string;
+  number: number;
+  title: string;
+  url: string;
+  sessionId: string;
+  status: string;
+  prUrl: string;
+  prNumber: number;
+  error: string;
+  startedAt: Date;
+  updatedAt: Date;
+  finishedAt: Date | null;
+}): IssueTaskRow {
+  return {
+    id: t.id,
+    repoId: t.repoId,
+    number: t.number,
+    title: t.title,
+    url: t.url,
+    sessionId: t.sessionId,
+    status: t.status,
+    prUrl: t.prUrl,
+    prNumber: t.prNumber,
+    error: t.error,
+    startedAt: t.startedAt.toISOString(),
+    updatedAt: t.updatedAt.toISOString(),
+    finishedAt: t.finishedAt ? t.finishedAt.toISOString() : null,
+  };
+}
+
+/** The agent run for a chat ended — close its issue tasks and attach the
+ *  pull request the run opened (found through the GitHub activity log the
+ *  tools write). Fire-and-forget from the chat route; never throws. */
+export async function finishIssueTasksForSession(
+  sessionId: string,
+  status: "done" | "stopped" | "failed",
+  error = ""
+): Promise<void> {
+  try {
+    // "stopped" rows are included: a task reaped as never-started (queued
+    // longer than the reap window) can still run to completion later.
+    const tasks = await db.githubIssueTask.findMany({ where: { sessionId, status: { in: ["running", "stopped"] } } });
+    if (!tasks.length) return;
+    const pr = await db.githubActivity.findFirst({
+      where: { sessionId, kind: "pull_request", refUrl: { contains: "/pull/" } },
+      orderBy: { createdAt: "desc" },
+    });
+    const prUrl = pr?.refUrl ?? "";
+    const prNumber = Number(prUrl.match(/\/pull\/(\d+)/)?.[1] ?? 0);
+    await db.githubIssueTask.updateMany({
+      where: { id: { in: tasks.map((t) => t.id) } },
+      data: {
+        status: prUrl && status !== "failed" ? "done" : status,
+        prUrl,
+        prNumber,
+        error: error.slice(0, 500),
+        finishedAt: new Date(),
+      },
+    });
+  } catch {
+    /* bookkeeping only — the chat result is unaffected */
+  }
+}
+
+/** A task row is created when the issue is assigned, before the client starts
+ *  the run. If that never happens (tab closed in between, request lost) the
+ *  row would stay "running" forever and block re-assigning the issue. A row
+ *  whose chat has no live server-side run (registry heartbeat) and is older
+ *  than a minute is a corpse → "stopped", which the UI offers to continue. */
+export async function reapStaleIssueTasks(): Promise<number> {
+  try {
+    const { getActiveRun } = await import("./agent-config");
+    const cutoff = new Date(Date.now() - 60_000);
+    const rows = await db.githubIssueTask.findMany({ where: { status: "running", startedAt: { lt: cutoff } } });
+    let reaped = 0;
+    for (const row of rows) {
+      if (getActiveRun(row.sessionId)) continue;
+      await db.githubIssueTask.update({
+        where: { id: row.id },
+        data: { status: "stopped", error: "The task never started or the server restarted — continue it in chat", finishedAt: new Date() },
+      });
+      reaped++;
+    }
+    return reaped;
+  } catch {
+    return 0;
+  }
 }

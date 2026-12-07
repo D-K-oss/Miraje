@@ -37,10 +37,12 @@ import {
   Trash2,
   X,
   XCircle,
+  Bot,
 } from "lucide-react";
 
 import { apiGet, apiSend, relativeTime } from "@/lib/miraje/api";
 import { useMiraje } from "@/lib/miraje/store";
+import { useChatStream } from "@/lib/miraje/chat-stream";
 import type {
   GithubAccountInfo,
   GithubActivityItem,
@@ -647,6 +649,7 @@ function RepoDetail({
           <TabsList className="h-9 rounded-lg">
             <TabsTrigger value="overview" className="rounded-md text-xs">Overview</TabsTrigger>
             <TabsTrigger value="code" className="rounded-md text-xs">Code</TabsTrigger>
+            <TabsTrigger value="issues" className="rounded-md text-xs">Issues</TabsTrigger>
             <TabsTrigger value="pulls" className="rounded-md text-xs">
               Pull requests
               {data.pulls.filter((p) => p.state === "open").length > 0 && (
@@ -749,6 +752,11 @@ function RepoDetail({
             <FileBrowser repoId={repoId} defaultBranch={repo.defaultBranch} branches={data.branches} />
           </TabsContent>
 
+          {/* Issues — assign one to the coding agent (issue → pull request) */}
+          <TabsContent value="issues">
+            <IssuesPanel repoId={repoId} fullName={repo.fullName} defaultBranch={repo.defaultBranch} />
+          </TabsContent>
+
           {/* Pull requests + verifications */}
           <TabsContent value="pulls">
             {data.pulls.length === 0 ? (
@@ -813,6 +821,318 @@ function RepoDetail({
             <RepoTasks list={`github:${repo.fullName}`} />
           </TabsContent>
         </Tabs>
+      )}
+    </div>
+  );
+}
+
+/* --------------------- issues → pull requests (agent) -------------------- */
+
+interface IssueRow {
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  comments: number;
+  labels: string[];
+}
+
+interface IssueTask {
+  id: string;
+  number: number;
+  sessionId: string;
+  status: "running" | "done" | "stopped" | "failed" | string;
+  prUrl: string;
+  prNumber: number;
+  error: string;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+interface AssignResponse {
+  task: IssueTask;
+  sessionId: string;
+  sessionTitle: string;
+  prompt: string;
+}
+
+const ISSUE_BRANCH_LABEL = "Assign to Miraje";
+
+function IssueTaskBadge({ task }: { task: IssueTask }) {
+  if (task.status === "running") {
+    return (
+      <Badge variant="secondary" className="gap-1 font-normal">
+        <Loader2 className="size-3 animate-spin" /> working — follow in chat
+      </Badge>
+    );
+  }
+  if (task.prUrl) {
+    return (
+      <a href={task.prUrl} target="_blank" rel="noreferrer" className="inline-flex">
+        <Badge className="gap-1 border-emerald-500/30 bg-emerald-500/10 font-normal text-emerald-600 dark:text-emerald-400">
+          <GitPullRequest className="size-3" /> pull request #{task.prNumber} opened
+        </Badge>
+      </a>
+    );
+  }
+  if (task.status === "done") {
+    return (
+      <Badge variant="outline" className="font-normal">
+        finished — no pull request opened
+      </Badge>
+    );
+  }
+  if (task.status === "stopped") {
+    return (
+      <Badge variant="outline" className="font-normal text-amber-600 dark:text-amber-400">
+        interrupted — continue in chat
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="destructive" className="font-normal" title={task.error}>
+      failed
+    </Badge>
+  );
+}
+
+/** The Copilot-style flow: pick an issue, Miraje implements it on a branch and
+ *  opens a pull request. Work happens in a normal chat (live activity, to-do
+ *  plan, transcript); this panel tracks the issue → chat → PR link. */
+function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; fullName: string; defaultBranch: string }) {
+  const [issues, setIssues] = useState<IssueRow[] | null>(null);
+  const [tasks, setTasks] = useState<IssueTask[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [assigning, setAssigning] = useState<number | null>(null);
+  const [query, setQuery] = useState("");
+
+  const load = useCallback(
+    async (tasksOnly: boolean) => {
+      try {
+        const res = await apiGet<{ issues: IssueRow[] | null; tasks: IssueTask[] }>(
+          `/api/github/issues?repoId=${encodeURIComponent(repoId)}${tasksOnly ? "&tasksOnly=1" : ""}`
+        );
+        if (res.issues) setIssues(res.issues);
+        setTasks(res.tasks);
+        setError(null);
+      } catch (err) {
+        if (!tasksOnly) setError(err instanceof Error ? err.message : "Could not load issues");
+      }
+    },
+    [repoId]
+  );
+
+  useEffect(() => {
+    setIssues(null);
+    setTasks([]);
+    void load(false);
+  }, [load]);
+
+  const anyRunning = tasks.some((t) => t.status === "running");
+  useEffect(() => {
+    if (!anyRunning) return;
+    const iv = window.setInterval(() => void load(true), 6000);
+    return () => window.clearInterval(iv);
+  }, [anyRunning, load]);
+
+  const byNumber = new Map(tasks.map((t) => [t.number, t]));
+
+  const assign = async (issue: IssueRow) => {
+    setAssigning(issue.number);
+    try {
+      const res = await fetch("/api/github/issues/assign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoId, number: issue.number }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<AssignResponse> & { error?: string; activeTask?: IssueTask };
+      if (res.status === 409 && data.sessionId) {
+        // Already in progress (another tab / earlier click) — open that chat.
+        toast.info(`Miraje is already working on #${issue.number}`);
+        useMiraje.getState().openChat(data.sessionId);
+        return;
+      }
+      if (!res.ok || !data.sessionId || !data.prompt) throw new Error(data.error || `Could not assign issue #${issue.number}`);
+      const userMessage = {
+        id: crypto.randomUUID(),
+        sessionId: data.sessionId,
+        role: "user" as const,
+        content: data.prompt,
+        model: "",
+        createdAt: new Date().toISOString(),
+      };
+      useChatStream.getState().startStream({
+        sessionId: data.sessionId,
+        content: data.prompt,
+        attachmentIds: [],
+        userMessage,
+        model: "miraje-core",
+        sessionTitle: data.sessionTitle,
+      });
+      toast.success(`Miraje is on issue #${issue.number} — watch it work in Chat`);
+      void load(true);
+      useMiraje.getState().openChat(data.sessionId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not assign the issue");
+    } finally {
+      setAssigning(null);
+    }
+  };
+
+  const filtered = (issues ?? []).filter(
+    (i) =>
+      !query.trim() ||
+      i.title.toLowerCase().includes(query.trim().toLowerCase()) ||
+      String(i.number) === query.trim().replace("#", "") ||
+      i.labels.some((l) => l.toLowerCase().includes(query.trim().toLowerCase()))
+  );
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-border bg-card/60 p-4">
+        <div className="flex flex-wrap items-start gap-3">
+          <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+            <Bot className="size-4" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold">Assign an issue to Miraje</p>
+            <p className="mt-0.5 text-sm text-muted-foreground">
+              Pick an open issue. Miraje reads it, explores <span className="font-mono text-xs">{fullName}</span>, implements the
+              change on a <span className="font-mono text-xs">miraje/issue-N</span> branch based on{" "}
+              <span className="font-mono text-xs">{defaultBranch}</span>, commits and opens a pull request that closes the issue.
+              You watch every step live in Chat and can stop or continue the task there.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[220px] flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter issues by title, label or #number"
+            aria-label="Filter issues"
+            className="h-8 rounded-lg pl-8 text-xs"
+          />
+        </div>
+        <Button variant="outline" size="sm" className="h-8 rounded-lg text-xs" onClick={() => void load(false)}>
+          <RefreshCw className="size-3.5" /> Refresh
+        </Button>
+        {anyRunning && (
+          <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <Loader2 className="size-3 animate-spin" /> {tasks.filter((t) => t.status === "running").length} issue task
+            {tasks.filter((t) => t.status === "running").length === 1 ? "" : "s"} running — status refreshes automatically
+          </span>
+        )}
+      </div>
+
+      {error && <p className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
+
+      {!issues && !error && (
+        <div className="space-y-2">
+          <div className="h-14 animate-pulse rounded-xl bg-muted" />
+          <div className="h-14 animate-pulse rounded-xl bg-muted" />
+          <div className="h-14 animate-pulse rounded-xl bg-muted" />
+        </div>
+      )}
+
+      {issues && issues.length === 0 && (
+        <p className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
+          No open issues in this repository. Create one on GitHub, then refresh here.
+        </p>
+      )}
+
+      {issues && issues.length > 0 && filtered.length === 0 && (
+        <p className="text-sm text-muted-foreground">No issue matches “{query}”.</p>
+      )}
+
+      {issues && filtered.length > 0 && (
+        <ul className="max-h-[60vh] space-y-2 overflow-y-auto pr-1" aria-label="Open issues">
+          {filtered.map((i) => {
+            const task = byNumber.get(i.number);
+            const running = task?.status === "running";
+            return (
+              <li key={i.number} className="rounded-xl border border-border bg-card px-3.5 py-3">
+                <div className="flex flex-wrap items-start gap-3">
+                  <CircleDot className="mt-0.5 size-4 shrink-0 text-emerald-500" />
+                  <div className="min-w-0 flex-1">
+                    <a href={i.url} target="_blank" rel="noreferrer" className="block break-words text-sm font-medium hover:text-primary hover:underline">
+                      <span className="font-mono text-xs text-muted-foreground">#{i.number}</span> {i.title}
+                    </a>
+                    <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                      {i.author && <span>opened by {i.author}</span>}
+                      {i.comments > 0 && <span>· {i.comments} comment{i.comments === 1 ? "" : "s"}</span>}
+                      {i.labels.map((l) => (
+                        <span key={l} className="rounded-full border border-border bg-secondary/60 px-1.5 py-px text-[10px]">
+                          {l}
+                        </span>
+                      ))}
+                    </p>
+                    {task && (
+                      <p className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                        <IssueTaskBadge task={task} />
+                        <span>started {relativeTime(task.startedAt)}</span>
+                        <button
+                          type="button"
+                          onClick={() => useMiraje.getState().openChat(task.sessionId)}
+                          className="inline-flex items-center gap-1 text-primary hover:underline"
+                        >
+                          <MessageSquare className="size-3" /> open chat
+                        </button>
+                      </p>
+                    )}
+                  </div>
+                  <Button
+                    variant={task?.prUrl ? "outline" : "default"}
+                    size="sm"
+                    className="h-8 shrink-0 rounded-lg text-xs"
+                    disabled={running || assigning !== null}
+                    onClick={() => void assign(i)}
+                    aria-label={`${ISSUE_BRANCH_LABEL}: issue #${i.number}`}
+                  >
+                    {assigning === i.number ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : running ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Bot className="size-3.5" />
+                    )}
+                    {running ? "Working…" : task ? "Run again" : ISSUE_BRANCH_LABEL}
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {tasks.length > 0 && (
+        <section aria-label="Recent issue tasks">
+          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">Recent issue tasks</h3>
+          <ul className="space-y-1.5">
+            {[...tasks]
+              .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
+              .slice(0, 8)
+              .map((t) => (
+                <li key={t.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-card/60 px-3 py-2 text-xs">
+                  <span className="font-mono text-muted-foreground">#{t.number}</span>
+                  <a href={`https://github.com/${fullName}/issues/${t.number}`} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate hover:text-primary hover:underline">
+                    {issues?.find((i) => i.number === t.number)?.title ?? `issue #${t.number}`}
+                  </a>
+                  <IssueTaskBadge task={t} />
+                  <button
+                    type="button"
+                    onClick={() => useMiraje.getState().openChat(t.sessionId)}
+                    className="text-primary hover:underline"
+                  >
+                    chat
+                  </button>
+                </li>
+              ))}
+          </ul>
+        </section>
       )}
     </div>
   );
