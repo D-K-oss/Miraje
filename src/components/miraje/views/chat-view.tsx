@@ -1314,6 +1314,7 @@ interface GhManualPr {
   branch?: string;
   files?: string[];
   commits?: string[];
+  aheadBy?: number;
   existingPr?: { number: number; url: string };
 }
 
@@ -1330,7 +1331,8 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
   const [open, setOpen] = useState(false);
   const [manual, setManual] = useState<GhManualPr | null>(null);
   const [creating, setCreating] = useState(false);
-  const [createdPr, setCreatedPr] = useState<{ number: number; url: string } | null>(null);
+  const [createdPr, setCreatedPr] = useState<{ number: number; url: string; existed?: boolean } | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
   const wasRunning = useRef(false);
 
@@ -1359,6 +1361,7 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
     setLog([]);
     setManual(null);
     setCreatedPr(null);
+    setCreateError(null);
     setDismissed(false);
     void loadLog();
     void checkManual();
@@ -1384,26 +1387,41 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
 
   const createPr = async () => {
     setCreating(true);
+    setCreateError(null);
     try {
       const res = await fetch("/api/github/manual-pr", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId }),
       });
-      const data = (await res.json().catch(() => ({}))) as { pr?: { number: number; url: string }; logMessage?: string; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        pr?: { number: number; url: string };
+        alreadyExisted?: boolean;
+        logMessage?: string;
+        error?: string;
+      };
       if (!res.ok || !data.pr) throw new Error(data.error || "Could not create the pull request");
-      setCreatedPr(data.pr);
+      setCreatedPr({ ...data.pr, existed: data.alreadyExisted });
       setManual(null);
       if (data.logMessage) onPrCreated({ id: crypto.randomUUID(), content: data.logMessage });
-      toast.success(`Pull request #${data.pr.number} created from the work done so far`);
+      toast.success(
+        data.alreadyExisted
+          ? `Pull request #${data.pr.number} already existed — linked`
+          : `Pull request #${data.pr.number} created from the work done so far`
+      );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not create the pull request");
+      const message = err instanceof Error ? err.message : "Could not create the pull request";
+      setCreateError(message);
+      toast.error(message);
+      // The state on GitHub changed under us (merged branch, deleted branch…) —
+      // re-analyze so the card reflects the real situation.
+      void checkManual();
     } finally {
       setCreating(false);
     }
   };
 
-  if (!log.length && !manual?.available && !createdPr) return null;
+  if (!log.length && !manual?.available && !createdPr && !createError) return null;
 
   return (
     <div className="mx-auto w-full px-4 pb-2" style={{ maxWidth }}>
@@ -1411,11 +1429,24 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-400">
           <CheckCircle2 className="size-4 shrink-0" />
           <span className="min-w-0 flex-1">
-            Pull request #{createdPr.number} created from the unfinished task —{" "}
-            <a href={createdPr.url} target="_blank" rel="noreferrer" className="underline hover:text-foreground">
-              open it on GitHub
-            </a>
-            . The log below tells Miraje it is incomplete and what was done so far.
+            {createdPr.existed ? (
+              <>
+                A pull request for this branch <strong>already existed</strong> —{" "}
+                <a href={createdPr.url} target="_blank" rel="noreferrer" className="underline hover:text-foreground">
+                  PR #{createdPr.number} on GitHub
+                </a>{" "}
+                is now linked to the task.
+              </>
+            ) : (
+              <>
+                Pull request #{createdPr.number} created from the unfinished task —{" "}
+                <a href={createdPr.url} target="_blank" rel="noreferrer" className="underline hover:text-foreground">
+                  open it on GitHub
+                </a>
+                .
+              </>
+            )}{" "}
+            The log below tells Miraje it is incomplete and what was done so far.
           </span>
         </div>
       ) : manual?.available && manual.branch && !dismissed ? (
@@ -1424,7 +1455,8 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
           <span className="min-w-0 flex-1">
             The task ended <strong>without a pull request</strong> — work is sitting on{" "}
             <span className="font-mono text-xs">{manual.branch}</span>
-            {manual.files?.length ? ` (${manual.files.length} file${manual.files.length === 1 ? "" : "s"}: ${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""})` : ""}.
+            {manual.aheadBy ? ` (${manual.aheadBy} commit${manual.aheadBy === 1 ? "" : "s"} ahead of ${manual.repo?.defaultBranch ?? "main"}` : " ("}
+            {manual.files?.length ? `${manual.files.length} file${manual.files.length === 1 ? "" : "s"}: ${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""}` : "no file changes"}).
           </span>
           <Button
             variant="default"
@@ -1440,7 +1472,27 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
             <X className="size-3.5" />
           </Button>
         </div>
+      ) : manual && !manual.available && manual.existingPr && !dismissed ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-secondary/30 px-3.5 py-2.5 text-sm">
+          <GitPullRequest className="size-4 shrink-0 text-emerald-500" />
+          <span className="min-w-0 flex-1">
+            This branch already has an open pull request —{" "}
+            <a href={manual.existingPr.url} target="_blank" rel="noreferrer" className="underline hover:text-foreground">
+              PR #{manual.existingPr.number} on GitHub
+            </a>
+            {manual.reason ? ` · ${manual.reason}` : ""}
+          </span>
+          <Button variant="ghost" size="icon" className="size-7 shrink-0" aria-label="Dismiss" onClick={() => setDismissed(true)}>
+            <X className="size-3.5" />
+          </Button>
+        </div>
       ) : null}
+
+      {createError && !createdPr && (
+        <p role="alert" className="mb-2 break-words rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+          {createError}
+        </p>
+      )}
 
       {log.length > 0 && (
         <div className="mt-2 overflow-hidden rounded-xl border border-border/70 bg-secondary/20">

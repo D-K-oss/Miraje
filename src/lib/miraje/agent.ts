@@ -295,11 +295,13 @@ function findSimilarSkills(name: string, description: string, skills: Skill[]): 
 const GITHUB_CHEATSHEET = `# GitHub cheat-sheet (real repo names come from github_list_repos — always "owner/name")
 
 ## 1. Push a change / fix a bug (THE standard flow — read, then ONE call)
-Step A — read what you will change:
+Step A — read what you will change (SEVERAL files in ONE call):
 \`\`\`tool
-{"name":"github_read_file","args":{"repo":"owner/name","path":"src/app.ts","branch":"main"}}
+{"name":"github_read_files","args":{"repo":"owner/name","paths":["src/app.ts","src/lib/x.ts"]}}
 \`\`\`
-(find files with github_search_code {"repo":"…","query":"parseConfig"} or github_list_files {"repo":"…","path":"src"})
+(one file: github_read_file {"repo":"…","path":"src/app.ts","branch":"main"})
+- A REPO MAP block in your context = the FULL cached file list — pick exact paths from it and read directly, NO listing round needed.
+- No map? find files with github_search_code {"repo":"…","query":"parseConfig"} or github_list_files {"repo":"…","path":"src"}
 
 Step B — push it. ONE call = feature branch + commits + verified PR:
 \`\`\`tool
@@ -331,8 +333,10 @@ It re-reads the PR and confirms "MERGED" — believe only that.
 
 ## 2. Explore / review a repository
 - github_list_repos {} — every repo you can manage
+- REPO MAP (cached, injected in context) — the whole default-branch file list; prefer it over listing
+- github_read_files {"repo":"…","paths":["…","…"]} — several files in ONE round
 - github_list_files {"repo":"…","branch":"main","path":"src"} — one directory
-- github_read_file {"repo":"…","path":"…","branch":"…"} — file content
+- github_read_file {"repo":"…","path":"…","branch":"…"} — single file content
 - github_list_commits {"repo":"…","branch":"main"} — history; github_get_commit {"repo":"…","sha":"abc1234"} — one commit with diff
 - github_compare {"repo":"…","base":"main","head":"feature/x"} — diff between branches/commits (review BEFORE opening a PR)
 - github_pr_diff {"repo":"…","pr":12} — the exact diff of a PR
@@ -1000,6 +1004,61 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
       });
     },
   },
+  github_read_files: {
+    desc:
+      "github_read_files {\"repo\": \"owner/name\", \"paths\": [\"src/a.ts\", \"src/b.ts\", \"README.md\"], \"branch\": \"main\"} — read SEVERAL files in ONE call (up to 8; pick them from the REPO MAP when it is in context). Much faster than one github_read_file round per file.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const branch = argStrAny(args, ["branch", "ref"]) || repo.defaultBranch;
+        const raw = args.paths ?? args.files ?? args.list;
+        const paths = (Array.isArray(raw) ? raw : [raw])
+          .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+          .map((p) => p.trim())
+          .slice(0, 8);
+        const single = argStrAny(args, ["path", "file", "filename"]);
+        if (!paths.length && single) paths.push(single);
+        if (!paths.length) {
+          return {
+            ok: false,
+            summary: "no paths to read",
+            payload:
+              `Error: github_read_files needs 'paths' (array of file paths) — example:\n` +
+              `{"name":"github_read_files","args":{"repo":"${repo.fullName}","paths":["src/app.ts","src/auth.ts"]}}`,
+          };
+        }
+        // Parallel reads — one tool round instead of N sequential ones.
+        const results = await Promise.allSettled(
+          paths.map((p) => gh.readFile(repo.fullName, account.token, p, branch, 100_000))
+        );
+        const parts: string[] = [];
+        let okCount = 0;
+        results.forEach((r, i) => {
+          if (r.status === "fulfilled") {
+            okCount++;
+            parts.push(
+              `FILE ${paths[i]} @ ${repo.fullName}:${branch} (${r.value.size} B${r.value.truncated ? ", TRUNCATED" : ""}):\n\n` +
+              "```\n" + r.value.content + "\n```"
+            );
+          } else {
+            const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
+            parts.push(`FILE ${paths[i]} — ERROR: ${msg}`);
+          }
+        });
+        return {
+          ok: okCount > 0,
+          summary: `${okCount}/${paths.length} files read`,
+          payload:
+            `${okCount} of ${paths.length} requested files (${repo.fullName}:${branch}):\n\n` +
+            parts.join("\n\n") +
+            (okCount < paths.length ? "\n\n(The files marked ERROR do not exist at that path/branch — check the REPO MAP / exact path and retry.)" : ""),
+        };
+      });
+    },
+  },
   github_create_branch: {
     desc: "github_create_branch {\"repo\": \"owner/name\", \"branch\": \"feature/x\", \"from\": \"main\"} — create a new branch (from defaults to the default branch).",
     requires: "github",
@@ -1291,6 +1350,9 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
           refUrl: pr.html_url,
           payload: { number: num, method, verified: true },
         });
+        // The default branch just moved — refresh the cached repo map so the
+        // next task on this repo starts from the merged state.
+        gh.maybeBuildRepoMap(repo, true);
         return {
           ok: true,
           summary: `PR #${num} merged ✓`,
@@ -2126,9 +2188,9 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
         "# GitHub — recipes (follow EXACTLY; \"repo\" is always \"owner/name\" from github_list_repos)",
         "",
         "## Push a change / fix a bug (THE standard flow — 2 calls)",
-        "1. Read the file(s) you will change:",
-        '   {"name":"github_read_file","args":{"repo":"owner/name","path":"src/app.ts","branch":"main"}}',
-        "   (find files with github_search_code or github_list_files)",
+        "1. Read the file(s) you will change — SEVERAL at once in ONE call:",
+        '   {"name":"github_read_files","args":{"repo":"owner/name","paths":["src/app.ts","src/lib/x.ts"]}}',
+        "   (a single file: github_read_file. When a REPO MAP block is in your context it IS the file listing — skip listing/searching and pick exact paths from it. Otherwise find files with github_search_code or github_list_files.)",
         "2. Push it — ONE call creates the branch, commits every file AND opens the PR:",
         '   {"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/app.ts","content":"…FULL new file content…"}],"message":"fix: what changed","pr_title":"Short title","pr_body":"What and why"}}',
         '   Omit "branch" → auto-created; pass "branch":"fix/x" to push MORE commits to an existing branch — its open PR updates automatically (no new PR).',
@@ -2136,10 +2198,11 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
         "4. Merge only when checks pass AND the user approved: github_merge_pr.",
         "",
         "## Other operations",
-        "- Explore: github_list_repos → github_list_files → github_read_file; history: github_list_commits / github_get_commit / github_compare (diff vs previous commit / between branches); PRs: github_list_prs / github_pr_diff; issues: github_list_issues / github_create_issue.",
+        "- Explore: github_list_repos → (REPO MAP when cached) → github_read_files; history: github_list_commits / github_get_commit / github_compare (diff vs previous commit / between branches); PRs: github_list_prs / github_pr_diff; issues: github_list_issues / github_create_issue.",
         "- Changelog: github_update_changelog. Fork: github_fork. Cleanup: github_delete_branch (never the default).",
         "",
         "## Rules",
+        "- SPEED: read several files in ONE github_read_files call; with a REPO MAP in context go straight to github_read_files on the exact paths — no listing round needed. A GITHUB WORK LOG block lists files already read/modified — never re-read them.",
         "- READING BUDGET: a change task needs at most ~5 read calls (list/search/read). After that STOP reading and PUSH the change — github_commit_files with the FULL new file contents. Reading forever is NOT doing the task; the write IS.",
         "- NEVER write to the default branch (main/master) — github_commit_files handles feature branches for you.",
         "- If you cannot find a file after 5 read/search calls, commit what makes sense on a fresh branch and iterate with follow-up commits on that branch.",
@@ -2237,6 +2300,10 @@ const TOOL_ALIASES: Record<string, string> = {
   github_ls: "github_list_files",
   github_read: "github_read_file",
   github_cat: "github_read_file",
+  read_files: "github_read_files",
+  github_read_multiple: "github_read_files",
+  github_read_many: "github_read_files",
+  github_read_all: "github_read_files",
   github_branch: "github_create_branch",
   github_write: "github_write_file",
   github_commit: "github_write_file",

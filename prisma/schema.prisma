@@ -241,6 +241,14 @@ model GithubRepo {
   defaultBranch String         @default("main")
   pushedAt      String         @default("")
   lastSyncedAt  DateTime       @default(now())
+  // Repo map — the WHOLE default-branch file list, inspected ONCE via the
+  // git trees API and cached so the agent never has to re-explore the repo:
+  // with the map injected it knows immediately which files to work on.
+  mapSha        String         @default("") // tree sha the map was built from
+  mapJson       String         @default("") // [{path,size}] capped at 6000 files
+  mapFiles      Int            @default(0)
+  mapTruncated  Boolean        @default(false) // GitHub truncated the tree (>100k entries)
+  mapUpdatedAt  DateTime?
   activity      GithubActivity[]
   issueTasks    GithubIssueTask[]
 }

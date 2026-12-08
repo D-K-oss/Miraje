@@ -65,7 +65,17 @@ export async function gh<T = unknown>(
   if (!res.ok) {
     const msg =
       (typeof body?.message === "string" && body.message) || `GitHub API error ${res.status}`;
-    throw new GithubError(msg, res.status);
+    // GitHub 422s say just "Validation Failed" — the actual reason lives in
+    // the errors[] array ("No commits between main and x", "A pull request
+    // already exists for …"). Without it the user gets a useless message.
+    const details = Array.isArray(body?.errors)
+      ? body.errors
+          .map((e) => (typeof e === "string" ? e : e && typeof e === "object" && "message" in e ? String((e as { message?: unknown }).message ?? "") : ""))
+          .filter(Boolean)
+          .join("; ")
+          .slice(0, 300)
+      : "";
+    throw new GithubError(details ? `${msg}: ${details}` : msg, res.status);
   }
   return body as T;
 }
@@ -247,9 +257,17 @@ export async function resolveRepo(nameOrFullName: string) {
   const key = clean.toLowerCase();
   const all = await db.githubRepo.findMany({ where: { accountId: account.id } });
   const byFull = all.find((r) => r.fullName.toLowerCase() === key);
-  if (byFull) return { account, repo: byFull };
+  if (byFull) {
+    // First touch of a repo (or a >6h-old map) → inspect the whole repo in
+    // the background; the NEXT github task starts with the full file map.
+    maybeBuildRepoMap(byFull);
+    return { account, repo: byFull };
+  }
   const byName = all.filter((r) => r.name.toLowerCase() === key);
-  if (byName.length === 1) return { account, repo: byName[0] };
+  if (byName.length === 1) {
+    maybeBuildRepoMap(byName[0]);
+    return { account, repo: byName[0] };
+  }
   if (byName.length > 1) {
     throw new GithubError(
       `Ambiguous repository "${nameOrFullName}" — matched ${byName.map((r) => r.fullName).join(", ")}. Use the full owner/name.`,
@@ -261,6 +279,188 @@ export async function resolveRepo(nameOrFullName: string) {
     `Repository "${nameOrFullName}" is not in the connected account's repositories (synced: ${all.length}). If it should be accessible, ask the user to check the token's access or press Sync in the GitHub section.`,
     404
   );
+}
+
+/* ------------------------------ repo map -------------------------------- */
+
+export interface RepoMapFile {
+  path: string;
+  size: number;
+}
+
+export interface RepoMap {
+  repoId: string;
+  fullName: string;
+  defaultBranch: string;
+  files: RepoMapFile[];
+  truncated: boolean;
+  treeSha: string;
+  updatedAt: string | null;
+}
+
+/** Repos currently being scanned (one build at a time per repo). */
+const buildingMaps = new Set<string>();
+
+/** Inspect the WHOLE repository once — one recursive git-trees call — and
+ *  cache every file + size on the repo row. Every later GitHub task starts
+ *  with this map already in context: the agent knows immediately which
+ *  files exist and which to work on, instead of listing directories round
+ *  after round. */
+export async function buildRepoMap(repoId: string): Promise<RepoMap> {
+  const account = await getGithubAccount();
+  if (!account) throw new GithubError("No GitHub account connected.", 400);
+  const repo = await db.githubRepo.findFirst({ where: { id: repoId, accountId: account.id } });
+  if (!repo) throw new GithubError("Repository not found.", 404);
+  const res = await gh<{ sha: string; truncated?: boolean; tree?: Array<{ path: string; type: string; size?: number }> }>(
+    account.token,
+    `/repos/${repo.fullName}/git/trees/${encodeURIComponent(repo.defaultBranch)}?recursive=1`,
+    { timeoutMs: 45_000 }
+  );
+  const files = (res.tree ?? [])
+    .filter((e) => e.type === "blob")
+    .map((e) => ({ path: e.path, size: e.size ?? 0 }))
+    .slice(0, 6000);
+  const map: RepoMap = {
+    repoId: repo.id,
+    fullName: repo.fullName,
+    defaultBranch: repo.defaultBranch,
+    files,
+    truncated: Boolean(res.truncated) || files.length >= 6000,
+    treeSha: res.sha ?? "",
+    updatedAt: new Date().toISOString(),
+  };
+  await db.githubRepo.update({
+    where: { id: repo.id },
+    data: {
+      mapSha: map.treeSha,
+      mapJson: JSON.stringify(files),
+      mapFiles: files.length,
+      mapTruncated: map.truncated,
+      mapUpdatedAt: new Date(),
+    },
+  });
+  return map;
+}
+
+/** Read the cached map (no API calls) — the repo detail "map" panel and the
+ *  model context both use this. Null when the repo was never inspected. */
+export async function getRepoMap(repoId: string): Promise<RepoMap | null> {
+  const repo = await db.githubRepo.findUnique({ where: { id: repoId } });
+  if (!repo || !repo.mapJson) return null;
+  let files: RepoMapFile[] = [];
+  try {
+    const parsed = JSON.parse(repo.mapJson) as RepoMapFile[];
+    if (Array.isArray(parsed)) files = parsed.filter((f) => f && typeof f.path === "string");
+  } catch {
+    return null;
+  }
+  return {
+    repoId: repo.id,
+    fullName: repo.fullName,
+    defaultBranch: repo.defaultBranch,
+    files,
+    truncated: repo.mapTruncated,
+    treeSha: repo.mapSha,
+    updatedAt: repo.mapUpdatedAt ? repo.mapUpdatedAt.toISOString() : null,
+  };
+}
+
+/** Lazily (re)build a repo's map in the background: when it is missing, or
+ *  older than the TTL. Fire-and-forget by design — the caller never waits. */
+export function maybeBuildRepoMap(
+  repo: { id: string; mapUpdatedAt: Date | null; mapFiles: number },
+  force = false
+): void {
+  if (buildingMaps.has(repo.id)) return;
+  const stale =
+    !repo.mapUpdatedAt || repo.mapFiles <= 0 || Date.now() - repo.mapUpdatedAt.getTime() > 6 * 60 * 60 * 1000;
+  if (!force && !stale) return;
+  buildingMaps.add(repo.id);
+  void buildRepoMap(repo.id)
+    .catch(() => {
+      /* offline / rate limit — the cached map (if any) stays; next task retries */
+    })
+    .finally(() => buildingMaps.delete(repo.id));
+}
+
+function formatSize(bytes: number): string {
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)}MB`;
+  if (bytes >= 1000) return `${(bytes / 1000).toFixed(1)}kB`;
+  return `${bytes}B`;
+}
+
+/** Render the cached map as a compact system-prompt block: files grouped by
+ *  directory with sizes. Capped at ~7 kB — enough for the agent to pick
+ *  exact paths, small enough to leave room for the actual work. */
+export function renderRepoMap(map: RepoMap, maxBytes = 7000): string {
+  const groups = new Map<string, RepoMapFile[]>();
+  for (const f of map.files) {
+    const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
+    if (!groups.has(dir)) groups.set(dir, []);
+    groups.get(dir)!.push(f);
+  }
+  const dirs = [...groups.keys()].sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b)));
+  const lines: string[] = [];
+  let truncatedRender = false;
+  for (const d of dirs) {
+    if (lines.join("\n").length > maxBytes) {
+      truncatedRender = true;
+      break;
+    }
+    const label = d ? `${d}/` : "/";
+    lines.push(`${label} — ${groups.get(d)!.map((f) => `${f.path} (${formatSize(f.size)})`).join(", ")}`);
+  }
+  const age = map.updatedAt ? `cached ${new Date(map.updatedAt).toISOString().slice(0, 16).replace("T", " ")}Z` : "cached";
+  return (
+    `REPO MAP — ${map.fullName} @ ${map.defaultBranch} (${map.files.length} files, ${age}${map.truncated ? ", very large repo — list truncated by GitHub" : ""})\n` +
+    `This is the FULL file list of the default branch — it REPLACES listing/searching: pick the exact paths you need and read them directly (several at once with github_read_files). Files already read/modified in this conversation are listed in the GITHUB WORK LOG — do not re-read them.\n` +
+    lines.join("\n") +
+    (truncatedRender ? `\n(render capped — the cached map has ${map.files.length} files; github_list_files on a directory shows the rest)` : "")
+  );
+}
+
+/** The repo this conversation is working on, best-effort: newest GitHub
+ *  activity → assigned issue task → repo mentioned in the user's message. */
+export async function sessionRepo(sessionId: string, lastUserContent = ""): Promise<{ id: string; mapUpdatedAt: Date | null; mapFiles: number } | null> {
+  const act = await db.githubActivity.findFirst({
+    where: { sessionId },
+    orderBy: { createdAt: "desc" },
+    select: { repoId: true },
+  });
+  let repo = act ? await db.githubRepo.findUnique({ where: { id: act.repoId } }) : null;
+  if (!repo) {
+    const task = await db.githubIssueTask.findFirst({
+      where: { sessionId },
+      orderBy: { startedAt: "desc" },
+    });
+    if (task) repo = await db.githubRepo.findUnique({ where: { id: task.repoId } });
+  }
+  if (!repo && lastUserContent) {
+    const lower = lastUserContent.toLowerCase();
+    const all = await db.githubRepo.findMany({ select: { id: true, fullName: true } });
+    const hit = all.find((r) => lower.includes(r.fullName.toLowerCase()));
+    if (hit) repo = await db.githubRepo.findUnique({ where: { id: hit.id } });
+  }
+  if (!repo) return null;
+  return { id: repo.id, mapUpdatedAt: repo.mapUpdatedAt, mapFiles: repo.mapFiles };
+}
+
+/** System-prompt block with the cached repo map for a GitHub-ish run.
+ *  Empty string when there is nothing cached yet (the first github_* tool
+ *  call triggers a background build, so the NEXT run has it). */
+export async function repoMapContext(sessionId: string, lastUserContent = ""): Promise<string> {
+  try {
+    const target = await sessionRepo(sessionId, lastUserContent);
+    if (!target) return "";
+    // Map too old (the default branch moved since) — refresh in the
+    // background but still serve the cached one this run: it beats nothing.
+    maybeBuildRepoMap(target);
+    const map = await getRepoMap(target.id);
+    if (!map || !map.files.length) return "";
+    return renderRepoMap(map);
+  } catch {
+    return "";
+  }
 }
 
 /* --------------------------- git data helpers --------------------------- */
@@ -1024,7 +1224,11 @@ export async function recordGithubWork(
       [args?.repo, args?.repository, args?.full_name]
         .map((v) => (typeof v === "string" ? v : ""))
         .find(Boolean) ?? "";
-    const path = typeof args?.path === "string" ? args.path : "";
+    // Multi-file reads carry the list in "paths" — keep every file visible.
+    const pathList = Array.isArray(args?.paths)
+      ? (args!.paths as unknown[]).filter((p): p is string => typeof p === "string").slice(0, 8)
+      : [];
+    const path = typeof args?.path === "string" ? args.path : pathList.join(", ");
     const branch = typeof args?.branch === "string" ? args.branch : "";
     const num = [args?.pr, args?.number, args?.issue]
       .map((v) => (typeof v === "number" ? `#${v}` : ""))
@@ -1094,6 +1298,7 @@ export interface ManualPrAnalysis {
   branch?: string;
   files?: string[];
   commits?: string[];
+  aheadBy?: number;
   existingPr?: { number: number; url: string };
 }
 
@@ -1163,6 +1368,7 @@ export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalys
 
   // Prefer the newest branch that is NOT a default branch and actually has files.
   const candidates = [...branchFiles.keys()].reverse();
+  let skipReason = "";
   for (const branch of candidates) {
     const repo = await db.githubRepo.findUnique({ where: { id: repoOfBranch.get(branch) ?? "" } });
     if (!repo) continue;
@@ -1183,21 +1389,53 @@ export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalys
     } catch {
       /* offline — still allow creating the PR */
     }
-    return {
-      available: true,
-      reason: "",
-      repo: { id: repo.id, fullName: repo.fullName, defaultBranch: repo.defaultBranch, htmlUrl: repo.htmlUrl },
-      branch,
-      files: [...(branchFiles.get(branch) ?? [])],
-      commits: branchCommits.get(branch) ?? [],
-    };
+    // REALITY CHECK — the activity log says commits exist, but GitHub is the
+    // source of truth: a branch deleted after a merge, or one with no changes
+    // ahead of the default branch, makes PR creation fail with a bare
+    // "Validation Failed". Only offer branches that verifiably carry work.
+    try {
+      const cmp = await compareRefs(repo.fullName, account.token, repo.defaultBranch, branch);
+      if (cmp.aheadBy <= 0) {
+        skipReason = `"${branch}" has no changes ahead of ${repo.defaultBranch} on GitHub anymore (the work may already be merged)`;
+        continue;
+      }
+      return {
+        available: true,
+        reason: "",
+        repo: { id: repo.id, fullName: repo.fullName, defaultBranch: repo.defaultBranch, htmlUrl: repo.htmlUrl },
+        branch,
+        files: [...(branchFiles.get(branch) ?? [])],
+        commits: branchCommits.get(branch) ?? [],
+        aheadBy: cmp.aheadBy,
+      };
+    } catch (err) {
+      if (err instanceof GithubError && err.status >= 400 && err.status < 500) {
+        // 404/422 — the branch (or the base) genuinely does not exist anymore.
+        skipReason = `"${branch}" no longer exists on GitHub (it may have been merged and deleted)`;
+        continue;
+      }
+      // Network / GitHub trouble: stay optimistic, createPull will report.
+      return {
+        available: true,
+        reason: "",
+        repo: { id: repo.id, fullName: repo.fullName, defaultBranch: repo.defaultBranch, htmlUrl: repo.htmlUrl },
+        branch,
+        files: [...(branchFiles.get(branch) ?? [])],
+        commits: branchCommits.get(branch) ?? [],
+      };
+    }
   }
-  return { available: false, reason: "The only committed branch is the repository's default branch — nothing to pull." };
+  return {
+    available: false,
+    reason:
+      skipReason ||
+      "The only committed branch is the repository's default branch — nothing to pull.",
+  };
 }
 
 /** Create the manual PR + the chat log message the AI will see on its next
  *  turn (the PR is incomplete; here is exactly what was done so far). */
-export async function createManualPr(sessionId: string): Promise<{ pr: { number: number; url: string }; logMessage: string; branch: string; repo: string; messageId: string }> {
+export async function createManualPr(sessionId: string): Promise<{ pr: { number: number; url: string }; logMessage: string; branch: string; repo: string; messageId: string; alreadyExisted: boolean }> {
   const analysis = await analyzeManualPr(sessionId);
   if (!analysis.available || !analysis.repo || !analysis.branch) {
     throw new GithubError(analysis.reason || "No pull request can be created from this task's work.", 400);
@@ -1206,6 +1444,28 @@ export async function createManualPr(sessionId: string): Promise<{ pr: { number:
   if (!account) throw new GithubError("No GitHub account connected.", 400);
   const repo = await db.githubRepo.findUnique({ where: { id: analysis.repo!.id } });
   if (!repo) throw new GithubError("Repository not found.", 404);
+
+  // FINAL REALITY CHECK — the analysis ran seconds ago, but the branch may
+  // have been merged or deleted in between. Fail with a clear, actionable
+  // reason instead of GitHub's bare "Validation Failed".
+  try {
+    const cmp = await compareRefs(repo.fullName, account.token, analysis.repo.defaultBranch, analysis.branch);
+    if (cmp.aheadBy <= 0) {
+      throw new GithubError(
+        `Branch "${analysis.branch}" no longer has changes ahead of ${analysis.repo.defaultBranch} on GitHub — the work may already be merged. Ask Miraje in chat to continue the task instead.`,
+        400
+      );
+    }
+  } catch (err) {
+    if (err instanceof GithubError && err.status === 400) throw err;
+    if (err instanceof GithubError && (err.status === 404 || err.status === 422)) {
+      throw new GithubError(
+        `Branch "${analysis.branch}" (or base "${analysis.repo.defaultBranch}") no longer exists on GitHub — it may have been merged and its branch deleted. Nothing to turn into a pull request.`,
+        400
+      );
+    }
+    /* network/5xx — attempt the creation; createPull reports if it fails */
+  }
 
   const work = await githubWorkLog(sessionId, 60).catch(() => []);
   const reads = work.filter((w) => w.kind === "read" && w.path).map((w) => w.path);
@@ -1232,14 +1492,36 @@ export async function createManualPr(sessionId: string): Promise<{ pr: { number:
     `${reads.length ? `- files read: ${[...new Set(reads)].join(", ")}` : ""}${remainingNote}`
   ).slice(0, 6000);
 
-  const pr = await createPull({
-    fullName: repo.fullName,
-    token: account.token,
-    head: analysis.branch,
-    base: analysis.repo.defaultBranch,
-    title,
-    body,
-  });
+  let pr: GhPull;
+  let alreadyExisted = false;
+  try {
+    pr = await createPull({
+      fullName: repo.fullName,
+      token: account.token,
+      head: analysis.branch,
+      base: analysis.repo.defaultBranch,
+      title,
+      body,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Someone (or a parallel run) opened the PR between the analysis and
+    // this call — GitHub 422s. Adopt the existing PR instead of failing.
+    if (/already exists/i.test(msg)) {
+      const open = await listPulls(repo.fullName, account.token, "open").catch(() => []);
+      const match = open.find((x) => x.head?.ref === analysis.branch);
+      if (!match) throw err;
+      pr = match;
+      alreadyExisted = true;
+    } else if (/no commits between|head sha/i.test(msg)) {
+      throw new GithubError(
+        `GitHub refused the pull request: "${analysis.branch}" has no changes ahead of ${analysis.repo.defaultBranch} (its commits may already be merged). Continue the task in chat instead.`,
+        400
+      );
+    } else {
+      throw err;
+    }
+  }
   const prUrl = pr.html_url;
 
   // The PR shows up in the repo's AI activity, attributed to this chat.
@@ -1247,24 +1529,26 @@ export async function createManualPr(sessionId: string): Promise<{ pr: { number:
   await recordActivity({
     repoId: repo.id,
     kind: "pull_request",
-    title: `Manual PR #${pr.number}: ${commitsList[0] ?? "task work"}`,
-    detail: `${analysis.branch} → ${analysis.repo.defaultBranch} (created manually — task incomplete)`,
+    title: `${alreadyExisted ? "Linked existing" : "Manual"} PR #${pr.number}: ${commitsList[0] ?? "task work"}`,
+    detail: `${analysis.branch} → ${analysis.repo.defaultBranch} (${alreadyExisted ? "already existed — linked" : "created manually"}, task incomplete)`,
     refUrl: prUrl,
-    payload: { number: pr.number, head: analysis.branch, base: analysis.repo.defaultBranch, manual: true },
+    payload: { number: pr.number, head: analysis.branch, base: analysis.repo.defaultBranch, manual: true, alreadyExisted },
   });
   await db.githubWorkLog.create({
     data: {
       sessionId,
       repo: repo.fullName,
       kind: "pr",
-      detail: `manual pr · #${pr.number} ${analysis.branch} → ${analysis.repo.defaultBranch} (task incomplete)`,
+      detail: `manual pr · #${pr.number} ${analysis.branch} → ${analysis.repo.defaultBranch} (${alreadyExisted ? "already existed — linked" : "task incomplete"})`,
       branch: analysis.branch,
       ok: true,
     },
   }).catch(() => {});
 
   const logMessage = (
-    `[GITHUB LOG] A pull request was created MANUALLY by the user because the previous task did not finish.\n` +
+    (alreadyExisted
+      ? `[GITHUB LOG] The user linked this task's branch to an ALREADY-OPEN pull request on GitHub (it was created outside this task).\n`
+      : `[GITHUB LOG] A pull request was created MANUALLY by the user because the previous task did not finish.\n`) +
     `Repository: ${repo.fullName} — PR #${pr.number}: ${prUrl}\n` +
     `Branch: ${analysis.branch} → ${analysis.repo.defaultBranch}\n\n` +
     `What was done so far:\n` +
@@ -1281,5 +1565,5 @@ export async function createManualPr(sessionId: string): Promise<{ pr: { number:
   // An "Assign to Miraje" issue task on this chat gets its PR link too.
   await finishIssueTasksForSession(sessionId, "done").catch(() => {});
 
-  return { pr: { number: pr.number, url: prUrl }, logMessage, branch: analysis.branch, repo: repo.fullName, messageId: msg.id };
+  return { pr: { number: pr.number, url: prUrl }, logMessage, branch: analysis.branch, repo: repo.fullName, messageId: msg.id, alreadyExisted };
 }

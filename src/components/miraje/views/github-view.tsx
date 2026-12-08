@@ -24,6 +24,7 @@ import {
   ExternalLink,
   FileText,
   Folder,
+  Map as MapIcon,
   CircleDot,
   GitCommitHorizontal,
   GitFork,
@@ -247,6 +248,147 @@ function ConnectCard({ onConnected }: { onConnected: () => void }) {
 }
 
 /* ------------------------------ repo detail ----------------------------- */
+
+interface RepoMapFileEntry {
+  path: string;
+  size: number;
+}
+
+interface RepoMapData {
+  fullName: string;
+  defaultBranch: string;
+  files: RepoMapFileEntry[];
+  count: number;
+  truncated: boolean;
+  treeSha: string;
+  updatedAt: string | null;
+}
+
+/** The cached repository map — the WHOLE default-branch file list inspected
+ *  once. The same cache the AI gets in context on GitHub tasks, so it knows
+ *  immediately which files to work on. Searchable here, re-scannable when
+ *  the default branch moved. */
+function RepoMapPanel({ repoId }: { repoId: string }) {
+  const [map, setMap] = useState<RepoMapData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [scanning, setScanning] = useState(false);
+  const [q, setQ] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const res = await apiGet<{ map: RepoMapData | null }>(`/api/github/repos/${repoId}/map`);
+      setMap(res.map);
+    } catch {
+      /* the file browser below still works without the map */
+    } finally {
+      setLoading(false);
+    }
+  }, [repoId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const scan = async () => {
+    setScanning(true);
+    try {
+      const res = await apiSend<{ map: RepoMapData }>(`/api/github/repos/${repoId}/map`, "POST", {});
+      setMap(res.map);
+      toast.success(`Repository inspected — ${res.map.count} file${res.map.count === 1 ? "" : "s"} cached`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not scan the repository");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const filtered = q.trim()
+    ? map?.files.filter((f) => f.path.toLowerCase().includes(q.trim().toLowerCase())) ?? []
+    : map?.files ?? [];
+
+  if (loading) {
+    return (
+      <div className="mb-4 rounded-xl border border-border/70 bg-card/50 px-3.5 py-3 text-sm text-muted-foreground">
+        <Loader2 className="mr-2 size-3.5 animate-spin" /> Loading the repository map…
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-label="Repository map"
+      className="mb-4 overflow-hidden rounded-xl border border-border/70 bg-card/50"
+    >
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3.5 py-2.5">
+        <MapIcon className="size-4 shrink-0 text-primary" />
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-medium">Repository map</p>
+          <p className="text-[11px] leading-4 text-muted-foreground">
+            {map ? (
+              <>
+                Inspected once · {map.count} file{map.count === 1 ? "" : "s"} on <span className="font-mono">{map.defaultBranch}</span>
+                {map.updatedAt ? ` · ${relativeTime(map.updatedAt)}` : ""}
+                {map.truncated ? " · very large repo (list truncated)" : ""} — this cached index is what the AI sees on GitHub tasks, so it jumps straight to the right files.
+              </>
+            ) : (
+              "Not inspected yet — scan it once and every AI task on this repository starts with the full file list."
+            )}
+          </p>
+        </div>
+        <div className="relative w-full sm:w-56">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder={map ? `Search ${map.count} files…` : "Search files…"}
+            disabled={!map}
+            className="h-8 rounded-lg pl-8 text-xs"
+            aria-label="Search the repository map"
+          />
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8 shrink-0 rounded-lg text-xs"
+          disabled={scanning}
+          onClick={() => void scan()}
+        >
+          {scanning ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+          {scanning ? "Scanning…" : map ? "Re-scan" : "Inspect repository"}
+        </Button>
+      </div>
+      {map && filtered.length > 0 && (
+        <ul
+          aria-label="Cached repository files"
+          className="max-h-64 space-y-px overflow-y-auto border-t border-border/60 px-2 py-1.5"
+        >
+          {filtered.slice(0, 400).map((f) => (
+            <li
+              key={f.path}
+              className="flex items-center gap-2 rounded-md px-1.5 py-1 text-xs hover:bg-secondary/50"
+            >
+              <FileText className="size-3 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate font-mono">{f.path}</span>
+              <span className="shrink-0 tabular-nums text-[10px] text-muted-foreground">
+                {f.size >= 1000 ? `${(f.size / 1000).toFixed(1)} kB` : `${f.size} B`}
+              </span>
+            </li>
+          ))}
+          {filtered.length > 400 && (
+            <li className="px-1.5 py-1 text-[11px] text-muted-foreground">
+              … {filtered.length - 400} more file{filtered.length - 400 === 1 ? "" : "s"} — refine the search.
+            </li>
+          )}
+        </ul>
+      )}
+      {map && q.trim() && filtered.length === 0 && (
+        <p className="border-t border-border/60 px-3.5 py-3 text-xs text-muted-foreground">
+          No cached file matches “{q.trim()}”.
+        </p>
+      )}
+    </section>
+  );
+}
 
 function FileBrowser({ repoId, defaultBranch, branches }: { repoId: string; defaultBranch: string; branches: GithubBranch[] }) {
   const [branch, setBranch] = useState(defaultBranch);
@@ -747,8 +889,9 @@ function RepoDetail({
             </section>
           </TabsContent>
 
-          {/* Code — branch + file browser */}
-          <TabsContent value="code">
+          {/* Code — cached repo map + branch/file browser */}
+          <TabsContent value="code" className="space-y-4">
+            <RepoMapPanel repoId={repoId} />
             <FileBrowser repoId={repoId} defaultBranch={repo.defaultBranch} branches={data.branches} />
           </TabsContent>
 

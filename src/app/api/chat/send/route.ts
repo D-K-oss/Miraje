@@ -21,7 +21,7 @@ import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
-import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, githubWorkLogContext } from "@/lib/miraje/github";
+import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, githubWorkLogContext, repoMapContext } from "@/lib/miraje/github";
 import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, registerRun, unregisterRun, RUN_WATCH_KEEPALIVE_MS, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
@@ -805,20 +805,26 @@ ${capped}`
           });
         }
 
-        // FAIL-SAFE — GitHub work log: on follow-ups and Continue runs the
-        // agent gets the conversation's own GitHub history (files read,
-        // files modified, branches, PRs) so it builds on its work instead
-        // of repeating it. Only when the task smells like GitHub work.
+        // FAIL-SAFE — GitHub context blocks: on follow-ups and Continue runs the
+        // agent gets (a) the conversation's own GitHub history (files read,
+        // files modified, branches, PRs) so it builds on its work instead of
+        // repeating it, and (b) the cached REPO MAP — the whole file list
+        // inspected once — so it knows immediately which files to work on.
+        // Only when the task smells like GitHub work.
         let ghLogContext = "";
+        let ghMapContext = "";
         try {
           const githubish =
             isGithubWriteTask(finalUserContent) ||
             isGithubPrTask(finalUserContent) ||
             /\bgithub\b|pull request|\bpr\b|repositor|commit|branch/i.test(finalUserContent) ||
             continueTask;
-          if (githubish) ghLogContext = await githubWorkLogContext(sessionId);
+          if (githubish) {
+            ghLogContext = await githubWorkLogContext(sessionId);
+            ghMapContext = await repoMapContext(sessionId, finalUserContent);
+          }
         } catch {
-          /* the log is an accelerator, never a blocker */
+          /* the context is an accelerator, never a blocker */
         }
 
         const [system, toolsPrompt] = await Promise.all([
@@ -845,6 +851,7 @@ ${capped}`
             : []),
           ...(skillContext ? [{ role: "system" as const, content: skillContext }] : []),
           ...(ghLogContext ? [{ role: "system" as const, content: ghLogContext }] : []),
+          ...(ghMapContext ? [{ role: "system" as const, content: ghMapContext }] : []),
           { role: "system" as const, content: toolsPrompt },
           // Keep the newest turn (it may carry the images) even when the
           // history is longer than the window. "Context window" in the AI

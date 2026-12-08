@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import {
   buildIssueTaskPrompt,
+  buildRepoMap,
   getGithubAccount,
   getIssue,
   GithubError,
@@ -55,6 +56,13 @@ export async function POST(req: NextRequest) {
     );
   }
   if (issue.pull_request) return NextResponse.json({ error: `#${number} is a pull request, not an issue` }, { status: 400 });
+
+  // Inspect the whole repo ONCE right here (one recursive git-trees call,
+  // cached on the repo row): the agent's very first run on this issue then
+  // starts with the full file map in context — it knows immediately which
+  // files to work on instead of listing directories round after round.
+  // Best-effort: an offline/rate-limited scan never blocks the assignment.
+  await buildRepoMap(repo.id).catch(() => {});
 
   const title = `Issue #${number}: ${issue.title}`.slice(0, 120);
   const session = await db.chatSession.create({
