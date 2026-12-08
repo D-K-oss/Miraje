@@ -1062,7 +1062,7 @@ export function buildIssueTaskPrompt(input: {
     `--- Issue description ---\n${body}\n--- End of description ---\n\n` +
     `Work on the default branch "${input.defaultBranch}" as the base. Steps:\n` +
     `1. Understand the request and locate the relevant code (github_list_files, github_read_file, github_search_code). Read enough of the surrounding code to match its style and conventions.\n` +
-    `2. Implement the change with github_commit_files — it creates the branch (use "miraje/issue-${input.number}" as the branch name), commits every file and opens the pull request in one call. Give the PR a short, descriptive pr_title starting with "Fix #${input.number}: " or "Add #${input.number}: " and a pr_body that summarizes what changed and why, ending with "Closes #${input.number}".\n` +
+    `2. COMMIT LIVE on branch "miraje/issue-${input.number}" (Claude-Code-style): push each file THE MOMENT its final content is ready — several github_commit_files calls on that same branch. The FIRST push must include a "pr_title" (short, starting with "Fix #${input.number}: " or "Add #${input.number}: ") and a "pr_body" that summarizes the change and ends with "Closes #${input.number}" — that opens the pull request immediately; every later push to the branch lands in it automatically, so the user watches the work grow on GitHub in real time. Never hold finished code back for one big final push, and never write a finished file only in chat.\n` +
     `3. Verify your work: github_verify_pr / github_list_prs, and if the repository runs checks, github_pr_checks — fix anything that fails and push again to the same branch.\n` +
     `4. Finish with a short report: what you changed, the pull request number and link, and anything a maintainer should review.\n\n` +
     `Rules: change only what the issue needs — no unrelated refactors or formatting sweeps. Never force-push, delete branches or merge. If the issue is ambiguous in a way that changes the scope significantly, implement the most reasonable interpretation and state the assumption in the PR body. Do not stop at a plan: the deliverable is the pull request.`
@@ -1281,8 +1281,70 @@ export async function githubWorkLogContext(sessionId: string): Promise<string> {
   let text = lines.join("\n");
   if (text.length > 6000) text = "…(older steps trimmed)…\n" + lines.slice(-50).join("\n");
   return (
-    `GITHUB WORK LOG — what was ALREADY done with the GitHub tools in this conversation (oldest first). Do NOT repeat completed steps: files listed as read are already known (re-read only when you need the CURRENT content after a change), branches/PRs listed already exist — never recreate them, continue on them instead.\n${text}`
+    `GITHUB WORK LOG — what was ALREADY done with the GitHub tools in this conversation (oldest first). Do NOT repeat completed steps: files listed as read are already known (re-read only when you need the CURRENT content after a change); branches/PRs listed already exist — never recreate THAT work, continue on the SAME branch and PR instead. A NEW task, however, gets a NEW branch and its own pull request.\n${text}`
   );
+}
+
+/* --------------------- pending GitHub files (recovery) -------------------- */
+/* A github_commit_files / github_write_file call that FAILED left its drafted
+ * file contents nowhere but the chat — until now. The send route parks every
+ * failed write's {path, content} here; the manual-PR card can then turn them
+ * into a real branch + commits + pull request ("the task wrote code but never
+ * pushed it"). A successful write clears its paths (they landed for real). */
+
+/** Park (or clear, on success) the file contents of a github write call. */
+export async function recordPendingGithubFiles(
+  sessionId: string,
+  args: Record<string, unknown>,
+  ok: boolean
+): Promise<void> {
+  try {
+    const files: { path: string; content: string }[] = [];
+    const arr = args.files ?? args.changes;
+    if (Array.isArray(arr)) {
+      for (const it of arr.slice(0, 16)) {
+        if (!it || typeof it !== "object") continue;
+        const p = (it as Record<string, unknown>);
+        const path = [p.path, p.file, p.filename].map((v) => (typeof v === "string" ? v : "")).find(Boolean);
+        const content = [p.content, p.text, p.code, p.body].map((v) => (typeof v === "string" ? v : "")).find(Boolean);
+        if (path && content) files.push({ path, content });
+      }
+    }
+    const singlePath = [args.path, args.file, args.filename].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
+    const singleContent = [args.content, args.text, args.code].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
+    if (!files.length && singlePath && singleContent) files.push({ path: singlePath, content: singleContent });
+    if (!files.length) return;
+    const repo =
+      [args.repo, args.repository, args.full_name].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
+    const message = [args.message, args.commit_message, args.msg].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
+    if (ok) {
+      // Landed on GitHub — no longer pending.
+      await db.githubPendingFile.deleteMany({ where: { sessionId, path: { in: files.map((f) => f.path) } } });
+      return;
+    }
+    if (!repo) return; // no repo to recover onto
+    for (const f of files.slice(0, 16)) {
+      if (f.content.length > 100_000) continue; // don't park giant blobs
+      await db.githubPendingFile.upsert({
+        where: { sessionId_path: { sessionId, path: f.path } },
+        create: { sessionId, repo: repo.slice(0, 140), path: f.path.slice(0, 240), content: f.content, message: message.slice(0, 240) },
+        update: { repo: repo.slice(0, 140), content: f.content, message: message.slice(0, 240) },
+      });
+    }
+  } catch {
+    /* pending files are a recovery nicety — never disturb the run */
+  }
+}
+
+/** The session's parked drafts (files whose push never landed), oldest first. */
+export async function pendingGithubFiles(sessionId: string): Promise<
+  { id: string; repo: string; path: string; content: string; message: string; createdAt: Date }[]
+> {
+  try {
+    return await db.githubPendingFile.findMany({ where: { sessionId }, orderBy: { createdAt: "asc" } });
+  } catch {
+    return [];
+  }
 }
 
 /* ----------------------- manual PR for unfinished work ------------------- */
@@ -1294,6 +1356,10 @@ export async function githubWorkLogContext(sessionId: string): Promise<string> {
 export interface ManualPrAnalysis {
   available: boolean;
   reason: string;
+  /** commits = recover from the work branch; pending = nothing ever landed on
+   *  GitHub, but the session parks drafted file contents — create branch +
+   *  commits + PR from THOSE. */
+  mode?: "commits" | "pending";
   repo?: { id: string; fullName: string; defaultBranch: string; htmlUrl: string };
   branch?: string;
   files?: string[];
@@ -1326,7 +1392,13 @@ export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalys
     where: { sessionId },
     orderBy: { createdAt: "asc" },
   })) as ActivityLike[];
-  if (!rows.length) return { available: false, reason: "No GitHub work in this conversation yet." };
+  if (!rows.length) {
+    // No SUCCESSFUL GitHub action — but drafted files may still be parked
+    // (a failed push parks its contents). Those are recoverable too.
+    const pending = await pendingAnalysis(sessionId);
+    if (pending.available) return pending;
+    return { available: false, reason: "No GitHub work in this conversation yet." };
+  }
 
   // A PR this session already produced → the flow completed; nothing to add.
   const prRow = [...rows].reverse().find((r) => r.kind === "pull_request");
@@ -1361,7 +1433,7 @@ export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalys
       }
     }
   }
-  if (!branchFiles.size) return { available: false, reason: "Nothing was committed — no branch has work to turn into a pull request." };
+  if (!branchFiles.size) return pendingAnalysis(sessionId);
 
   const account = await getGithubAccount();
   if (!account) return { available: false, reason: "No GitHub account connected." };
@@ -1425,11 +1497,33 @@ export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalys
       };
     }
   }
+  return (
+    skipReason
+      ? { available: false, reason: skipReason }
+      : // The only committed branch is the default branch (or none verified) —
+        // drafted-but-never-pushed files may still be recoverable.
+        await pendingAnalysis(sessionId)
+  );
+}
+
+/** Nothing landed on GitHub — but the session may still park DRAFTED file
+ *  contents (failed pushes). Those can become a branch + PR too. */
+async function pendingAnalysis(sessionId: string): Promise<ManualPrAnalysis> {
+  const pending = await pendingGithubFiles(sessionId);
+  if (!pending.length) {
+    return { available: false, reason: "Nothing was committed or drafted — no work to turn into a pull request." };
+  }
+  const repoName = pending[pending.length - 1].repo;
+  const repo = await db.githubRepo.findFirst({ where: { fullName: repoName } });
+  if (!repo) {
+    return { available: false, reason: `Repository "${repoName}" is not connected — connect it in the GitHub tab first.` };
+  }
   return {
-    available: false,
-    reason:
-      skipReason ||
-      "The only committed branch is the repository's default branch — nothing to pull.",
+    available: true,
+    mode: "pending",
+    reason: "",
+    repo: { id: repo.id, fullName: repo.fullName, defaultBranch: repo.defaultBranch, htmlUrl: repo.htmlUrl },
+    files: pending.map((p) => p.path),
   };
 }
 
@@ -1437,7 +1531,11 @@ export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalys
  *  turn (the PR is incomplete; here is exactly what was done so far). */
 export async function createManualPr(sessionId: string): Promise<{ pr: { number: number; url: string }; logMessage: string; branch: string; repo: string; messageId: string; alreadyExisted: boolean }> {
   const analysis = await analyzeManualPr(sessionId);
-  if (!analysis.available || !analysis.repo || !analysis.branch) {
+  if (!analysis.available || !analysis.repo) {
+    throw new GithubError(analysis.reason || "No pull request can be created from this task's work.", 400);
+  }
+  if (analysis.mode === "pending") return createPendingPr(sessionId);
+  if (!analysis.branch) {
     throw new GithubError(analysis.reason || "No pull request can be created from this task's work.", 400);
   }
   const account = await getGithubAccount();
@@ -1566,4 +1664,142 @@ export async function createManualPr(sessionId: string): Promise<{ pr: { number:
   await finishIssueTasksForSession(sessionId, "done").catch(() => {});
 
   return { pr: { number: pr.number, url: prUrl }, logMessage, branch: analysis.branch, repo: repo.fullName, messageId: msg.id, alreadyExisted };
+}
+
+/** Manual-PR recovery, PENDING mode: the task DRAFTED files (their pushes
+ *  failed or never happened — e.g. the model tried to write the default
+ *  branch, or its commit call was refused). Create the branch + one commit
+ *  per drafted file + the pull request from those parked contents, then the
+ *  standard [GITHUB LOG] message so the AI can continue the task on that
+ *  branch. This is the "the manual button never appeared" case fixed: the
+ *  card now appears whenever ANY recoverable work exists. */
+async function createPendingPr(
+  sessionId: string
+): Promise<{ pr: { number: number; url: string }; logMessage: string; branch: string; repo: string; messageId: string; alreadyExisted: boolean }> {
+  const analysis = await analyzeManualPr(sessionId);
+  if (!analysis.available || analysis.mode !== "pending" || !analysis.repo) {
+    throw new GithubError(analysis.reason || "No drafted files to recover.", 400);
+  }
+  const account = await getGithubAccount();
+  if (!account) throw new GithubError("No GitHub account connected.", 400);
+  const repo = await db.githubRepo.findUnique({ where: { id: analysis.repo.id } });
+  if (!repo) throw new GithubError("Repository not found.", 404);
+
+  const pending = await pendingGithubFiles(sessionId);
+  if (!pending.length) throw new GithubError("The drafted files were already pushed — nothing to recover.", 400);
+
+  // Fresh recovery branch from the default branch (name mirrors the manual
+  // commits flow so the AI recognizes it as "this task's work branch").
+  const branch = `miraje/manual-${new Date().toISOString().slice(2, 10).replace(/-/g, "")}`;
+  try {
+    await createBranch(repo.fullName, account.token, branch, repo.defaultBranch);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/already exists/i.test(msg)) throw err;
+  }
+  setGithubChatContext(sessionId);
+  await recordActivity({
+    repoId: repo.id,
+    kind: "branch",
+    title: `Created recovery branch ${branch} from ${repo.defaultBranch}`,
+    refUrl: `${repo.htmlUrl}/tree/${branch}`,
+  });
+
+  const shas: string[] = [];
+  for (const f of pending) {
+    const res = await writeFile({
+      fullName: repo.fullName,
+      token: account.token,
+      path: f.path,
+      content: f.content,
+      message: f.message || `restore drafted change: ${f.path}`,
+      branch,
+    });
+    shas.push(res.commitSha.slice(0, 7));
+  }
+  await recordActivity({
+    repoId: repo.id,
+    kind: "commit",
+    title: `Restored ${pending.length} drafted file(s)`,
+    detail: `${pending.map((f) => f.path).join(", ")} on ${branch}`,
+    refUrl: `${repo.htmlUrl}/tree/${branch}`,
+    payload: { branch, files: pending.map((f) => f.path), shas, manual: true },
+  });
+  await db.githubWorkLog.create({
+    data: {
+      sessionId,
+      repo: repo.fullName,
+      kind: "write",
+      detail: `manual recovery · committed ${pending.map((f) => f.path).join(", ")} on ${branch}`,
+      branch,
+      ok: true,
+    },
+  }).catch(() => {});
+
+  const reads = (await githubWorkLog(sessionId, 60).catch(() => []))
+    .filter((w) => w.kind === "read" && w.path)
+    .map((w) => w.path);
+  const title = `WIP: recover ${pending.length} drafted file(s) (manual — task incomplete)`.slice(0, 90);
+  const body = (
+    `This pull request was created **manually from the Miraje workspace**: the automated task wrote the files below but its pushes never reached GitHub, so the user asked for a pull request with the drafted work.\n\n` +
+    `**This PR is incomplete.**\n\n` +
+    `## Files restored from the task's drafts\n${pending.map((f) => `- ${f.path}`).join("\n")}\n` +
+    `${reads.length ? `\nFiles the task had already read: ${[...new Set(reads)].join(", ")}\n` : ""}`
+  ).slice(0, 6000);
+
+  let pr: GhPull;
+  try {
+    pr = await createPull({ fullName: repo.fullName, token: account.token, head: branch, base: repo.defaultBranch, title, body });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/already exists/i.test(msg)) {
+      const open = await listPulls(repo.fullName, account.token, "open").catch(() => []);
+      const match = open.find((x) => x.head?.ref === branch);
+      if (!match) throw err;
+      pr = match;
+    } else if (/no commits between|head sha/i.test(msg)) {
+      throw new GithubError(
+        `GitHub refused the pull request: "${branch}" has no changes ahead of ${repo.defaultBranch}. Continue the task in chat instead.`,
+        400
+      );
+    } else {
+      throw err;
+    }
+  }
+  await recordActivity({
+    repoId: repo.id,
+    kind: "pull_request",
+    title: `Manual PR #${pr.number}: ${title}`,
+    detail: `${branch} → ${repo.defaultBranch} (recovered from drafted files, task incomplete)`,
+    refUrl: pr.html_url,
+    payload: { number: pr.number, head: branch, base: repo.defaultBranch, manual: true, fromDrafts: true },
+  });
+  await db.githubWorkLog.create({
+    data: {
+      sessionId,
+      repo: repo.fullName,
+      kind: "pr",
+      detail: `manual pr · #${pr.number} ${branch} → ${repo.defaultBranch} (from drafted files, task incomplete)`,
+      branch,
+      ok: true,
+    },
+  }).catch(() => {});
+
+  // The drafts are real commits now — clear the pending copies.
+  await db.githubPendingFile.deleteMany({ where: { sessionId } }).catch(() => {});
+
+  const logMessage = (
+    `[GITHUB LOG] A pull request was created MANUALLY by the user because the previous task did not finish. ` +
+    `Its pushes had NEVER reached GitHub, so Miraje committed the DRAFTED files itself.\n` +
+    `Repository: ${repo.fullName} — PR #${pr.number}: ${pr.html_url}\n` +
+    `Branch: ${branch} → ${repo.defaultBranch}\n\n` +
+    `What was recovered:\n${pending.map((f) => `- ${f.path} (drafted in chat, committed as ${shas[pending.indexOf(f)] ?? "?"})`).join("\n")}\n` +
+    `${reads.length ? `Files already read earlier: ${[...new Set(reads)].join(", ")}\n` : ""}\n` +
+    `The task is NOT complete — do not treat it as done. When continuing this work: verify the PR's current state first (github_verify_pr), then complete the remaining steps by committing to the same branch "${branch}" (the pull request updates automatically). Do not re-read the files listed above and do not create a new branch.`
+  ).slice(0, 8000);
+  const msg = await db.message.create({
+    data: { sessionId, role: "assistant", content: logMessage, model: "" },
+  });
+  await finishIssueTasksForSession(sessionId, "done").catch(() => {});
+  return { pr: { number: pr.number, url: pr.html_url }, logMessage, branch, repo: repo.fullName, messageId: msg.id, alreadyExisted: false };
 }

@@ -295,6 +295,24 @@ model GithubWorkLog {
   @@index([sessionId, createdAt])
 }
 
+// Drafted-but-never-pushed GitHub files: when a github_commit_files /
+// github_write_file call FAILS mid-task, the file contents it carried are
+// parked here so the manual-PR card can still create a branch + commits +
+// pull request from them ("the task wrote code but never pushed it").
+model GithubPendingFile {
+  id        String   @id @default(cuid())
+  sessionId String
+  repo      String   @default("") // owner/name the write targeted
+  path      String
+  content   String
+  message   String   @default("") // intended commit message
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([sessionId, path])
+  @@index([sessionId])
+}
+
 // One agent execution in a chat: the IN-LOOP transcript (assistant tool
 // calls + TOOL RESULT messages + recovery notes) is persisted after every
 // round so an interrupted task (rate limit, provider cut, crash) can be

@@ -64,6 +64,7 @@ Rules:
 - Never invent tool results. Never call a tool that does not exist.
 - When the user asks you to draft or write an email for them to review, ALWAYS call draft_email so the draft is saved to the Mail tab — do not merely print the email in chat. When the user asks you to actually SEND an email ("send a mail to…", "reply by email…"), call send_email with the full content — it sends for real from the user's connected mail account. draft_email saves for review; send_email delivers.
 - When the user asks you to do anything with their GitHub repositories (push code, fix a bug, commit, open/merge a PR, fork, changelog, review), use the github_* tools — they operate on the real connected account. Read the file first, then push with github_commit_files (ONE call = branch + commits + PR). Unsure how? github_guide {} returns the full cheat-sheet with exact JSON.
+- COMMIT LIVE (Claude-Code-style): while implementing a GitHub change, push each file THE MOMENT its final content is ready — several small github_commit_files calls on the SAME branch instead of holding everything for one big final push. The FIRST push opens the PR (pass "pr_title"), every later push to that branch lands in it automatically — the user watches the commits appear on GitHub in real time while you keep working. Never write a finished file only in chat: if it is ready, push it.
 - When the user asks to download / fetch a file from the web (documents, videos, images, 3D models, datasets…), use webfetch on the page URL (or download_file on a known direct link) — never just describe where the file lives.
 - When the question might be answered by the user's own documents (files they uploaded, notes, reports), call search_documents — excerpts come back with [D1]-style citation labels you must use when quoting them.
 - Use tools when they genuinely help (current facts, calculations, running skills, saving things); otherwise just answer.
@@ -294,7 +295,7 @@ function findSimilarSkills(name: string, description: string, skills: Skill[]): 
  *  can consult it mid-task instead of guessing tool names/args). */
 const GITHUB_CHEATSHEET = `# GitHub cheat-sheet (real repo names come from github_list_repos — always "owner/name")
 
-## 1. Push a change / fix a bug (THE standard flow — read, then ONE call)
+## 1. Push a change / fix a bug (THE standard flow — read, then COMMIT LIVE)
 Step A — read what you will change (SEVERAL files in ONE call):
 \`\`\`tool
 {"name":"github_read_files","args":{"repo":"owner/name","paths":["src/app.ts","src/lib/x.ts"]}}
@@ -303,14 +304,13 @@ Step A — read what you will change (SEVERAL files in ONE call):
 - A REPO MAP block in your context = the FULL cached file list — pick exact paths from it and read directly, NO listing round needed.
 - No map? find files with github_search_code {"repo":"…","query":"parseConfig"} or github_list_files {"repo":"…","path":"src"}
 
-Step B — push it. ONE call = feature branch + commits + verified PR:
+Step B — push it. COMMIT LIVE: each file the moment it's ready, on the SAME branch:
 \`\`\`tool
-{"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/app.ts","content":"…the FULL new file content…"}],"message":"fix: what changed","pr_title":"Short PR title","pr_body":"What and why"}}
+{"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/app.ts","content":"…the FULL new file content…"}],"message":"fix: what changed","branch":"fix/login-redirect","pr_title":"Fix the login redirect loop"}}
 \`\`\`
-- Omit "branch" → it is created for you (ai/…) and the PR opens automatically.
-- Pass "branch":"fix/x" to add commits to an existing branch — its open PR updates AUTOMATICALLY (no new PR).
-- Several files = several entries in "files".
-- NEVER write to the default branch (main/master) directly.
+- The FIRST push opens the pull request automatically; every LATER github_commit_files on the SAME branch adds commits to that PR — the user watches them land on GitHub in real time. Never hold finished files back for one big final push.
+- "branch" omitted → a feature branch is created for you (ai/…). NEVER write to the default branch (main/master) directly.
+- Never re-push an unchanged file; the GITHUB WORK LOG lists what is already done.
 
 Step C — verify and watch CI:
 \`\`\`tool
@@ -1096,9 +1096,9 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
           summary: alreadyExists ? `branch ${branch} already exists` : `branch ${branch} created`,
           payload: alreadyExists
             ? `Branch "${branch}" ALREADY EXISTS on ${repo.fullName} — nothing to create, this is fine. ` +
-              `Continue working ON it: github_write_file / github_commit_files with "branch": "${branch}", ` +
-              `then github_create_pr (or github_list_prs — a PR for it may already exist; if so just add commits).`
-            : `Branch "${branch}" created on ${repo.fullName} from "${from}". You can now github_write_file onto it and open a pull request — or use github_commit_files, which does branch + commits + PR in ONE call.`,
+              `Continue working ON it: github_write_file / github_commit_files with "branch": "${branch}" — ` +
+              `an open PR for it (check github_list_prs) updates automatically with every commit.`
+            : `Branch "${branch}" created on ${repo.fullName} from "${from}". Push each finished file onto it now — github_commit_files also opens the pull request for you automatically.`,
         };
       });
     },
@@ -1136,14 +1136,16 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
         return {
           ok: true,
           summary: `committed ${path}`,
-          payload: `Committed "${message}" to ${repo.fullName}:${branch} (${res.commitSha.slice(0, 7)}). File: ${path}. Continue with more files, or open a pull request with github_create_pr — or next time use github_commit_files (branch + all files + PR in ONE call).`,
+          payload:
+            `Committed "${message}" to ${repo.fullName}:${branch} (${res.commitSha.slice(0, 7)}). File: ${path}. ` +
+            `COMMIT LIVE: push each finished file to the SAME branch "${branch}" as you complete it — an open PR for it updates automatically (check github_list_prs if unsure).`,
         };
       });
     },
   },
   github_commit_files: {
     desc:
-      "github_commit_files {\"repo\":\"owner/name\",\"files\":[{\"path\":\"src/a.ts\",\"content\":\"full new content\"}],\"message\":\"fix: what changed\",\"branch\":\"fix/x\",\"pr_title\":\"Short PR title\",\"pr_body\":\"What and why\"} — ONE-CALL 'push an update': creates the feature branch if missing (auto-named when omitted), commits every file, then opens a VERIFIED pull request (auto when pr_title given or branch auto-created). Reuse an existing branch by passing \"branch\" — its open PR updates automatically. This is the standard way to change code.",
+      "github_commit_files {\"repo\":\"owner/name\",\"files\":[{\"path\":\"src/a.ts\",\"content\":\"full new content\"}],\"message\":\"fix: what changed\",\"branch\":\"fix/x\",\"pr_title\":\"Short PR title\",\"pr_body\":\"What and why\"} — the LIVE push: commits the files, then GUARANTEES the branch has an open pull request (creates it if needed — title from pr_title or the commit message; an existing PR for the branch is updated automatically, never duplicated). COMMIT LIVE: push each file the moment it's ready, on the SAME branch each time — the user watches the PR grow in real time. NEVER write to the default branch.",
     requires: "github",
     handler: async (args) => {
       const repoArg = ghRepoArg(args);
@@ -1215,19 +1217,61 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
           refUrl: `${repo.htmlUrl}/tree/${branch}`,
           payload: { branch, files: files.map((f) => f.path), shas: commits.map((c) => c.sha.slice(0, 7)) },
         });
-        // Pull request: explicit pr_title, or automatically when we created the branch.
+        // ---- LIVE PULL REQUEST — the branch must never sit without a PR:
+        // an open one gets updated by these commits automatically (GitHub
+        // does that); a missing one is opened NOW (title from pr_title or
+        // the commit message) so the user can watch the work grow on GitHub
+        // while the agent keeps committing (Claude-Code-style live commits).
         const prTitle = argStrAny(args, ["pr_title", "pr_name", "pull_request_title", "prname"]);
         const prBody = argStrAny(args, ["pr_body", "pull_request_body", "pr_description"]);
         const base = argStrAny(args, ["base", "target"]) || repo.defaultBranch;
-        if (prTitle || branchCreated) {
-          const pr = await gh.createPull({
-            fullName: repo.fullName,
-            token: account.token,
-            title: prTitle || message.split("\n")[0].slice(0, 72),
-            head: branch,
-            base,
-            body: prBody || `${message}\n\nChanged ${files.length} file(s):\n${files.map((f) => `- ${f.path}`).join("\n")}\n\n(Applied by Miraje.)`,
-          });
+        let pr: { number: number; html_url: string } | null = null;
+        let prExisted = false; // an open PR already carried this branch
+        let prNote = "";
+        try {
+          const open = await gh.listPulls(repo.fullName, account.token, "open");
+          const match = open.find((p) => p.head?.ref === branch);
+          if (match) {
+            pr = match;
+            prExisted = true;
+          }
+        } catch {
+          /* offline — try to create; the PR step reports if it fails */
+        }
+        if (!pr) {
+          try {
+            pr = await gh.createPull({
+              fullName: repo.fullName,
+              token: account.token,
+              title: prTitle || message.split("\n")[0].slice(0, 72),
+              head: branch,
+              base,
+              body:
+                prBody ||
+                `${message}\n\nChanged so far:\n${files.map((f) => `- ${f.path}`).join("\n")}\n\n(Opened by Miraje — commits land here live while the task continues.)`,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/already exists/i.test(msg)) {
+              // A PR appeared between the list call and this create — adopt it.
+              try {
+                const open = await gh.listPulls(repo.fullName, account.token, "open");
+                const match = open.find((p) => p.head?.ref === branch);
+                if (match) {
+                  pr = match;
+                  prExisted = true;
+                }
+              } catch {
+                /* fall through — commits are safe, report them */
+              }
+            } else if (/no commits between|head sha/i.test(msg)) {
+              prNote = `\nThe pull request could NOT be opened (GitHub: ${msg.slice(0, 200)}) — the commits above are on the branch.`;
+            } else {
+              prNote = `\nThe pull request could not be opened (${msg.slice(0, 200)}) — the commits above are on the branch; retry with github_create_pr or check github_guide {}.`;
+            }
+          }
+        }
+        if (pr) {
           let verified = "";
           try {
             const check = await gh.getPull(repo.fullName, account.token, pr.number);
@@ -1238,29 +1282,29 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
           await gh.recordActivity({
             repoId: repo.id,
             kind: "pull_request",
-            title: `PR #${pr.number}: ${pr.title}`,
-            detail: `${branch} → ${base} (${files.length} files)`,
+            title: `PR #${pr.number}: ${prExisted ? "(updated) " : ""}${prTitle || message.split("\n")[0].slice(0, 60)}`,
+            detail: `${branch} → ${base} (${files.length} files, ${prExisted ? "live commit — PR updated" : "PR opened"})`,
             refUrl: pr.html_url,
-            payload: { number: pr.number, head: branch, base, verified: true },
+            payload: { number: pr.number, head: branch, base, verified: true, live: true },
           });
           return {
             ok: true,
-            summary: `${files.length} file(s) committed, PR #${pr.number} opened`,
+            summary: `${files.length} file(s) committed to ${branch}, PR #${pr.number} ${prExisted ? "updated" : "opened"}`,
             payload:
-              `DONE — branch ${branchCreated ? `"${branch}" created from ${repo.defaultBranch}, ` : ""}${files.length} commit(s) pushed, pull request OPEN:\n` +
+              `DONE — branch "${branch}"${branchCreated ? ` created from ${repo.defaultBranch}` : ""}, ${files.length} commit(s) pushed LIVE${prExisted ? " into the open pull request" : ""}:\n` +
               `PR #${pr.number}: ${pr.html_url}\n` +
               `Commits:\n${commits.map((c) => `- ${c.path} (${c.sha.slice(0, 7)})`).join("\n")}\n` +
-              `${verified}\n` +
-              `Next: github_pr_checks {"repo":"${repo.fullName}","pr":${pr.number}} — if a check fails, github_ci_logs shows the failing log; fix with another github_commit_files on branch "${branch}" (the PR updates itself). Merge with github_merge_pr once green and the user approves.`,
+              `${verified}${prNote}\n` +
+              `COMMIT LIVE: keep pushing each finished file to the SAME branch "${branch}" — the PR grows automatically. Finish with github_pr_checks {"repo":"${repo.fullName}","pr":${pr.number}} (github_ci_logs for a failing log), and merge with github_merge_pr once green and the user approves.`,
           };
         }
         return {
           ok: true,
           summary: `${files.length} file(s) committed to ${branch}`,
           payload:
-            `DONE — ${files.length} commit(s) pushed to ${repo.fullName}:${branch}${branchCreated ? " (branch created)" : ""}.\n` +
+            `DONE — ${files.length} commit(s) pushed to ${repo.fullName} on branch "${branch}"${branchCreated ? " (branch created)" : ""}.\n` +
             `Commits:\n${commits.map((c) => `- ${c.path} (${c.sha.slice(0, 7)})`).join("\n")}\n` +
-            `If an open PR uses this branch it just updated automatically. To open one now: github_create_pr {"repo":"${repo.fullName}","title":"…","head":"${branch}"}.`,
+            `Keep pushing each finished file to the SAME branch "${branch}".${prNote || ' To open the pull request: github_create_pr {"repo":"' + repo.fullName + '","title":"…","head":"' + branch + '"}.'}`,
         };
       });
     },

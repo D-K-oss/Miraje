@@ -1310,6 +1310,7 @@ interface GhWorkEntry {
 interface GhManualPr {
   available: boolean;
   reason: string;
+  mode?: "commits" | "pending";
   repo?: { id: string; fullName: string; defaultBranch: string; htmlUrl: string };
   branch?: string;
   files?: string[];
@@ -1449,14 +1450,25 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
             The log below tells Miraje it is incomplete and what was done so far.
           </span>
         </div>
-      ) : manual?.available && manual.branch && !dismissed ? (
+      ) : manual?.available && !dismissed ? (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-sm">
           <GitPullRequest className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span className="min-w-0 flex-1">
-            The task ended <strong>without a pull request</strong> — work is sitting on{" "}
-            <span className="font-mono text-xs">{manual.branch}</span>
-            {manual.aheadBy ? ` (${manual.aheadBy} commit${manual.aheadBy === 1 ? "" : "s"} ahead of ${manual.repo?.defaultBranch ?? "main"}` : " ("}
-            {manual.files?.length ? `${manual.files.length} file${manual.files.length === 1 ? "" : "s"}: ${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""}` : "no file changes"}).
+            {manual.mode === "pending" ? (
+              <>
+                The task wrote code but <strong>nothing reached GitHub</strong> — {manual.files?.length ?? 0} drafted
+                file{manual.files?.length === 1 ? "" : "s"}
+                {manual.files?.length ? ` (${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""})` : ""} never got pushed.
+              </>
+            ) : (
+              <>
+                The task ended <strong>without a pull request</strong> — work is sitting on{" "}
+                <span className="font-mono text-xs">{manual.branch}</span>
+                {manual.aheadBy ? ` (${manual.aheadBy} commit${manual.aheadBy === 1 ? "" : "s"} ahead of ${manual.repo?.defaultBranch ?? "main"}` : " ("}
+                {manual.files?.length ? `${manual.files.length} file${manual.files.length === 1 ? "" : "s"}: ${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""}` : "no file changes"}).
+              </>
+            )}{" "}
+            Creating it also tells Miraje the task is incomplete and exactly what was done.
           </span>
           <Button
             variant="default"
@@ -1466,7 +1478,11 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
             onClick={() => void createPr()}
           >
             {creating ? <Loader2 className="size-3.5 animate-spin" /> : <GitPullRequest className="size-3.5" />}
-            {creating ? "Creating…" : "Create pull request from work done"}
+            {creating
+              ? "Creating…"
+              : manual.mode === "pending"
+                ? `Create pull request from ${manual.files?.length ?? ""} drafted file${manual.files?.length === 1 ? "" : "s"}`
+                : "Create pull request from work done"}
           </Button>
           <Button variant="ghost" size="icon" className="size-7 shrink-0" aria-label="Dismiss" onClick={() => setDismissed(true)}>
             <X className="size-3.5" />
@@ -1491,6 +1507,13 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
       {createError && !createdPr && (
         <p role="alert" className="mb-2 break-words rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
           {createError}
+        </p>
+      )}
+
+      {/* Why there is no recovery button — the user should never wonder. */}
+      {manual && !manual.available && !manual.existingPr && !createdPr && !createError && !dismissed && manual.reason && (
+        <p className="mb-2 text-[11px] leading-4 text-muted-foreground">
+          Manual pull request not possible: {manual.reason}
         </p>
       )}
 

@@ -21,7 +21,7 @@ import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
-import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, githubWorkLogContext, repoMapContext } from "@/lib/miraje/github";
+import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, recordPendingGithubFiles, githubWorkLogContext, repoMapContext } from "@/lib/miraje/github";
 import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, registerRun, unregisterRun, RUN_WATCH_KEEPALIVE_MS, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
@@ -129,17 +129,18 @@ const GH_WRITE_TOOLS = new Set([
   "github_pr_comment",
   "github_close_pr",
 ]);
-/** Successful calls that PROVE a PR exists (created or verified this run). */
+/** Successful calls that PROVE the task's PR exists. ONLY tools whose success
+ *  means a PR was created/verified/merged — a bare github_commit_files may
+ *  commit without opening any PR, and listing PRs proves nothing (those were
+ *  the "task ends without the PR" false-positive proofs). */
 const GH_PR_PROOF_TOOLS = new Set([
-  "github_commit_files",
   "github_create_pr",
   "github_verify_pr",
   "github_merge_pr",
-  "github_list_prs",
-  "github_pr_diff",
-  "github_pr_checks",
-  "github_ci_logs",
 ]);
+/** github_* calls whose ARGS carry file contents — a FAILED call still
+ *  leaves the drafted files recoverable for the manual-PR button. */
+const GH_FILE_WRITE_TOOLS = new Set(["github_commit_files", "github_write_file"]);
 
 /** github_* READ-ONLY calls — counted against the reading budget below. */
 const GH_READ_TOOLS = new Set([
@@ -889,6 +890,8 @@ ${capped}`
          * happen?" gates) ---------- */
         const ghWriteTask = isGithubWriteTask(finalUserContent);
         const ghPrTask = isGithubPrTask(finalUserContent);
+        const ghBranchesWritten = new Set<string>(); // branches this run committed/branched on
+        const ghRunStartedAt = new Date(); // gate-2 proof: PR activity created DURING this run
         let ghToolTouched = false; // any github_* call was attempted
         let ghWriteOk = false; // a state-changing github_* call succeeded
         let ghPrProof = false; // a call succeeded that proves the PR exists
@@ -906,6 +909,43 @@ ${capped}`
             (typeof args.url === "string" && args.url) ||
             "";
           return raw.trim();
+        };
+        /** Shared side-effect bookkeeping for EVERY executed github_* call —
+         *  BOTH the main tool path and the drafted-step rescue path go through
+         *  it: work log (never repeat work), pending-file recovery (a failed
+         *  write keeps its drafted contents for the manual-PR button), branch
+         *  tracking and the verification-gate state. */
+        const noteGithubCall = (
+          name: string,
+          args: Record<string, unknown> | undefined,
+          outcome: ToolOutcome
+        ): void => {
+          const callNameNorm = name.toLowerCase().replace(/[\s-]+/g, "_");
+          if (!callNameNorm.startsWith("github_")) return;
+          ghToolTouched = true;
+          const repoArg = ghRepoOf(args ?? {});
+          if (repoArg) ghLastRepo = repoArg;
+          // Branches this run touched (from args AND the tool's own report) —
+          // gate 2 matches open PRs against THESE, so someone else's PR can
+          // never pass for this task's PR.
+          const branches = [
+            typeof args?.branch === "string" ? (args.branch as string) : "",
+            typeof args?.head === "string" ? (args.head as string) : "",
+            outcome.payload.match(/branch "([^"]+)"/)?.[1] ?? "",
+            outcome.payload.match(/pushed to [\w.-]+\/[\w.-]+:([\w./-]+)/)?.[1] ?? "",
+          ];
+          for (const b of branches) if (b) ghBranchesWritten.add(b);
+          if (outcome.ok) {
+            if (GH_READ_TOOLS.has(callNameNorm) || GH_READ_TOOLS.has(name)) ghReadCalls++;
+            if (GH_WRITE_TOOLS.has(callNameNorm) || GH_WRITE_TOOLS.has(name)) ghWriteOk = true;
+            if (GH_PR_PROOF_TOOLS.has(callNameNorm) || GH_PR_PROOF_TOOLS.has(name)) ghPrProof = true;
+          } else {
+            ghFailures++;
+          }
+          void recordGithubWork(sessionId, name, args ?? {}, Boolean(outcome.ok), outcome.summary).catch(() => {});
+          if (GH_FILE_WRITE_TOOLS.has(callNameNorm) || GH_FILE_WRITE_TOOLS.has(name)) {
+            void recordPendingGithubFiles(sessionId, args ?? {}, Boolean(outcome.ok)).catch(() => {});
+          }
         };
 
         /* FAIL-SAFE — typed follow-ups after an interruption ("continue",
@@ -1615,6 +1655,10 @@ ${capped}`
                     payload: `Tool failed: ${err instanceof Error ? err.message : String(err)}`,
                   };
                 }
+                // Same GitHub side effects as the main path (work log, pending
+                // files, branch tracking, gates) — a drafted github_* call
+                // that gets executed is REAL work and must be counted.
+                noteGithubCall(draft.name, draft.args ?? {}, draftOutcome);
                 roundsUsed++;
                 usedTools = roundsUsed;
                 consecutiveFailures = draftOutcome.ok ? 0 : consecutiveFailures + 1;
@@ -1704,7 +1748,22 @@ ${capped}`
               // Deterministic check: list the repo's open PRs ourselves so the
               // claim "PR created" is checked against reality, not narration.
               let prList = "";
+              let matchingPrs = "";
               const repoArg = ghLastRepo || (finalUserContent.match(/\b([\w.-]+\/[\w.-]+)\b/)?.[1] ?? "");
+              // Proof this run produced a PR: a pull-request activity row
+              // written DURING this run (the tools record one whenever a PR is
+              // created — github_commit_files included).
+              if (!ghPrProof) {
+                try {
+                  const prRow = await db.githubActivity.findFirst({
+                    where: { sessionId, kind: "pull_request", createdAt: { gt: ghRunStartedAt } },
+                    orderBy: { createdAt: "desc" },
+                  });
+                  if (prRow) ghPrProof = true;
+                } catch {
+                  /* proof check is best-effort */
+                }
+              }
               if (repoArg) {
                 push("tool", { id: `verify${verifyGates}`, name: "github_list_prs (auto-verify)", args: { repo: repoArg, state: "open" } });
                 noteToolStart(`verify${verifyGates}`, "github_list_prs (auto-verify)", { repo: repoArg, state: "open" });
@@ -1717,8 +1776,18 @@ ${capped}`
                 noteToolEnd(`verify${verifyGates}`, listOutcome.ok, listOutcome.summary);
                 push("tool_result", { id: `verify${verifyGates}`, ok: listOutcome.ok, summary: listOutcome.summary, source: "github_list_prs" });
                 prList = listOutcome.payload.slice(0, 5000);
-                if (listOutcome.ok && /#\d+/.test(prList)) {
-                  ghPrProof = true; // the PR really exists — proof acquired
+                // ONLY an open PR whose head branch THIS run committed to
+                // counts as the task's PR — "some open PR exists in the repo"
+                // was the false positive that let tasks end without their own PR.
+                if (listOutcome.ok && ghBranchesWritten.size) {
+                  const lines = prList.split("\n").filter((l) => {
+                    const heads = [l.match(/head:\s*([\w./-]+)/)?.[1] ?? "", l.match(/([\w./-]+)\s*→/)?.[1] ?? ""];
+                    return heads.some((h) => h && ghBranchesWritten.has(h));
+                  });
+                  if (lines.length) {
+                    matchingPrs = lines.join("\n");
+                    ghPrProof = true; // an open PR really carries this run's work
+                  }
                 }
               }
               if (ghPrProof) {
@@ -1726,8 +1795,8 @@ ${capped}`
                 llmMessages.push({
                   role: "user",
                   content:
-                    `AUTO-VERIFY — GitHub's actual open pull requests on ${repoArg}:\n${prList}\n\n` +
-                    `The PR the user asked for EXISTS. Write your final Markdown answer now: what was changed, the PR number and link, how to review/merge it. No tool block.`,
+                    `AUTO-VERIFY — GitHub's open pull requests on ${repoArg}:\n${matchingPrs || prList}\n\n` +
+                    `The PR the user asked for EXISTS (it carries this task's commits). Write your final Markdown answer now: what was changed, the PR number and link, how to review/merge it. No tool block.`,
                 });
                 pushStatus({ phase: "thinking", detail: "PR verified on GitHub — finalizing" });
                 continue;
@@ -1735,13 +1804,16 @@ ${capped}`
               llmMessages.push({
                 role: "user",
                 content:
-                  `VERIFICATION FAILED — a pull request was requested, but GitHub shows NO open PR from this run${repoArg ? ` on ${repoArg}` : ""}.\n` +
-                  (prList ? `Actual open PRs right now:\n${prList}\n` : "") +
-                  `The PR was NOT created. Create it NOW — the ONE-CALL way:\n` +
-                  `\`\`\`tool\n{"name":"github_commit_files","args":{"repo":"${repoArg || "owner/name"}","files":[{"path":"src/file.ts","content":"…full new content…"}],"message":"fix: …","pr_title":"…","pr_body":"…"}}\n\`\`\`\n` +
+                  `VERIFICATION FAILED — a pull request was requested, but none of the repo's open pull requests carries this run's commits${repoArg ? ` on ${repoArg}` : ""}.\n` +
+                  (prList
+                    ? `The pull requests currently open belong to OTHER work, not this task:\n${prList}\n`
+                    : `GitHub currently shows no open pull requests at all.\n`) +
+                  `The task's PR was NOT created. Create it NOW — with the work already on a branch, ONE call opens it:\n` +
+                  `\`\`\`tool\n{"name":"github_create_pr","args":{"repo":"${repoArg || "owner/name"}","title":"…","head":"<the branch you committed to>"}}\n\`\`\`\n` +
+                  `(If nothing was committed yet, push first: github_commit_files with "branch" + "pr_title" — the PR opens automatically.)\n` +
                   `Then read the VERIFIED lines it prints and write the final answer with the real PR number and link. Do NOT claim a PR exists that GitHub does not show.`,
               });
-              pushStatus({ phase: "thinking", detail: "no PR found on GitHub — forcing creation" });
+              pushStatus({ phase: "thinking", detail: "no PR of this task on GitHub — forcing creation" });
               continue;
             }
             finalAnswer = answerPrefix + (clean || reply);
@@ -1790,13 +1862,9 @@ ${capped}`
               payload: `Tool failed: ${err instanceof Error ? err.message : String(err)}`,
             };
           }
-          // ---- GitHub work log: every github_* call lands in the session's
-          // log (read/write/branch/PR + file path) so follow-up runs know
-          // what was already done and never repeat it — and the chat shows
-          // the live "GitHub log" card from the same data.
-          if (call.name.toLowerCase().startsWith("github_")) {
-            void recordGithubWork(sessionId, call.name, call.args ?? {}, Boolean(outcome.ok), outcome.summary).catch(() => {});
-          }
+          // ---- GitHub side effects: work log, pending-file recovery, branch
+          // tracking and gate bookkeeping (shared with the drafted-step path).
+          noteGithubCall(call.name, call.args ?? {}, outcome);
           // ---- live activity cards: pages read (with a screenshot), code
           // written, GitHub operations — the visible "what it's doing" trail.
           try {
@@ -1838,20 +1906,6 @@ ${capped}`
             logStep(call.name, outcome.ok, outcome.summary);
           } catch {
             /* log is decoration */
-          }
-          // GitHub verification bookkeeping: which writes happened, on which repo.
-          const callNameNorm = call.name.toLowerCase().replace(/[\s-]+/g, "_");
-          if (callNameNorm.startsWith("github_") || call.name.startsWith("github_")) {
-            ghToolTouched = true;
-            const repoArg = ghRepoOf(call.args);
-            if (repoArg) ghLastRepo = repoArg;
-            if (outcome.ok) {
-              if (GH_READ_TOOLS.has(callNameNorm) || GH_READ_TOOLS.has(call.name)) ghReadCalls++;
-              if (GH_WRITE_TOOLS.has(callNameNorm) || GH_WRITE_TOOLS.has(call.name)) ghWriteOk = true;
-              if (GH_PR_PROOF_TOOLS.has(callNameNorm) || GH_PR_PROOF_TOOLS.has(call.name)) ghPrProof = true;
-            } else {
-              ghFailures++;
-            }
           }
           if (outcome.ok) {
             // A successful tool round re-arms the recovery budgets: cuts in
