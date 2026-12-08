@@ -40,6 +40,7 @@ import {
   FileText,
   FileVideo,
   GitBranch,
+  PencilLine,
   GitCommitHorizontal,
   GitFork,
   GitMerge,
@@ -1285,6 +1286,199 @@ function StreamingMarkdown(props: {
       {head ? <MemoMarkdown content={head} {...rest} /> : null}
       <MarkdownContent content={tail} {...rest} />
     </>
+  );
+}
+
+/* ----------------------- GitHub work strip ------------------------
+ * Conversation-level GitHub tracking: every github_* call of this chat
+ * (files read, files modified, branches, PRs) as a live log, plus the
+ * recovery card when a task ended WITHOUT the pull request it owed —
+ * "create the PR manually from the work done so far", which also writes a
+ * [GITHUB LOG] message so the AI knows the PR exists and is incomplete. */
+
+interface GhWorkEntry {
+  id: string;
+  repo: string;
+  kind: string;
+  detail: string;
+  path: string;
+  branch: string;
+  ok: boolean;
+  createdAt: string;
+}
+
+interface GhManualPr {
+  available: boolean;
+  reason: string;
+  repo?: { id: string; fullName: string; defaultBranch: string; htmlUrl: string };
+  branch?: string;
+  files?: string[];
+  commits?: string[];
+  existingPr?: { number: number; url: string };
+}
+
+function ghKindIcon(kind: string) {
+  if (kind === "write") return <PencilLine className="size-3 shrink-0 text-primary" aria-hidden />;
+  if (kind === "branch") return <GitBranch className="size-3 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden />;
+  if (kind === "pr" || kind === "merge") return <GitPullRequest className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />;
+  if (kind === "issue") return <CircleDot className="size-3 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden />;
+  return <FileText className="size-3 shrink-0 text-muted-foreground" aria-hidden />;
+}
+
+function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessionId: string; running: boolean; maxWidth: string; onPrCreated: (msg: { id: string; content: string }) => void }) {
+  const [log, setLog] = useState<GhWorkEntry[]>([]);
+  const [open, setOpen] = useState(false);
+  const [manual, setManual] = useState<GhManualPr | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [createdPr, setCreatedPr] = useState<{ number: number; url: string } | null>(null);
+  const [dismissed, setDismissed] = useState(false);
+  const wasRunning = useRef(false);
+
+  const loadLog = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/github/worklog?sessionId=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as { entries: GhWorkEntry[] };
+      setLog(data.entries ?? []);
+    } catch {
+      /* offline — the next tick retries */
+    }
+  }, [sessionId]);
+
+  const checkManual = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/github/manual-pr?sessionId=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+      if (!res.ok) return;
+      setManual((await res.json()) as GhManualPr);
+    } catch {
+      /* offline */
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    setLog([]);
+    setManual(null);
+    setCreatedPr(null);
+    setDismissed(false);
+    void loadLog();
+    void checkManual();
+  }, [loadLog, checkManual]);
+
+  // Live updates while the agent works, and a manual-PR re-check when a run ends.
+  useEffect(() => {
+    const iv = window.setInterval(() => void loadLog(), running ? 4000 : 15000);
+    return () => window.clearInterval(iv);
+  }, [loadLog, running]);
+  useEffect(() => {
+    if (wasRunning.current && !running) {
+      void checkManual();
+      void loadLog();
+    }
+    wasRunning.current = running;
+  }, [running, checkManual, loadLog]);
+
+  // Auto-open the log while the agent is doing GitHub work.
+  useEffect(() => {
+    if (running && log.some((e) => e.createdAt > new Date(Date.now() - 10_000).toISOString())) setOpen(true);
+  }, [running, log]);
+
+  const createPr = async () => {
+    setCreating(true);
+    try {
+      const res = await fetch("/api/github/manual-pr", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { pr?: { number: number; url: string }; logMessage?: string; error?: string };
+      if (!res.ok || !data.pr) throw new Error(data.error || "Could not create the pull request");
+      setCreatedPr(data.pr);
+      setManual(null);
+      if (data.logMessage) onPrCreated({ id: crypto.randomUUID(), content: data.logMessage });
+      toast.success(`Pull request #${data.pr.number} created from the work done so far`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not create the pull request");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  if (!log.length && !manual?.available && !createdPr) return null;
+
+  return (
+    <div className="mx-auto w-full px-4 pb-2" style={{ maxWidth }}>
+      {createdPr ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-400">
+          <CheckCircle2 className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1">
+            Pull request #{createdPr.number} created from the unfinished task —{" "}
+            <a href={createdPr.url} target="_blank" rel="noreferrer" className="underline hover:text-foreground">
+              open it on GitHub
+            </a>
+            . The log below tells Miraje it is incomplete and what was done so far.
+          </span>
+        </div>
+      ) : manual?.available && manual.branch && !dismissed ? (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-sm">
+          <GitPullRequest className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span className="min-w-0 flex-1">
+            The task ended <strong>without a pull request</strong> — work is sitting on{" "}
+            <span className="font-mono text-xs">{manual.branch}</span>
+            {manual.files?.length ? ` (${manual.files.length} file${manual.files.length === 1 ? "" : "s"}: ${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""})` : ""}.
+          </span>
+          <Button
+            variant="default"
+            size="sm"
+            className="h-8 shrink-0 rounded-lg text-xs"
+            disabled={creating}
+            onClick={() => void createPr()}
+          >
+            {creating ? <Loader2 className="size-3.5 animate-spin" /> : <GitPullRequest className="size-3.5" />}
+            {creating ? "Creating…" : "Create pull request from work done"}
+          </Button>
+          <Button variant="ghost" size="icon" className="size-7 shrink-0" aria-label="Dismiss" onClick={() => setDismissed(true)}>
+            <X className="size-3.5" />
+          </Button>
+        </div>
+      ) : null}
+
+      {log.length > 0 && (
+        <div className="mt-2 overflow-hidden rounded-xl border border-border/70 bg-secondary/20">
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+            className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+          >
+            <GitBranch className="size-3" />
+            GitHub log
+            <span className="font-normal opacity-70">
+              · {log.length} action{log.length === 1 ? "" : "s"} · {log.filter((e) => e.kind === "write").length} write
+              {log.filter((e) => e.kind === "write").length === 1 ? "" : "s"} · {log.filter((e) => !e.ok).length} failed
+            </span>
+            <ChevronDown className={cn("ml-auto size-3 transition-transform", open && "rotate-180")} />
+          </button>
+          {open && (
+            <ul className="max-h-64 space-y-1 overflow-y-auto border-t border-border/60 px-3 py-2" aria-label="GitHub work log">
+              {log.map((e) => (
+                <li key={e.id} className="flex items-start gap-2 text-[11px] leading-4">
+                  {e.ok ? (
+                    ghKindIcon(e.kind)
+                  ) : (
+                    <X className="mt-0.5 size-3 shrink-0 text-destructive" aria-label="failed" />
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="rounded bg-muted/70 px-1 py-px font-mono text-[10px] uppercase text-muted-foreground">{e.kind}</span>{" "}
+                    <span className={cn("break-words", !e.ok && "text-destructive")}>{e.detail}</span>
+                  </span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground/70">{relativeTime(e.createdAt)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -2645,6 +2839,23 @@ export default function ChatView() {
             </Button>
           )}
         </div>
+
+        {/* GitHub work strip: the conversation's GitHub log + the
+            manual-PR recovery card for tasks that ended without a PR. */}
+        {activeId && (
+          <GithubWorkStrip
+            sessionId={activeId}
+            running={Boolean(live?.running || live?.queued)}
+            maxWidth={CHAT_WIDTHS[chatWidth]}
+            onPrCreated={(m) => {
+              useChatStream.getState().setMessages(activeId, [
+                ...(useChatStream.getState().messages[activeId] ?? []),
+                { id: m.id, sessionId: activeId, role: "assistant", content: m.content, model: "", createdAt: new Date().toISOString() },
+              ]);
+              useChatStream.setState((s) => ({ sessionsVersion: s.sessionsVersion + 1 }));
+            }}
+          />
+        )}
 
         {/* Composer */}
         <div className="border-t border-border">

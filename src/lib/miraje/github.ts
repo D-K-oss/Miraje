@@ -975,3 +975,311 @@ export async function reapStaleIssueTasks(): Promise<number> {
     return 0;
   }
 }
+
+/* --------------------------- GitHub work log ---------------------------- */
+/* Every github_* tool call of a chat is recorded in order — what was done,
+ * which files were read and which were modified. The block is injected into
+ * the model context on follow-up runs so the agent never repeats completed
+ * work (the "it re-reads everything and re-plans from zero" failure), and the
+ * chat shows it live as the "GitHub log" card. */
+
+export interface WorkLogEntry {
+  id: string;
+  repo: string;
+  kind: string;
+  detail: string;
+  path: string;
+  branch: string;
+  ok: boolean;
+  createdAt: string;
+}
+
+const GH_READ_TOOLS = new Set([
+  "github_list_repos", "github_list_files", "github_read_file", "github_search_code",
+  "github_list_commits", "github_get_commit", "github_compare", "github_list_prs",
+  "github_pr_diff", "github_pr_checks", "github_ci_logs", "github_verify_pr",
+  "github_guide", "github_list_issues", "github_repo_info",
+]);
+
+function workLogKind(tool: string): string {
+  if (GH_READ_TOOLS.has(tool)) return "read";
+  if (tool === "github_write_file" || tool === "github_commit_files" || tool === "github_delete_file") return "write";
+  if (tool === "github_create_branch") return "branch";
+  if (tool === "github_create_pr" || tool === "github_pr_comment" || tool === "github_close_pr") return "pr";
+  if (tool === "github_merge_pr") return "merge";
+  if (tool === "github_create_issue") return "issue";
+  return "other";
+}
+
+/** Record one executed github_* call (called from the chat send route). */
+export async function recordGithubWork(
+  sessionId: string,
+  tool: string,
+  args: Record<string, unknown>,
+  ok: boolean,
+  summary: string
+): Promise<void> {
+  try {
+    const repo =
+      [args?.repo, args?.repository, args?.full_name]
+        .map((v) => (typeof v === "string" ? v : ""))
+        .find(Boolean) ?? "";
+    const path = typeof args?.path === "string" ? args.path : "";
+    const branch = typeof args?.branch === "string" ? args.branch : "";
+    const num = [args?.pr, args?.number, args?.issue]
+      .map((v) => (typeof v === "number" ? `#${v}` : ""))
+      .find(Boolean) ?? "";
+    const query = typeof args?.query === "string" ? `"${args.query.slice(0, 60)}"` : "";
+    const bits = [num, query, path, branch && `on ${branch}`].filter(Boolean).join(" ");
+    const kind = workLogKind(tool);
+    await db.githubWorkLog.create({
+      data: {
+        sessionId,
+        repo: repo.slice(0, 140),
+        kind,
+        detail: `${tool.replace(/^github_/, "").replace(/_/g, " ")}${bits ? ` · ${bits}` : ""}${ok ? "" : ` · failed: ${summary.slice(0, 90)}`}`.slice(0, 240),
+        path: path.slice(0, 240),
+        branch: branch.slice(0, 140),
+        ok,
+      },
+    });
+  } catch {
+    /* the log is bookkeeping — never disturb the run */
+  }
+}
+
+/** The session's GitHub work log, newest last (what the card and the model
+ *  context use). */
+export async function githubWorkLog(sessionId: string, take = 80): Promise<WorkLogEntry[]> {
+  const rows = await db.githubWorkLog.findMany({ where: { sessionId }, orderBy: { createdAt: "asc" }, take });
+  return rows.map((r) => ({
+    id: r.id,
+    repo: r.repo,
+    kind: r.kind,
+    detail: r.detail,
+    path: r.path,
+    branch: r.branch,
+    ok: r.ok,
+    createdAt: r.createdAt.toISOString(),
+  }));
+}
+
+/** Context block for the model: what this conversation already did on GitHub.
+ *  Injected on follow-up runs (and Continue) so the agent builds on its own
+ *  work instead of repeating it. */
+export async function githubWorkLogContext(sessionId: string): Promise<string> {
+  const entries = await githubWorkLog(sessionId, 80).catch(() => []);
+  if (!entries.length) return "";
+  const lines = entries.map(
+    (e) => `- [${e.kind}]${e.ok ? "" : " FAILED"} ${e.repo || "?"}${e.detail ? ` · ${e.detail}` : ""}`
+  );
+  // Cap from the front (keep the newest work): ~80 lines / 6 KB.
+  let text = lines.join("\n");
+  if (text.length > 6000) text = "…(older steps trimmed)…\n" + lines.slice(-50).join("\n");
+  return (
+    `GITHUB WORK LOG — what was ALREADY done with the GitHub tools in this conversation (oldest first). Do NOT repeat completed steps: files listed as read are already known (re-read only when you need the CURRENT content after a change), branches/PRs listed already exist — never recreate them, continue on them instead.\n${text}`
+  );
+}
+
+/* ----------------------- manual PR for unfinished work ------------------- */
+/* When a GitHub task ends WITHOUT the pull request it was supposed to open,
+ * the chat offers to create it manually from whatever was committed — and a
+ * log message lands in the conversation so the AI knows the PR exists, that
+ * it is INCOMPLETE, and what was done so far. */
+
+export interface ManualPrAnalysis {
+  available: boolean;
+  reason: string;
+  repo?: { id: string; fullName: string; defaultBranch: string; htmlUrl: string };
+  branch?: string;
+  files?: string[];
+  commits?: string[];
+  existingPr?: { number: number; url: string };
+}
+
+interface ActivityLike {
+  kind: string;
+  title: string;
+  detail: string;
+  refUrl: string;
+  payload: string;
+  repoId: string;
+  createdAt: Date;
+}
+
+function parsePayload<T = Record<string, unknown>>(payload: string): T {
+  try {
+    return JSON.parse(payload) as T;
+  } catch {
+    return {} as T;
+  }
+}
+
+/** What did this session commit, on which branch — and is a manual PR possible? */
+export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalysis> {
+  const rows = (await db.githubActivity.findMany({
+    where: { sessionId },
+    orderBy: { createdAt: "asc" },
+  })) as ActivityLike[];
+  if (!rows.length) return { available: false, reason: "No GitHub work in this conversation yet." };
+
+  // A PR this session already produced → the flow completed; nothing to add.
+  const prRow = [...rows].reverse().find((r) => r.kind === "pull_request");
+  if (prRow) {
+    const p = parsePayload<{ number?: number }>(prRow.payload);
+    return {
+      available: false,
+      reason: "A pull request was already opened.",
+      existingPr: { number: p.number ?? 0, url: prRow.refUrl },
+    };
+  }
+
+  // Branches with commits, newest activity first. Commits carry payload.branch;
+  // bare branch rows carry the name in refUrl (…/tree/<branch>).
+  const branchFiles = new Map<string, Set<string>>();
+  const branchCommits = new Map<string, string[]>();
+  const repoOfBranch = new Map<string, string>();
+  for (const r of rows) {
+    if (r.kind === "commit") {
+      const p = parsePayload<{ branch?: string; files?: string[] }>(r.payload);
+      const branch = (p.branch || "").trim() || (r.refUrl.match(/\/tree\/(.+)$/)?.[1] ?? "");
+      if (!branch) continue;
+      if (!branchFiles.has(branch)) branchFiles.set(branch, new Set());
+      for (const f of p.files ?? []) branchFiles.get(branch)!.add(f);
+      branchCommits.set(branch, [...(branchCommits.get(branch) ?? []), r.title]);
+      repoOfBranch.set(branch, r.repoId);
+    } else if (r.kind === "branch") {
+      const branch = r.refUrl.match(/\/tree\/(.+)$/)?.[1] ?? "";
+      if (branch && !repoOfBranch.has(branch)) {
+        repoOfBranch.set(branch, r.repoId);
+        branchFiles.set(branch, branchFiles.get(branch) ?? new Set());
+      }
+    }
+  }
+  if (!branchFiles.size) return { available: false, reason: "Nothing was committed — no branch has work to turn into a pull request." };
+
+  const account = await getGithubAccount();
+  if (!account) return { available: false, reason: "No GitHub account connected." };
+
+  // Prefer the newest branch that is NOT a default branch and actually has files.
+  const candidates = [...branchFiles.keys()].reverse();
+  for (const branch of candidates) {
+    const repo = await db.githubRepo.findUnique({ where: { id: repoOfBranch.get(branch) ?? "" } });
+    if (!repo) continue;
+    if (branch === repo.defaultBranch) continue;
+    // Already has an open PR? Then the work is visible — offer the link, not a duplicate.
+    try {
+      const open = await listPulls(repo.fullName, account.token, "open");
+      const match = open.find((pr) => pr.head?.ref === branch);
+      if (match) {
+        return {
+          available: false,
+          reason: `Branch ${branch} already has an open pull request.`,
+          existingPr: { number: match.number, url: match.html_url },
+          repo: { id: repo.id, fullName: repo.fullName, defaultBranch: repo.defaultBranch, htmlUrl: repo.htmlUrl },
+          branch,
+        };
+      }
+    } catch {
+      /* offline — still allow creating the PR */
+    }
+    return {
+      available: true,
+      reason: "",
+      repo: { id: repo.id, fullName: repo.fullName, defaultBranch: repo.defaultBranch, htmlUrl: repo.htmlUrl },
+      branch,
+      files: [...(branchFiles.get(branch) ?? [])],
+      commits: branchCommits.get(branch) ?? [],
+    };
+  }
+  return { available: false, reason: "The only committed branch is the repository's default branch — nothing to pull." };
+}
+
+/** Create the manual PR + the chat log message the AI will see on its next
+ *  turn (the PR is incomplete; here is exactly what was done so far). */
+export async function createManualPr(sessionId: string): Promise<{ pr: { number: number; url: string }; logMessage: string; branch: string; repo: string; messageId: string }> {
+  const analysis = await analyzeManualPr(sessionId);
+  if (!analysis.available || !analysis.repo || !analysis.branch) {
+    throw new GithubError(analysis.reason || "No pull request can be created from this task's work.", 400);
+  }
+  const account = await getGithubAccount();
+  if (!account) throw new GithubError("No GitHub account connected.", 400);
+  const repo = await db.githubRepo.findUnique({ where: { id: analysis.repo!.id } });
+  if (!repo) throw new GithubError("Repository not found.", 404);
+
+  const work = await githubWorkLog(sessionId, 60).catch(() => []);
+  const reads = work.filter((w) => w.kind === "read" && w.path).map((w) => w.path);
+  // Remaining steps from the last run's to-do list (unchecked ones), if any.
+  let remainingNote = "";
+  try {
+    const lastRun = await db.agentRun.findFirst({ where: { sessionId }, orderBy: { createdAt: "desc" } });
+    const steps = JSON.parse(lastRun?.steps || "[]") as { label?: string; kind?: string; status?: string }[];
+    const open = steps.filter((s) => s.kind === "todo" && s.status !== "done").map((s) => s.label).filter(Boolean);
+    if (open.length) remainingNote = `\n\nSteps that were still open when the task ended:\n${open.map((s) => `- ${s}`).join("\n")}`;
+  } catch {
+    /* steps are decoration */
+  }
+
+  const filesList = analysis.files ?? [];
+  const commitsList = analysis.commits ?? [];
+  const title = `WIP: ${commitsList[0] ?? "Manual pull request"} (manual — task incomplete)`.slice(0, 90);
+  const body = (
+    `This pull request was created **manually from the Miraje workspace**: the automated task ended before it could open a pull request, and the user asked for one with the work done so far.\n\n` +
+    `**This PR is incomplete.**\n\n` +
+    `## What was done so far\n` +
+    `${commitsList.length ? commitsList.map((c) => `- commit: ${c}`).join("\n") + "\n" : ""}` +
+    `${filesList.length ? `- files modified: ${filesList.join(", ")}` : ""}\n` +
+    `${reads.length ? `- files read: ${[...new Set(reads)].join(", ")}` : ""}${remainingNote}`
+  ).slice(0, 6000);
+
+  const pr = await createPull({
+    fullName: repo.fullName,
+    token: account.token,
+    head: analysis.branch,
+    base: analysis.repo.defaultBranch,
+    title,
+    body,
+  });
+  const prUrl = pr.html_url;
+
+  // The PR shows up in the repo's AI activity, attributed to this chat.
+  setGithubChatContext(sessionId);
+  await recordActivity({
+    repoId: repo.id,
+    kind: "pull_request",
+    title: `Manual PR #${pr.number}: ${commitsList[0] ?? "task work"}`,
+    detail: `${analysis.branch} → ${analysis.repo.defaultBranch} (created manually — task incomplete)`,
+    refUrl: prUrl,
+    payload: { number: pr.number, head: analysis.branch, base: analysis.repo.defaultBranch, manual: true },
+  });
+  await db.githubWorkLog.create({
+    data: {
+      sessionId,
+      repo: repo.fullName,
+      kind: "pr",
+      detail: `manual pr · #${pr.number} ${analysis.branch} → ${analysis.repo.defaultBranch} (task incomplete)`,
+      branch: analysis.branch,
+      ok: true,
+    },
+  }).catch(() => {});
+
+  const logMessage = (
+    `[GITHUB LOG] A pull request was created MANUALLY by the user because the previous task did not finish.\n` +
+    `Repository: ${repo.fullName} — PR #${pr.number}: ${prUrl}\n` +
+    `Branch: ${analysis.branch} → ${analysis.repo.defaultBranch}\n\n` +
+    `What was done so far:\n` +
+    `${commitsList.length ? commitsList.map((c) => `- committed: ${c}`).join("\n") + "\n" : ""}` +
+    `${filesList.length ? `- files modified: ${filesList.join(", ")}\n` : ""}` +
+    `${reads.length ? `- files already read: ${[...new Set(reads)].join(", ")}\n` : ""}` +
+    `${remainingNote.trim() ? remainingNote.trim() + "\n" : ""}\n` +
+    `The task is NOT complete — do not treat it as done. When continuing this work: verify the PR's current state first (github_verify_pr / github_list_prs), then complete the remaining steps by committing to the same branch "${analysis.branch}" (the pull request updates automatically). Do not re-read the files listed above and do not create a new branch.`
+  ).slice(0, 8000);
+  const msg = await db.message.create({
+    data: { sessionId, role: "assistant", content: logMessage, model: "" },
+  });
+
+  // An "Assign to Miraje" issue task on this chat gets its PR link too.
+  await finishIssueTasksForSession(sessionId, "done").catch(() => {});
+
+  return { pr: { number: pr.number, url: prUrl }, logMessage, branch: analysis.branch, repo: repo.fullName, messageId: msg.id };
+}

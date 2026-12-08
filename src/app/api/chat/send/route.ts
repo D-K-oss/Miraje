@@ -21,7 +21,7 @@ import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
-import { setGithubChatContext, finishIssueTasksForSession } from "@/lib/miraje/github";
+import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, githubWorkLogContext } from "@/lib/miraje/github";
 import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, registerRun, unregisterRun, RUN_WATCH_KEEPALIVE_MS, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
@@ -805,6 +805,22 @@ ${capped}`
           });
         }
 
+        // FAIL-SAFE — GitHub work log: on follow-ups and Continue runs the
+        // agent gets the conversation's own GitHub history (files read,
+        // files modified, branches, PRs) so it builds on its work instead
+        // of repeating it. Only when the task smells like GitHub work.
+        let ghLogContext = "";
+        try {
+          const githubish =
+            isGithubWriteTask(finalUserContent) ||
+            isGithubPrTask(finalUserContent) ||
+            /\bgithub\b|pull request|\bpr\b|repositor|commit|branch/i.test(finalUserContent) ||
+            continueTask;
+          if (githubish) ghLogContext = await githubWorkLogContext(sessionId);
+        } catch {
+          /* the log is an accelerator, never a blocker */
+        }
+
         const [system, toolsPrompt] = await Promise.all([
           buildSystemPrompt(session.persona, session.systemPrompt, true),
           buildToolsPrompt(toolsEnabled),
@@ -828,6 +844,7 @@ ${capped}`
               ]
             : []),
           ...(skillContext ? [{ role: "system" as const, content: skillContext }] : []),
+          ...(ghLogContext ? [{ role: "system" as const, content: ghLogContext }] : []),
           { role: "system" as const, content: toolsPrompt },
           // Keep the newest turn (it may carry the images) even when the
           // history is longer than the window. "Context window" in the AI
@@ -1765,6 +1782,13 @@ ${capped}`
               summary: "tool crashed",
               payload: `Tool failed: ${err instanceof Error ? err.message : String(err)}`,
             };
+          }
+          // ---- GitHub work log: every github_* call lands in the session's
+          // log (read/write/branch/PR + file path) so follow-up runs know
+          // what was already done and never repeat it — and the chat shows
+          // the live "GitHub log" card from the same data.
+          if (call.name.toLowerCase().startsWith("github_")) {
+            void recordGithubWork(sessionId, call.name, call.args ?? {}, Boolean(outcome.ok), outcome.summary).catch(() => {});
           }
           // ---- live activity cards: pages read (with a screenshot), code
           // written, GitHub operations — the visible "what it's doing" trail.

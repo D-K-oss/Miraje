@@ -269,6 +269,24 @@ model GithubIssueTask {
   @@index([sessionId, status])
 }
 
+// Every github_* tool call of a chat, in order — "what was already done and
+// which files were read/modified" so the agent never repeats completed work
+// (the block is injected into the model context on follow-up runs) and the
+// user can watch the GitHub work live in the chat.
+model GithubWorkLog {
+  id        String   @id @default(cuid())
+  sessionId String
+  repo      String   @default("")
+  kind      String   @default("other") // read | write | branch | pr | merge | issue | other
+  detail    String   @default("")
+  path      String   @default("")
+  branch    String   @default("")
+  ok        Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@index([sessionId, createdAt])
+}
+
 // One agent execution in a chat: the IN-LOOP transcript (assistant tool
 // calls + TOOL RESULT messages + recovery notes) is persisted after every
 // round so an interrupted task (rate limit, provider cut, crash) can be
