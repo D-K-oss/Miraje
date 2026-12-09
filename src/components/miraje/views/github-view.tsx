@@ -720,21 +720,37 @@ function RepoDetail({
   const { setChatPrefill, openChat } = useMiraje();
   const [data, setData] = useState<GithubRepoDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const aliveRef = useRef(true);
 
-  useEffect(() => {
-    let alive = true;
-    void (async () => {
-      try {
-        const res = await apiGet<GithubRepoDetail>(`/api/github/repos/${repoId}`);
-        if (alive) setData(res);
-      } catch (err) {
-        if (alive) setError(err instanceof Error ? err.message : "Could not load the repository");
-      }
-    })();
-    return () => {
-      alive = false;
-    };
+  const load = useCallback(async () => {
+    try {
+      const res = await apiGet<GithubRepoDetail>(`/api/github/repos/${repoId}`);
+      if (!aliveRef.current) return;
+      setData(res);
+      setError(null);
+    } catch (err) {
+      if (aliveRef.current) setError(err instanceof Error ? err.message : "Could not load the repository");
+    }
   }, [repoId]);
+
+  // Initial fetch + auto-refresh every 20 s (PRs open→closed→merged, commits,
+  // activity) while the user is looking at the repo — skipped when the tab is hidden.
+  useEffect(() => {
+    aliveRef.current = true;
+    // Kick the initial load from a macrotask so the effect body itself doesn't
+    // call setState synchronously (react-hooks/set-state-in-effect); the
+    // cleanup cancels it if the component unmounts before it fires.
+    const t0 = window.setTimeout(() => void load(), 0);
+    const iv = window.setInterval(() => {
+      if (document.hidden) return;
+      void load();
+    }, 20_000);
+    return () => {
+      aliveRef.current = false;
+      window.clearTimeout(t0);
+      window.clearInterval(iv);
+    };
+  }, [load]);
 
   const repo = data?.repo ?? initial;
 
@@ -978,6 +994,7 @@ interface IssueRow {
   author: string;
   comments: number;
   labels: string[];
+  state?: "open" | "closed" | string;
 }
 
 interface IssueTask {
@@ -1048,12 +1065,13 @@ function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; full
   const [error, setError] = useState<string | null>(null);
   const [assigning, setAssigning] = useState<number | null>(null);
   const [query, setQuery] = useState("");
+  const [issueState, setIssueState] = useState<"open" | "all" | "closed">("open");
 
   const load = useCallback(
     async (tasksOnly: boolean) => {
       try {
         const res = await apiGet<{ issues: IssueRow[] | null; tasks: IssueTask[] }>(
-          `/api/github/issues?repoId=${encodeURIComponent(repoId)}${tasksOnly ? "&tasksOnly=1" : ""}`
+          `/api/github/issues?repoId=${encodeURIComponent(repoId)}${tasksOnly ? "&tasksOnly=1" : `&state=${issueState}`}`
         );
         if (res.issues) setIssues(res.issues);
         setTasks(res.tasks);
@@ -1062,7 +1080,7 @@ function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; full
         if (!tasksOnly) setError(err instanceof Error ? err.message : "Could not load issues");
       }
     },
-    [repoId]
+    [repoId, issueState]
   );
 
   useEffect(() => {
@@ -1077,6 +1095,16 @@ function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; full
     const iv = window.setInterval(() => void load(true), 6000);
     return () => window.clearInterval(iv);
   }, [anyRunning, load]);
+
+  // Auto-refresh the full list every 20 s while the panel is mounted — the AI
+  // (or anyone) may close issues or open new ones; skipped while the tab is hidden.
+  useEffect(() => {
+    const iv = window.setInterval(() => {
+      if (document.hidden) return;
+      void load(false);
+    }, 20_000);
+    return () => window.clearInterval(iv);
+  }, [load]);
 
   const byNumber = new Map(tasks.map((t) => [t.number, t]));
 
@@ -1160,6 +1188,28 @@ function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; full
             className="h-8 rounded-lg pl-8 text-xs"
           />
         </div>
+        <div
+          className="flex items-center gap-0.5 self-center rounded-lg border border-border bg-secondary/40 p-0.5"
+          role="group"
+          aria-label="Filter issues by state"
+        >
+          {(["open", "all", "closed"] as const).map((s) => (
+            <button
+              key={s}
+              type="button"
+              onClick={() => setIssueState(s)}
+              aria-pressed={issueState === s}
+              className={cn(
+                "h-7 rounded-md px-2.5 text-xs capitalize transition-colors",
+                issueState === s
+                  ? "bg-background font-medium text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
         <Button variant="outline" size="sm" className="h-8 rounded-lg text-xs" onClick={() => void load(false)}>
           <RefreshCw className="size-3.5" /> Refresh
         </Button>
@@ -1183,7 +1233,11 @@ function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; full
 
       {issues && issues.length === 0 && (
         <p className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
-          No open issues in this repository. Create one on GitHub, then refresh here.
+          {issueState === "open"
+            ? "No open issues in this repository. Create one on GitHub, then refresh here."
+            : issueState === "closed"
+              ? "No closed issues in this repository."
+              : "No issues in this repository."}
         </p>
       )}
 
@@ -1192,7 +1246,7 @@ function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; full
       )}
 
       {issues && filtered.length > 0 && (
-        <ul className="max-h-[60vh] space-y-2 overflow-y-auto pr-1" aria-label="Open issues">
+        <ul className="max-h-[60vh] space-y-2 overflow-y-auto pr-1" aria-label="Issues">
           {filtered.map((i) => {
             const task = byNumber.get(i.number);
             const running = task?.status === "running";
@@ -1203,6 +1257,11 @@ function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; full
                   <div className="min-w-0 flex-1">
                     <a href={i.url} target="_blank" rel="noreferrer" className="block break-words text-sm font-medium hover:text-primary hover:underline">
                       <span className="font-mono text-xs text-muted-foreground">#{i.number}</span> {i.title}
+                      {i.state === "closed" && (
+                        <Badge variant="outline" className="ml-1.5 align-middle font-normal text-muted-foreground">
+                          closed
+                        </Badge>
+                      )}
                     </a>
                     <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
                       {i.author && <span>opened by {i.author}</span>}
@@ -1227,23 +1286,25 @@ function IssuesPanel({ repoId, fullName, defaultBranch }: { repoId: string; full
                       </p>
                     )}
                   </div>
-                  <Button
-                    variant={task?.prUrl ? "outline" : "default"}
-                    size="sm"
-                    className="h-8 shrink-0 rounded-lg text-xs"
-                    disabled={running || assigning !== null}
-                    onClick={() => void assign(i)}
-                    aria-label={`${ISSUE_BRANCH_LABEL}: issue #${i.number}`}
-                  >
-                    {assigning === i.number ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : running ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <Bot className="size-3.5" />
-                    )}
-                    {running ? "Working…" : task ? "Run again" : ISSUE_BRANCH_LABEL}
-                  </Button>
+                  {i.state !== "closed" && (
+                    <Button
+                      variant={task?.prUrl ? "outline" : "default"}
+                      size="sm"
+                      className="h-8 shrink-0 rounded-lg text-xs"
+                      disabled={running || assigning !== null}
+                      onClick={() => void assign(i)}
+                      aria-label={`${ISSUE_BRANCH_LABEL}: issue #${i.number}`}
+                    >
+                      {assigning === i.number ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : running ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Bot className="size-3.5" />
+                      )}
+                      {running ? "Working…" : task ? "Run again" : ISSUE_BRANCH_LABEL}
+                    </Button>
+                  )}
                 </div>
               </li>
             );

@@ -87,7 +87,65 @@ export async function getGithubAccount() {
 }
 
 export async function isGithubConnected(): Promise<boolean> {
+  if (await getGithubAccount()) return true;
+  // Sandbox demo: auto-connect the local mock account so the github_* tools
+  // are available immediately (never happens against real github.com).
+  await ensureGithubDemoAccount().catch(() => {});
   return Boolean(await getGithubAccount());
+}
+
+/* ------------------- sandbox demo auto-connection ------------------------ */
+/* When GITHUB_API_URL points at a LOCAL server (the sandbox demo GitHub on
+ * 127.0.0.1:3098) and no account is connected, the demo account connects
+ * itself so the whole app — GitHub tab, agent tools, live commits — works
+ * out of the box. NEVER runs against real github.com: a localhost API is
+ * the only trigger. */
+
+const DEMO_TOKEN = "ghp_demo_mock_0000000000000000000000";
+let demoEnsureAt = 0;
+let demoEnsureIn: Promise<void> | null = null;
+
+/** Connect the demo account when the API is a local mock. Safe to call
+ *  anywhere; no-op when an account already exists, when the API is remote,
+ *  or within the 60s cooldown after a failed attempt. */
+export async function ensureGithubDemoAccount(): Promise<void> {
+  const api = process.env.GITHUB_API_URL || "";
+  if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?/i.test(api)) return;
+  if (Date.now() - demoEnsureAt < 60_000) return;
+  try {
+    if (await db.githubAccount.findFirst()) return;
+  } catch {
+    return;
+  }
+  demoEnsureAt = Date.now();
+  if (demoEnsureIn) return demoEnsureIn;
+  demoEnsureIn = (async () => {
+    try {
+      const user = await verifyGithubToken(DEMO_TOKEN); // the local mock accepts it
+      if (await db.githubAccount.findFirst()) return; // someone connected meanwhile
+      await db.githubAccount.create({
+        data: {
+          login: user.login,
+          name: user.name ?? "",
+          email: "",
+          avatarUrl: user.avatar_url ?? "",
+          htmlUrl: user.html_url ?? "",
+          plan: user.plan?.name ?? "",
+          token: DEMO_TOKEN,
+        },
+      });
+      // First repo sync with a short leash so a hung mock can't stall a request.
+      await Promise.race([
+        syncGithubRepos().catch(() => {}),
+        new Promise((r) => setTimeout(r, 6000)),
+      ]);
+    } catch {
+      demoEnsureAt = Date.now(); // cooldown — retry in ~1 min
+    } finally {
+      demoEnsureIn = null;
+    }
+  })();
+  return demoEnsureIn;
 }
 
 export interface GithubUser {
@@ -185,6 +243,31 @@ export async function syncGithubRepos(): Promise<{ count: number; added: number 
     if (!seen.has(row.fullName)) await db.githubRepo.delete({ where: { id: row.id } });
   }
   return { count: seen.size, added };
+}
+
+/* ----------------------- always-in-sync (auto sync) ---------------------- */
+/* The GitHub section must never show stale data: every status/detail/issues
+ * read nudges a background repo re-sync when the last one is older than a
+ * minute. Fire-and-forget — the request never waits for it. */
+const AUTO_SYNC_MIN_MS = 60_000;
+let lastAutoSync = 0;
+let autoSyncInFlight = false;
+
+/** Background auto-sync of the repo list — call from the GitHub read routes. */
+export function maybeAutoSync(): void {
+  void (async () => {
+    try {
+      if (autoSyncInFlight || Date.now() - lastAutoSync < AUTO_SYNC_MIN_MS) return;
+      if (!(await db.githubAccount.findFirst())) return;
+      lastAutoSync = Date.now();
+      autoSyncInFlight = true;
+      await syncGithubRepos().catch(() => {});
+    } catch {
+      /* auto-sync is best-effort */
+    } finally {
+      autoSyncInFlight = false;
+    }
+  })();
 }
 
 /* ------------------------- activity bookkeeping ------------------------- */
@@ -389,34 +472,124 @@ function formatSize(bytes: number): string {
   return `${bytes}B`;
 }
 
-/** Render the cached map as a compact system-prompt block: files grouped by
- *  directory with sizes. Capped at ~7 kB — enough for the agent to pick
- *  exact paths, small enough to leave room for the actual work. */
-export function renderRepoMap(map: RepoMap, maxBytes = 7000): string {
+/** Words too generic to be worth matching repo paths against ("fix the auth
+ *  flow in the repo" must match auth/, not "the"). */
+const MAP_STOPWORDS = new Set([
+  "this", "that", "with", "from", "into", "please", "make", "also", "them", "then", "when", "will", "just", "have",
+  "open", "pull", "request", "requests", "repository", "repositories", "repo", "repos", "github", "branch", "commit",
+  "commits", "push", "merge", "file", "files", "code", "want", "need", "needs", "update", "change", "changes",
+  "create", "implement", "add", "fix", "using", "should", "would", "could", "there", "their", "about", "after",
+  "before", "which", "while", "where", "some", "task", "user", "issue", "feature", "small", "little", "thing",
+]);
+
+function keywordsOf(text: string): string[] {
+  const words = (text.toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) ?? []).filter((w) => !MAP_STOPWORDS.has(w));
+  return [...new Set(words)].slice(0, 14);
+}
+
+/** Render the cached map as a compact system-prompt block. For big repos the
+ *  flat listing is useless past a few kB, so the render is layered:
+ *    1. TASK-RELEVANT paths first (keyword match on the user's request)
+ *    2. a top-level LAYOUT summary (dirs + file counts)
+ *    3. the flat per-directory listing for the remaining budget
+ *  Heavy repos additionally get the do-not-read-everything protocol. */
+export function renderRepoMap(map: RepoMap, maxBytes = 9000, focus = ""): string {
+  const heavy = map.files.length >= 250 || map.truncated;
+  const age = map.updatedAt ? `cached ${new Date(map.updatedAt).toISOString().slice(0, 16).replace("T", " ")}Z` : "cached";
+  const head =
+    `REPO MAP — ${map.fullName} @ ${map.defaultBranch} (${map.files.length} files, ${age}${map.truncated ? ", very large repo — GitHub truncated the list" : ""})\n` +
+    (heavy
+      ? `HEAVY REPO — do NOT explore broadly and do NOT try to read the codebase. ` +
+        `Pick the 1-5 files this task touches (TASK-RELEVANT list first, then the layout), read ONLY the ranges you will change ` +
+        `(github_search_code finds a symbol; github_read_file with "start"/"end" reads a numbered range of a big file), ` +
+        `then COMMIT EARLY with github_edit_file (small {"old","new"} edits — never rewrite a big file) or github_commit_files (new files) — the first push opens the PR and later pushes grow it. Reading more does not improve a change you already have the lines for.\n`
+      : `This is the FULL file list of the default branch — it REPLACES listing/searching: pick the exact paths you need and read them directly (several at once with github_read_files). `) +
+    `Files already read/modified in this conversation are listed in the GITHUB WORK LOG — do not re-read them.\n`;
+
+  const budget = Math.max(0, maxBytes - head.length);
+  const kw = keywordsOf(focus);
+
+  // 1) task-relevant paths first — the model usually needs nothing else.
+  const matched = kw.length
+    ? map.files.filter((f) => {
+        const p = f.path.toLowerCase();
+        return kw.some((k) => p.includes(k));
+      })
+    : [];
+  const sections: string[] = [];
+  let used = 0;
+  if (matched.length) {
+    const lines = matched.slice(0, 40).map((f) => `- ${f.path} (${formatSize(f.size)})`);
+    sections.push(`TASK-RELEVANT (matched your request — start here):\n${lines.join("\n")}`);
+    used += sections[0].length;
+  }
+
+  // 2) top-level layout: root files + first-level dirs with counts.
+  if (used < budget * 0.9) {
+    const top = new Map<string, { count: number; bytes: number }>();
+    for (const f of map.files) {
+      const seg = f.path.includes("/") ? f.path.slice(0, f.path.indexOf("/")) : "";
+      const entry = top.get(seg) ?? { count: 0, bytes: 0 };
+      entry.count++;
+      entry.bytes += f.size;
+      top.set(seg, entry);
+    }
+    const roots = [...top.entries()]
+      .filter(([seg]) => seg !== "")
+      .sort((a, b) => b[1].count - a[1].count)
+      .slice(0, 30)
+      .map(([seg, s]) => `${seg}/ (${s.count} files, ${formatSize(s.bytes)})`);
+    const rootFiles = map.files.filter((f) => !f.path.includes("/")).slice(0, 30);
+    const body =
+      (roots.length ? roots.join(", ") : "") +
+      (rootFiles.length ? `${roots.length ? "\n" : ""}root: ${rootFiles.map((f) => `${f.path} (${formatSize(f.size)})`).join(", ")}` : "");
+    if (body) {
+      sections.push(`LAYOUT (top-level):\n${body}`);
+      used += sections[sections.length - 1].length;
+    }
+  }
+
+  // 3) flat per-directory listing for the rest of the budget — dirs that
+  //    contain task-relevant files first, then alphabetical. A directory
+  //    with more files than fit is SUMMARIZED (first 15 + a pointer) so one
+  //    giant line can never eat the whole budget; the budget check counts
+  //    the line being pushed, not just what was pushed before it.
   const groups = new Map<string, RepoMapFile[]>();
   for (const f of map.files) {
     const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
     if (!groups.has(dir)) groups.set(dir, []);
     groups.get(dir)!.push(f);
   }
-  const dirs = [...groups.keys()].sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b)));
-  const lines: string[] = [];
+  const focusDirs = new Set(matched.map((f) => f.path.slice(0, f.path.lastIndexOf("/"))));
+  const dirs = [...groups.keys()].sort((a, b) => {
+    const fa = focusDirs.has(a) ? 0 : 1;
+    const fb = focusDirs.has(b) ? 0 : 1;
+    return fa !== fb ? fa - fb : a === "" ? -1 : b === "" ? 1 : a.localeCompare(b);
+  });
+  let flatLines = 0;
   let truncatedRender = false;
+  const flat: string[] = [];
   for (const d of dirs) {
-    if (lines.join("\n").length > maxBytes) {
+    const label = d ? `${d}/` : "/";
+    const entries = groups.get(d)!;
+    const shown = entries.slice(0, 15).map((f) => `${f.path} (${formatSize(f.size)})`).join(", ");
+    const more =
+      entries.length > 15
+        ? ` …(+${entries.length - 15} more — github_list_files {"repo":"${map.fullName}","path":"${d}"} lists them)`
+        : "";
+    const line = `${label} — ${shown}${more}`;
+    if (used + flat.join("\n").length + line.length > budget) {
       truncatedRender = true;
       break;
     }
-    const label = d ? `${d}/` : "/";
-    lines.push(`${label} — ${groups.get(d)!.map((f) => `${f.path} (${formatSize(f.size)})`).join(", ")}`);
+    flat.push(line);
+    flatLines++;
   }
-  const age = map.updatedAt ? `cached ${new Date(map.updatedAt).toISOString().slice(0, 16).replace("T", " ")}Z` : "cached";
-  return (
-    `REPO MAP — ${map.fullName} @ ${map.defaultBranch} (${map.files.length} files, ${age}${map.truncated ? ", very large repo — list truncated by GitHub" : ""})\n` +
-    `This is the FULL file list of the default branch — it REPLACES listing/searching: pick the exact paths you need and read them directly (several at once with github_read_files). Files already read/modified in this conversation are listed in the GITHUB WORK LOG — do not re-read them.\n` +
-    lines.join("\n") +
-    (truncatedRender ? `\n(render capped — the cached map has ${map.files.length} files; github_list_files on a directory shows the rest)` : "")
-  );
+
+  const tailNote = truncatedRender
+    ? `\n(render capped after ${flatLines} dirs — the cached map has ${map.files.length} files; github_list_files on a directory shows the rest, but prefer github_search_code)`
+    : "";
+  return head + sections.join("\n\n") + (sections.length && flat.length ? "\n\n" : "") + flat.join("\n") + tailNote;
 }
 
 /** The repo this conversation is working on, best-effort: newest GitHub
@@ -445,22 +618,54 @@ export async function sessionRepo(sessionId: string, lastUserContent = ""): Prom
   return { id: repo.id, mapUpdatedAt: repo.mapUpdatedAt, mapFiles: repo.mapFiles };
 }
 
-/** System-prompt block with the cached repo map for a GitHub-ish run.
- *  Empty string when there is nothing cached yet (the first github_* tool
- *  call triggers a background build, so the NEXT run has it). */
-export async function repoMapContext(sessionId: string, lastUserContent = ""): Promise<string> {
+export interface RepoHeft {
+  /** cached map file count (0 when no map could be built). */
+  files: number;
+  /** GitHub truncated the recursive tree (thousands of files). */
+  truncated: boolean;
+  /** heavy-repo mode: the agent loop scales its budgets for repos like this. */
+  heavy: boolean;
+}
+
+/** System-prompt block + repo heft for a GitHub-ish run. On the FIRST task
+ *  for a repo the cached map does not exist yet — building it inline (one
+ *  recursive git-trees call) means THIS run, not just the next one, gets the
+ *  full file list AND the loop can size its read/round budgets for heavy
+ *  repos immediately (the "heavy repo never finishes its PR" failure:
+ *  budgets stayed sized for a README-only repo on the first run). */
+export async function prepareRepoContext(
+  sessionId: string,
+  lastUserContent = ""
+): Promise<{ mapContext: string; heft: RepoHeft | null }> {
   try {
     const target = await sessionRepo(sessionId, lastUserContent);
-    if (!target) return "";
-    // Map too old (the default branch moved since) — refresh in the
-    // background but still serve the cached one this run: it beats nothing.
-    maybeBuildRepoMap(target);
-    const map = await getRepoMap(target.id);
-    if (!map || !map.files.length) return "";
-    return renderRepoMap(map);
+    if (!target) return { mapContext: "", heft: null };
+    let map = await getRepoMap(target.id);
+    if (!map || !map.files.length) {
+      try {
+        map = await buildRepoMap(target.id);
+      } catch {
+        map = null; // offline / not connected — this run continues without a map
+      }
+    } else {
+      maybeBuildRepoMap(target); // stale → refresh in the background
+    }
+    if (!map || !map.files.length) return { mapContext: "", heft: null };
+    const heft: RepoHeft = {
+      files: map.files.length,
+      truncated: map.truncated,
+      heavy: map.files.length >= 250 || map.truncated,
+    };
+    return { mapContext: renderRepoMap(map, 9000, lastUserContent), heft };
   } catch {
-    return "";
+    return { mapContext: "", heft: null };
   }
+}
+
+/** System-prompt block with the cached repo map for a GitHub-ish run.
+ *  Empty string when there is nothing cached yet. */
+export async function repoMapContext(sessionId: string, lastUserContent = ""): Promise<string> {
+  return (await prepareRepoContext(sessionId, lastUserContent)).mapContext;
 }
 
 /* --------------------------- git data helpers --------------------------- */
@@ -491,13 +696,46 @@ export async function listTree(
     .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
 }
 
+export interface ReadFileResult {
+  content: string;
+  size: number;
+  truncated: boolean;
+  htmlUrl: string;
+  /** total line count of the WHOLE file (even when a range is returned). */
+  totalLines: number;
+  /** 1-based line range actually returned (start=1, end=totalLines when whole). */
+  startLine: number;
+  endLine: number;
+  /** a "start"/"end" range was explicitly requested (content is numbered). */
+  rangeRequested: boolean;
+}
+
+/** Byte-cap a list of lines from `from` (1-based) without splitting a line.
+ *  Returns the slice + the 1-based end line it stops at. */
+function capLines(lines: string[], from: number, maxBytes: number): { slice: string[]; endLine: number } {
+  let used = 0;
+  const slice: string[] = [];
+  for (let i = from - 1; i < lines.length; i++) {
+    if (used + lines[i].length + 1 > maxBytes) break;
+    used += lines[i].length + 1;
+    slice.push(lines[i]);
+  }
+  return { slice, endLine: from - 1 + slice.length };
+}
+
+/** Read one file. Whole-file reads are byte-capped AT A LINE BOUNDARY (the
+ *  caller is told the line range + total so it can continue). A `range`
+ *  ({start,end}, 1-based, inclusive) returns ONLY those lines, numbered
+ *  "N| …" — the agent stitches big files from ranged reads without ever
+ *  needing the whole thing in context (the heavy-repo workflow). */
 export async function readFile(
   fullName: string,
   token: string,
   path: string,
   branch: string,
-  maxBytes = 120_000
-): Promise<{ content: string; size: number; truncated: boolean; htmlUrl: string }> {
+  maxBytes = 120_000,
+  range?: { start?: number; end?: number }
+): Promise<ReadFileResult> {
   const clean = path.replace(/^\/+/, "");
   const f = await gh<{ content?: string; encoding?: string; size: number; html_url: string }>(
     token,
@@ -505,8 +743,253 @@ export async function readFile(
   );
   if (typeof f.content !== "string") throw new GithubError(`"${clean}" is not a readable file`, 400);
   const text = f.encoding === "base64" ? Buffer.from(f.content, "base64").toString("utf8") : f.content;
+  const lines = text.split("\n");
+  const totalLines = lines.length;
+
+  // Explicit range request → numbered lines (the model cites/stitches by number).
+  if (range && (range.start || range.end)) {
+    const start = Math.max(1, Math.min(Math.floor(range.start ?? 1), totalLines));
+    const hardEnd = range.end ? Math.max(start, Math.min(Math.floor(range.end), totalLines)) : totalLines;
+    const { slice, endLine } = capLines(lines.slice(0, hardEnd), start, maxBytes);
+    const numbered = slice.map((l, i) => `${start + i}| ${l}`).join("\n");
+    return {
+      content: numbered,
+      size: f.size,
+      truncated: endLine < hardEnd,
+      htmlUrl: f.html_url,
+      totalLines,
+      startLine: start,
+      endLine,
+      rangeRequested: true,
+    };
+  }
+
   const truncated = text.length > maxBytes;
-  return { content: text.slice(0, maxBytes), size: f.size, truncated, htmlUrl: f.html_url };
+  if (!truncated) {
+    return { content: text, size: f.size, truncated, htmlUrl: f.html_url, totalLines, startLine: 1, endLine: totalLines, rangeRequested: false };
+  }
+  // Whole file too big → cut at a line boundary (never mid-line).
+  const { slice, endLine } = capLines(lines, 1, maxBytes);
+  return {
+    content: slice.join("\n"),
+    size: f.size,
+    truncated,
+    htmlUrl: f.html_url,
+    totalLines,
+    startLine: 1,
+    endLine,
+    rangeRequested: false,
+  };
+}
+
+/** Read the WHOLE file (server-side) — the edit engine needs the complete
+ *  content to apply a small change; the model never has to carry it. */
+export async function readFileFull(
+  fullName: string,
+  token: string,
+  path: string,
+  branch: string
+): Promise<{ content: string; htmlUrl: string; size: number }> {
+  const clean = path.replace(/^\/+/, "");
+  const f = await gh<{ content?: string; encoding?: string; size: number; html_url: string }>(
+    token,
+    `/repos/${fullName}/contents/${clean.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(branch)}`,
+    { timeoutMs: 45_000 }
+  );
+  if (typeof f.content !== "string") throw new GithubError(`"${clean}" is not a readable file`, 400);
+  const text = f.encoding === "base64" ? Buffer.from(f.content, "base64").toString("utf8") : f.content;
+  if (text.length > 2_000_000) {
+    throw new GithubError(`"${clean}" is ${formatSize(text.length)} — too large for the edit tool (2MB limit).`, 413);
+  }
+  return { content: text.replace(/\r\n/g, "\n"), htmlUrl: f.html_url, size: f.size };
+}
+
+/* --------------------- surgical edits (the heavy-repo write) ------------------- */
+/* The model reads a RANGE of a big file and sends back only the few lines
+ * that change (a search/replace pair, like a diff). The server applies the
+ * edit to the FULL file content and commits — the model never has to
+ * reproduce a 5,000-line file token by token (which is what made heavy
+ * repos impossible: the full-file tool call was cut off by the output
+ * limit every time, so no branch, no commit, no PR ever happened). */
+
+export interface FileEdit {
+  /** Text to replace — copied exactly from the file (whitespace-tolerant). */
+  old?: string;
+  /** Replacement text; with no "old" it is INSERTED (see after/before/append). */
+  new?: string;
+  /** Insert `new` right after the first line containing this text. */
+  after?: string;
+  /** Insert `new` right before the first line containing this text. */
+  before?: string;
+  /** Replace every occurrence instead of refusing an ambiguous match. */
+  all?: boolean;
+}
+
+/** Numbered reads print "N| code" — a model copying that into an edit would
+ *  never match. Strip the prefixes. */
+function stripLineNumbers(s: string): string {
+  return s
+    .split("\n")
+    .map((l) => l.replace(/^\s*\d+\|\s?/, ""))
+    .join("\n");
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** "a  b\n c" → /a\s+b\s+\n\s*c/ — runs of whitespace match any whitespace. */
+function whitespaceTolerantRe(old: string): RegExp {
+  const parts = old.split(/(\s+)/).filter((p) => p !== "");
+  return new RegExp(parts.map((p) => (/^\s+$/.test(p) ? "\\s+" : escapeRe(p))).join(""), "g");
+}
+
+function countMatches(text: string, re: RegExp): number {
+  re.lastIndex = 0;
+  let n = 0;
+  while (re.exec(text)) n++;
+  return n;
+}
+
+/** Apply small edits to a full file content — ATOMIC per file (either all
+ *  edits land or the caller gets an error and nothing is written).
+ *  Matching ladder: exact → whitespace-tolerant → line-trimmed. */
+export function applyEdits(content: string, edits: FileEdit[]): { content: string; notes: string[] } {
+  let text = content.replace(/\r\n/g, "\n");
+  const notes: string[] = [];
+  edits.forEach((raw, i) => {
+    const e = raw && typeof raw === "object" ? raw : ({} as FileEdit);
+    const old = typeof e.old === "string" ? stripLineNumbers(e.old) : "";
+    const replacement = typeof e.new === "string" ? stripLineNumbers(e.new) : "";
+    const label = `edit #${i + 1}`;
+    if (old.trim()) {
+      // 1) exact
+      let count = text.split(old).length - 1;
+      if (count === 1 || (count > 1 && e.all)) {
+        text = text.split(old).join(replacement);
+        notes.push(`${label}: replaced ${count} occurrence${count === 1 ? "" : "s"} (exact)`);
+        return;
+      }
+      if (count > 1) {
+        throw new GithubError(
+          `${label}: the text to replace appears ${count} times — include one or two more surrounding lines so it is unique, or set "all": true to replace every occurrence.`,
+          422
+        );
+      }
+      // 2) whitespace-tolerant (runs of spaces/tabs/newlines match loosely)
+      const re = whitespaceTolerantRe(old);
+      const wsCount = countMatches(text, re);
+      if (wsCount === 1 || (wsCount > 1 && e.all)) {
+        // A function replacement keeps "$" sequences in `replacement` literal.
+        text = text.replace(re, () => replacement);
+        notes.push(`${label}: replaced ${wsCount} occurrence${wsCount === 1 ? "" : "s"} (whitespace-tolerant)`);
+        return;
+      }
+      if (wsCount > 1) {
+        throw new GithubError(
+          `${label}: the text to replace appears ${wsCount} times — include one or two more surrounding lines so it is unique, or set "all": true.`,
+          422
+        );
+      }
+      // 3) line-trimmed: every line compared without leading/trailing spaces
+      const oldLines = old.split("\n").map((l) => l.trim());
+      if (oldLines.length && oldLines.some((l) => l)) {
+        const lines = text.split("\n");
+        const hits: number[] = [];
+        for (let s = 0; s + oldLines.length <= lines.length; s++) {
+          let ok = true;
+          for (let k = 0; k < oldLines.length; k++) {
+            if (lines[s + k].trim() !== oldLines[k]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) hits.push(s);
+        }
+        if (hits.length === 1 || (hits.length > 1 && e.all)) {
+          const replLines = replacement.split("\n");
+          if (hits.length === 1) {
+            const s = hits[0];
+            const indent = (lines[s].match(/^\s*/) ?? [""])[0];
+            // Keep the block's original indentation on the first new line.
+            if (indent && replLines.length && !/^\s/.test(replLines[0])) replLines[0] = indent + replLines[0];
+            lines.splice(s, oldLines.length, ...replLines);
+            text = lines.join("\n");
+          } else {
+            // all: replace from the last hit backwards so indexes stay valid
+            for (const s of [...hits].reverse()) {
+              const indent = (lines[s].match(/^\s*/) ?? [""])[0];
+              const rl = replLines.slice();
+              if (indent && rl.length && !/^\s/.test(rl[0])) rl[0] = indent + rl[0];
+              lines.splice(s, oldLines.length, ...rl);
+            }
+            text = lines.join("\n");
+          }
+          notes.push(`${label}: replaced ${hits.length} occurrence${hits.length === 1 ? "" : "s"} (line-trimmed)`);
+          return;
+        }
+        if (hits.length > 1) {
+          throw new GithubError(
+            `${label}: the lines to replace appear ${hits.length} times — include more surrounding lines so the match is unique, or set "all": true.`,
+            422
+          );
+        }
+      }
+      throw new GithubError(
+        `${label}: the text to replace was NOT found in the file. Copy "old" EXACTLY from a fresh github_read_file range ` +
+          `(a few consecutive lines, WITHOUT the "N| " numbers, same indentation) and include enough surrounding lines to be unique. ` +
+          `Re-read the range you want to change, then call github_edit_file again.`,
+        422
+      );
+    }
+    // Insertion modes (no "old").
+    if (!replacement.trim()) {
+      throw new GithubError(`${label}: needs either "old" (text to replace) or "new" (text to insert).`, 400);
+    }
+    const lines = text.split("\n");
+    const anchor = typeof e.after === "string" && e.after.trim() ? e.after.trim() : typeof e.before === "string" && e.before.trim() ? e.before.trim() : "";
+    if (anchor) {
+      const idx = lines.findIndex((l) => l.includes(anchor));
+      if (idx < 0) {
+        throw new GithubError(`${label}: the ${e.after ? '"after"' : '"before"'} anchor "${anchor.slice(0, 80)}" was not found in the file.`, 422);
+      }
+      const at = e.after ? idx + 1 : idx;
+      lines.splice(at, 0, ...replacement.split("\n"));
+      text = lines.join("\n");
+      notes.push(`${label}: inserted ${replacement.split("\n").length} line(s) ${e.after ? "after" : "before"} the "${anchor.slice(0, 40)}" line`);
+      return;
+    }
+    // Append at the end of the file (keep the file newline-terminated).
+    const tail = text.endsWith("\n") ? replacement : `\n${replacement}`;
+    text = text + tail + (replacement.endsWith("\n") ? "" : "\n");
+    notes.push(`${label}: appended ${replacement.split("\n").length} line(s) at the end of the file`);
+  });
+  return { content: text, notes };
+}
+
+/** Validate a model-supplied edit list into clean FileEdits (also accepts a
+ *  single {"old","new"} pair spread on the file object). */
+export function coerceEdits(input: unknown, single?: { old?: unknown; new?: unknown }): FileEdit[] {
+  const out: FileEdit[] = [];
+  if (Array.isArray(input)) {
+    for (const it of input.slice(0, 20)) {
+      if (!it || typeof it !== "object") continue;
+      const e = it as Record<string, unknown>;
+      if (typeof e.old === "string" && e.old.length && typeof e.new !== "string") continue;
+      if (typeof e.old !== "string" && typeof e.new !== "string" && typeof e.after !== "string" && typeof e.before !== "string") continue;
+      out.push({
+        old: typeof e.old === "string" ? e.old : undefined,
+        new: typeof e.new === "string" ? e.new : "",
+        after: typeof e.after === "string" ? e.after : undefined,
+        before: typeof e.before === "string" ? e.before : undefined,
+        all: e.all === true,
+      });
+    }
+  }
+  if (!out.length && single && typeof single.old === "string" && single.old && typeof single.new === "string") {
+    out.push({ old: single.old, new: single.new });
+  }
+  return out;
 }
 
 /** Get the sha a branch points at. */
@@ -1061,8 +1544,8 @@ export function buildIssueTaskPrompt(input: {
     `${input.author ? `Opened by @${input.author}. ` : ""}${input.labels.length ? `Labels: ${input.labels.join(", ")}. ` : ""}${input.url}\n\n` +
     `--- Issue description ---\n${body}\n--- End of description ---\n\n` +
     `Work on the default branch "${input.defaultBranch}" as the base. Steps:\n` +
-    `1. Understand the request and locate the relevant code (github_list_files, github_read_file, github_search_code). Read enough of the surrounding code to match its style and conventions.\n` +
-    `2. COMMIT LIVE on branch "miraje/issue-${input.number}" (Claude-Code-style): push each file THE MOMENT its final content is ready — several github_commit_files calls on that same branch. The FIRST push must include a "pr_title" (short, starting with "Fix #${input.number}: " or "Add #${input.number}: ") and a "pr_body" that summarizes the change and ends with "Closes #${input.number}" — that opens the pull request immediately; every later push to the branch lands in it automatically, so the user watches the work grow on GitHub in real time. Never hold finished code back for one big final push, and never write a finished file only in chat.\n` +
+    `1. Locate the relevant code (the REPO MAP in your context lists the files; github_search_code finds a symbol) and read ONLY the ranges you will change (github_read_files / github_read_file with "start"/"end") — enough to match the style and conventions around the change.\n` +
+    `2. COMMIT LIVE on branch "miraje/issue-${input.number}" (Claude-Code-style): push each change THE MOMENT it is ready — several github_edit_file / github_commit_files calls on that same branch. EXISTING files → github_edit_file with small {"old","new"} edits (2-5 lines copied from your ranged read); NEW files → github_commit_files with the full content. NEVER rewrite a whole big file (the call gets cut off and nothing lands). The FIRST push must include a "pr_title" (short, starting with "Fix #${input.number}:") — the pull request opens automatically and every later push to the same branch lands in it.\n` +
     `3. Verify your work: github_verify_pr / github_list_prs, and if the repository runs checks, github_pr_checks — fix anything that fails and push again to the same branch.\n` +
     `4. Finish with a short report: what you changed, the pull request number and link, and anything a maintainer should review.\n\n` +
     `Rules: change only what the issue needs — no unrelated refactors or formatting sweeps. Never force-push, delete branches or merge. If the issue is ambiguous in a way that changes the scope significantly, implement the most reasonable interpretation and state the assumption in the PR body. Do not stop at a plan: the deliverable is the pull request.`
@@ -1195,7 +1678,7 @@ export interface WorkLogEntry {
 }
 
 const GH_READ_TOOLS = new Set([
-  "github_list_repos", "github_list_files", "github_read_file", "github_search_code",
+  "github_list_repos", "github_list_files", "github_read_file", "github_read_files", "github_search_code",
   "github_list_commits", "github_get_commit", "github_compare", "github_list_prs",
   "github_pr_diff", "github_pr_checks", "github_ci_logs", "github_verify_pr",
   "github_guide", "github_list_issues", "github_repo_info",
@@ -1203,7 +1686,7 @@ const GH_READ_TOOLS = new Set([
 
 function workLogKind(tool: string): string {
   if (GH_READ_TOOLS.has(tool)) return "read";
-  if (tool === "github_write_file" || tool === "github_commit_files" || tool === "github_delete_file") return "write";
+  if (tool === "github_write_file" || tool === "github_commit_files" || tool === "github_edit_file" || tool === "github_delete_file") return "write";
   if (tool === "github_create_branch") return "branch";
   if (tool === "github_create_pr" || tool === "github_pr_comment" || tool === "github_close_pr") return "pr";
   if (tool === "github_merge_pr") return "merge";
@@ -1292,43 +1775,174 @@ export async function githubWorkLogContext(sessionId: string): Promise<string> {
  * into a real branch + commits + pull request ("the task wrote code but never
  * pushed it"). A successful write clears its paths (they landed for real). */
 
-/** Park (or clear, on success) the file contents of a github write call. */
+/** One drafted change of a push call: the FULL new content of a file, or a
+ *  set of surgical edits to apply server-side (the heavy-repo workflow). */
+export interface PushSpec {
+  path: string;
+  content?: string;
+  edits?: FileEdit[];
+}
+
+/** Read the file specs out of a github_commit_files / github_write_file /
+ *  github_edit_file argument object — tolerant of every spelling models use
+ *  (files|changes, path|file|filename, content|text|code, edits|old+new). */
+export function extractPushSpecs(args: Record<string, unknown>): PushSpec[] {
+  const out: PushSpec[] = [];
+  const pick = (o: Record<string, unknown>, keys: string[]) =>
+    keys.map((k) => (typeof o[k] === "string" && (o[k] as string).length ? (o[k] as string) : "")).find(Boolean) ?? "";
+  const pushSpec = (o: Record<string, unknown>) => {
+    const path = pick(o, ["path", "file", "filename", "filepath"]);
+    if (!path) return;
+    const content = pick(o, ["content", "text", "code", "body", "new_content", "newContent"]);
+    const edits = coerceEdits(o.edits, { old: o.old, new: o.new });
+    if (content || edits.length) out.push({ path, ...(content ? { content } : {}), ...(edits.length ? { edits } : {}) });
+  };
+  const arr = args.files ?? args.changes;
+  if (Array.isArray(arr)) for (const it of arr.slice(0, 16)) if (it && typeof it === "object") pushSpec(it as Record<string, unknown>);
+  if (!out.length) pushSpec(args);
+  return out;
+}
+
+/** Parse every COMPLETE top-level object inside the JSON array that follows
+ *  `"key": [` in a (possibly cut-off) tool-call text. Stops at the first
+ *  unbalanced object — the cut always happens at the end. */
+function completeObjectsAfter(text: string, key: string): { objs: Record<string, unknown>[]; openCut: boolean } {
+  const at = text.search(new RegExp(`"${key}"\\s*:\\s*\\[`));
+  if (at < 0) return { objs: [], openCut: false };
+  let i = text.indexOf("[", at) + 1;
+  const out: Record<string, unknown>[] = [];
+  let openCut = false;
+  for (;;) {
+    while (i < text.length && /[\s,]/.test(text[i])) i++;
+    if (text[i] !== "{") break;
+    const start = i;
+    let depth = 0;
+    let inStr = false;
+    let closed = false;
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) {
+        if (c === "\\") i++;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') inStr = true;
+      else if (c === "{") depth++;
+      else if (c === "}") {
+        depth--;
+        if (depth === 0) {
+          closed = true;
+          i++;
+          break;
+        }
+      }
+    }
+    if (!closed) {
+      openCut = true; // the text ends inside this object — the cut
+      break;
+    }
+    try {
+      out.push(JSON.parse(text.slice(start, i)) as Record<string, unknown>);
+    } catch {
+      break;
+    }
+  }
+  return { objs: out, openCut };
+}
+
+/** A closed JSON string value for "key" in a cut-off text (unescaped). */
+function closedString(text: string, key: string): string {
+  const m = text.match(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
+  if (!m) return "";
+  try {
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return "";
+  }
+}
+
+/** A github push call CUT OFF mid-JSON by the output limit still carries
+ *  complete file/edit entries before the cut. Lift them so the loop can land
+ *  the finished part instead of asking for a full re-emit that gets cut at
+ *  the same place again (the heavy-repo "nothing at all" failure: the model
+ *  tried to write a big file, the call was truncated every time). */
+export function salvageCutOffPush(
+  text: string
+): { name: string; args: Record<string, unknown>; complete: PushSpec[]; dropped: string } | null {
+  const at = text.lastIndexOf("```tool");
+  const body = at >= 0 ? text.slice(at) : text;
+  const name = closedString(body, "name") || closedString(body, "tool");
+  if (!/^github_(commit_files|edit_file|write_file)$/.test(name)) return null;
+  const scalars: Record<string, unknown> = {};
+  for (const k of ["repo", "branch", "message", "commit_message", "pr_title", "pr_body", "path", "file", "filename"]) {
+    const v = closedString(body, k);
+    if (v) scalars[k] = v;
+  }
+  const complete: PushSpec[] = [];
+  let droppedHint = "";
+  if (name === "github_commit_files") {
+    const filesArr = completeObjectsAfter(body, "files");
+    const changesArr = completeObjectsAfter(body, "changes");
+    for (const o of [...filesArr.objs, ...changesArr.objs]) {
+      const spec = extractPushSpecs({ files: [o] })[0];
+      if (spec) complete.push(spec);
+    }
+    if (filesArr.openCut || changesArr.openCut) droppedHint = "a file entry was cut off";
+  } else {
+    const path = (scalars.path || scalars.file || scalars.filename) as string | undefined;
+    if (path) {
+      const editArr = completeObjectsAfter(body, "edits");
+      const edits = coerceEdits(editArr.objs);
+      const old = closedString(body, "old");
+      const nw = closedString(body, "new");
+      const content = closedString(body, "content") || closedString(body, "text") || closedString(body, "code");
+      if (edits.length) complete.push({ path, edits });
+      else if (old && nw) complete.push({ path, edits: [{ old, new: nw }] });
+      else if (content) complete.push({ path, content });
+      if (editArr.openCut) droppedHint = "an edit was cut off";
+      if (!complete.length && /"(?:edits|content|old)"\s*:/.test(body)) droppedHint = droppedHint || "the edit/content was cut off";
+    }
+  }
+  if (!complete.length) return null;
+  const args: Record<string, unknown> = { ...scalars };
+  if (name === "github_commit_files") {
+    args.files = complete.map((s) => ({ path: s.path, ...(s.content !== undefined ? { content: s.content } : { edits: s.edits }) }));
+  } else {
+    const s = complete[0];
+    args.path = s.path;
+    if (s.content !== undefined) args.content = s.content;
+    else args.edits = s.edits;
+  }
+  return { name, args, complete, dropped: droppedHint };
+}
+
+/** Park (or clear, on success) the drafted changes of a github write call. */
 export async function recordPendingGithubFiles(
   sessionId: string,
   args: Record<string, unknown>,
   ok: boolean
 ): Promise<void> {
   try {
-    const files: { path: string; content: string }[] = [];
-    const arr = args.files ?? args.changes;
-    if (Array.isArray(arr)) {
-      for (const it of arr.slice(0, 16)) {
-        if (!it || typeof it !== "object") continue;
-        const p = (it as Record<string, unknown>);
-        const path = [p.path, p.file, p.filename].map((v) => (typeof v === "string" ? v : "")).find(Boolean);
-        const content = [p.content, p.text, p.code, p.body].map((v) => (typeof v === "string" ? v : "")).find(Boolean);
-        if (path && content) files.push({ path, content });
-      }
-    }
-    const singlePath = [args.path, args.file, args.filename].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
-    const singleContent = [args.content, args.text, args.code].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
-    if (!files.length && singlePath && singleContent) files.push({ path: singlePath, content: singleContent });
-    if (!files.length) return;
-    const repo =
-      [args.repo, args.repository, args.full_name].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
+    const specs = extractPushSpecs(args);
+    if (!specs.length) return;
+    const repo = [args.repo, args.repository, args.full_name].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
     const message = [args.message, args.commit_message, args.msg].map((v) => (typeof v === "string" ? v : "")).find(Boolean) ?? "";
     if (ok) {
       // Landed on GitHub — no longer pending.
-      await db.githubPendingFile.deleteMany({ where: { sessionId, path: { in: files.map((f) => f.path) } } });
+      await db.githubPendingFile.deleteMany({ where: { sessionId, path: { in: specs.map((f) => f.path) } } });
       return;
     }
     if (!repo) return; // no repo to recover onto
-    for (const f of files.slice(0, 16)) {
-      if (f.content.length > 100_000) continue; // don't park giant blobs
+    for (const f of specs.slice(0, 16)) {
+      if ((f.content ?? "").length > 100_000) continue; // don't park giant blobs
+      const editsJson = f.edits?.length ? JSON.stringify(f.edits) : "";
       await db.githubPendingFile.upsert({
         where: { sessionId_path: { sessionId, path: f.path } },
-        create: { sessionId, repo: repo.slice(0, 140), path: f.path.slice(0, 240), content: f.content, message: message.slice(0, 240) },
-        update: { repo: repo.slice(0, 140), content: f.content, message: message.slice(0, 240) },
+        create: {
+          sessionId, repo: repo.slice(0, 140), path: f.path.slice(0, 240),
+          content: f.content ?? "", edits: editsJson, message: message.slice(0, 240), source: "tool",
+        },
+        update: { repo: repo.slice(0, 140), content: f.content ?? "", edits: editsJson, message: message.slice(0, 240), source: "tool" },
       });
     }
   } catch {
@@ -1336,14 +1950,112 @@ export async function recordPendingGithubFiles(
   }
 }
 
-/** The session's parked drafts (files whose push never landed), oldest first. */
-export async function pendingGithubFiles(sessionId: string): Promise<
-  { id: string; repo: string; path: string; content: string; message: string; createdAt: Date }[]
-> {
+export interface PendingDraft {
+  id: string;
+  repo: string;
+  path: string;
+  content: string;
+  edits: FileEdit[];
+  message: string;
+  source: string;
+  createdAt: Date;
+}
+
+function parseEdits(json: string): FileEdit[] {
   try {
-    return await db.githubPendingFile.findMany({ where: { sessionId }, orderBy: { createdAt: "asc" } });
+    const v = JSON.parse(json || "[]") as unknown;
+    return Array.isArray(v) ? coerceEdits(v) : [];
   } catch {
     return [];
+  }
+}
+
+/** The session's parked drafts (changes whose push never landed), oldest first. */
+export async function pendingGithubFiles(sessionId: string): Promise<PendingDraft[]> {
+  try {
+    const rows = await db.githubPendingFile.findMany({ where: { sessionId }, orderBy: { createdAt: "asc" } });
+    return rows.map((r) => ({
+      id: r.id, repo: r.repo, path: r.path, content: r.content, edits: parseEdits(r.edits),
+      message: r.message, source: r.source, createdAt: r.createdAt,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/* -------------------- drafts recovered from the chat ------------------- */
+/* The weakest failure mode: the AI wrote the fixed code IN THE CHAT ("here
+ * is the updated src/auth/login.ts: ``` … ```") and never called a write
+ * tool — so no activity row and no parked draft existed and the manual-PR
+ * button said "no GitHub work". The code is right there in the message;
+ * these helpers lift file-path-labelled code blocks out of the AI's own
+ * messages and park them as drafts, so the manual PR can still land them. */
+
+const CODE_EXT_RE = /\.(tsx?|jsx?|mjs|cjs|py|rb|go|rs|java|kt|swift|c|h|cpp|hpp|cs|php|sh|bash|zsh|ps1|sql|html|css|scss|json|ya?ml|toml|ini|cfg|xml|svg|vue|svelte|dockerfile|makefile|gradle|properties|env|md|txt|lock)$/i;
+
+/** File paths the AI labelled right before a fenced code block. */
+export function chatDraftedFiles(texts: string[]): { path: string; content: string }[] {
+  const out: { path: string; content: string }[] = [];
+  const seen = new Set<string>();
+  const fence = /```[a-zA-Z0-9+-]*[^\n]*\n([\s\S]*?)```/g;
+  for (const text of texts) {
+    let m: RegExpExecArray | null;
+    while ((m = fence.exec(text))) {
+      const code = m[1];
+      if (code.trim().length < 20) continue;
+      // Diffs, tool JSON and prose are not files.
+      if (/^\s*(diff --git|\+\+\+ |@@ -)/.test(code) || /^\s*\{\s*"(?:name|tool|args|arguments)"\s*:/.test(code)) continue;
+      const before = text.slice(Math.max(0, m.index - 260), m.index);
+      let path = "";
+      // A path comment on the first line of the block: "// src/x.ts", "# src/x.py".
+      const headM = code.match(/^\s*(?:\/\/|#|<!--)[ \t]*([\w./-]+\.[a-z0-9]{1,8})[ \t]*(?:--?>)?[^\n]*\n/i);
+      const head = headM?.[1] ?? "";
+      if (head && CODE_EXT_RE.test(head)) path = head;
+      const body = head ? code.slice(headM![0].length) : code;
+      if (!path) {
+        // The nearest path-like token before the fence (in backticks, quotes, bold, parens or bare).
+        const tokens = [...before.matchAll(/([\w@./-]*[\w-]+(?:\/[\w.-]+)*\.[a-zA-Z0-9]{1,8})\b/g)].map((t) => t[1]).filter((p) => CODE_EXT_RE.test(p));
+        if (tokens.length) path = tokens[tokens.length - 1];
+      }
+      if (!path) continue;
+      path = path.replace(/^\.?\//, "");
+      if (seen.has(path)) continue;
+      seen.add(path);
+      out.push({ path, content: body.replace(/\s+$/, "") + "\n" });
+    }
+  }
+  return out;
+}
+
+/** Lift code blocks out of the AI's latest messages of a session and park
+ *  them as drafts. Returns how many were parked. */
+export async function parkChatDraftedFiles(sessionId: string, repoHint = ""): Promise<number> {
+  try {
+    if (!repoHint) {
+      const last = await db.githubWorkLog.findFirst({ where: { sessionId, NOT: { repo: "" } }, orderBy: { createdAt: "desc" } });
+      repoHint = last?.repo ?? "";
+    }
+    if (!repoHint) return 0;
+    const repoRow = await db.githubRepo.findFirst({ where: { fullName: repoHint } });
+    if (!repoRow) return 0;
+    const msgs = await db.message.findMany({
+      where: { sessionId, role: "assistant" },
+      orderBy: { createdAt: "desc" },
+      take: 6,
+      select: { content: true },
+    });
+    const drafts = chatDraftedFiles(msgs.map((m) => m.content));
+    for (const d of drafts.slice(0, 16)) {
+      if (d.content.length > 100_000) continue;
+      await db.githubPendingFile.upsert({
+        where: { sessionId_path: { sessionId, path: d.path } },
+        create: { sessionId, repo: repoRow.fullName, path: d.path, content: d.content, message: `restore ${d.path} (drafted in chat)`, source: "chat" },
+        update: { repo: repoRow.fullName, content: d.content, message: `restore ${d.path} (drafted in chat)`, source: "chat" },
+      });
+    }
+    return drafts.length;
+  } catch {
+    return 0;
   }
 }
 
@@ -1360,6 +2072,9 @@ export interface ManualPrAnalysis {
    *  GitHub, but the session parks drafted file contents — create branch +
    *  commits + PR from THOSE. */
   mode?: "commits" | "pending";
+  /** the drafts were lifted from the AI's chat code blocks (nothing was
+   *  ever sent to a write tool). */
+  fromChat?: boolean;
   repo?: { id: string; fullName: string; defaultBranch: string; htmlUrl: string };
   branch?: string;
   files?: string[];
@@ -1394,7 +2109,9 @@ export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalys
   })) as ActivityLike[];
   if (!rows.length) {
     // No SUCCESSFUL GitHub action — but drafted files may still be parked
-    // (a failed push parks its contents). Those are recoverable too.
+    // (a failed push parks its contents), or sit in the AI's chat messages
+    // ("here is the fixed file: …" without any tool call). Both are
+    // recoverable — pendingAnalysis looks for them.
     const pending = await pendingAnalysis(sessionId);
     if (pending.available) return pending;
     return { available: false, reason: "No GitHub work in this conversation yet." };
@@ -1506,12 +2223,23 @@ export async function analyzeManualPr(sessionId: string): Promise<ManualPrAnalys
   );
 }
 
-/** Nothing landed on GitHub — but the session may still park DRAFTED file
- *  contents (failed pushes). Those can become a branch + PR too. */
+/** Nothing landed on GitHub — but the session may still park DRAFTED changes
+ *  (failed pushes, cut-off calls), or the code may sit in the AI's own chat
+ *  messages. Both become a branch + PR. */
 async function pendingAnalysis(sessionId: string): Promise<ManualPrAnalysis> {
-  const pending = await pendingGithubFiles(sessionId);
+  let pending = await pendingGithubFiles(sessionId);
   if (!pending.length) {
-    return { available: false, reason: "Nothing was committed or drafted — no work to turn into a pull request." };
+    // Last resort: lift path-labelled code blocks out of the AI's messages.
+    await parkChatDraftedFiles(sessionId);
+    pending = await pendingGithubFiles(sessionId);
+  }
+  const fromChat = pending.some((p) => p.source === "chat");
+  if (!pending.length) {
+    return {
+      available: false,
+      reason:
+        "Nothing was committed or drafted — the AI only planned or explained, so there is no code to push. Ask it to push the change with github_edit_file / github_commit_files.",
+    };
   }
   const repoName = pending[pending.length - 1].repo;
   const repo = await db.githubRepo.findFirst({ where: { fullName: repoName } });
@@ -1522,6 +2250,7 @@ async function pendingAnalysis(sessionId: string): Promise<ManualPrAnalysis> {
     available: true,
     mode: "pending",
     reason: "",
+    fromChat,
     repo: { id: repo.id, fullName: repo.fullName, defaultBranch: repo.defaultBranch, htmlUrl: repo.htmlUrl },
     files: pending.map((p) => p.path),
   };
@@ -1706,31 +2435,52 @@ async function createPendingPr(
   });
 
   const shas: string[] = [];
+  const failed: { path: string; error: string }[] = [];
+  const landed: typeof pending = [];
   for (const f of pending) {
-    const res = await writeFile({
-      fullName: repo.fullName,
-      token: account.token,
-      path: f.path,
-      content: f.content,
-      message: f.message || `restore drafted change: ${f.path}`,
-      branch,
-    });
-    shas.push(res.commitSha.slice(0, 7));
+    try {
+      let content = f.content;
+      if (!content && f.edits?.length) {
+        // A drafted EDIT (heavy-repo workflow): apply it to the file as it is
+        // on the default branch — the recovery branch was just cut from it.
+        const cur = await readFileFull(repo.fullName, account.token, f.path, repo.defaultBranch);
+        content = applyEdits(cur.content, f.edits).content;
+      }
+      if (!content) throw new GithubError("no content or edits", 400);
+      const res = await writeFile({
+        fullName: repo.fullName,
+        token: account.token,
+        path: f.path,
+        content,
+        message: f.message || `restore drafted change: ${f.path}`,
+        branch,
+      });
+      shas.push(res.commitSha.slice(0, 7));
+      landed.push(f);
+    } catch (err) {
+      failed.push({ path: f.path, error: err instanceof Error ? err.message.split("\n")[0].slice(0, 160) : String(err) });
+    }
+  }
+  if (!landed.length) {
+    throw new GithubError(
+      `None of the ${pending.length} drafted change(s) could be applied: ${failed.map((f) => `${f.path}: ${f.error}`).join("; ")}. Continue the task in chat instead.`,
+      400
+    );
   }
   await recordActivity({
     repoId: repo.id,
     kind: "commit",
-    title: `Restored ${pending.length} drafted file(s)`,
-    detail: `${pending.map((f) => f.path).join(", ")} on ${branch}`,
+    title: `Restored ${landed.length} drafted change(s)`,
+    detail: `${landed.map((f) => f.path).join(", ")} on ${branch}`,
     refUrl: `${repo.htmlUrl}/tree/${branch}`,
-    payload: { branch, files: pending.map((f) => f.path), shas, manual: true },
+    payload: { branch, files: landed.map((f) => f.path), shas, manual: true },
   });
   await db.githubWorkLog.create({
     data: {
       sessionId,
       repo: repo.fullName,
       kind: "write",
-      detail: `manual recovery · committed ${pending.map((f) => f.path).join(", ")} on ${branch}`,
+      detail: `manual recovery · committed ${landed.map((f) => f.path).join(", ")} on ${branch}`,
       branch,
       ok: true,
     },
@@ -1739,11 +2489,13 @@ async function createPendingPr(
   const reads = (await githubWorkLog(sessionId, 60).catch(() => []))
     .filter((w) => w.kind === "read" && w.path)
     .map((w) => w.path);
-  const title = `WIP: recover ${pending.length} drafted file(s) (manual — task incomplete)`.slice(0, 90);
+  const fromChat = landed.some((p) => p.source === "chat");
+  const title = `WIP: recover ${landed.length} drafted change(s) (manual — task incomplete)`.slice(0, 90);
   const body = (
-    `This pull request was created **manually from the Miraje workspace**: the automated task wrote the files below but its pushes never reached GitHub, so the user asked for a pull request with the drafted work.\n\n` +
+    `This pull request was created **manually from the Miraje workspace**: the automated task ${fromChat ? "wrote the code in the chat but never pushed it" : "wrote the files below but its pushes never reached GitHub"}, so the user asked for a pull request with the drafted work.\n\n` +
     `**This PR is incomplete.**\n\n` +
-    `## Files restored from the task's drafts\n${pending.map((f) => `- ${f.path}`).join("\n")}\n` +
+    `## Changes restored from the task's drafts\n${landed.map((f) => `- ${f.path}${f.edits?.length ? " (edits applied)" : ""}`).join("\n")}\n` +
+    (failed.length ? `\nDrafts that could NOT be applied (the AI must redo them):\n${failed.map((f) => `- ${f.path}: ${f.error}`).join("\n")}\n` : "") +
     `${reads.length ? `\nFiles the task had already read: ${[...new Set(reads)].join(", ")}\n` : ""}`
   ).slice(0, 6000);
 
@@ -1785,15 +2537,19 @@ async function createPendingPr(
     },
   }).catch(() => {});
 
-  // The drafts are real commits now — clear the pending copies.
-  await db.githubPendingFile.deleteMany({ where: { sessionId } }).catch(() => {});
+  // The landed drafts are real commits now — clear the pending copies that
+  // made it (a failed edit draft stays parked for a retry).
+  await db.githubPendingFile.deleteMany({ where: { sessionId, path: { in: landed.map((f) => f.path) } } }).catch(() => {});
 
   const logMessage = (
     `[GITHUB LOG] A pull request was created MANUALLY by the user because the previous task did not finish. ` +
-    `Its pushes had NEVER reached GitHub, so Miraje committed the DRAFTED files itself.\n` +
+    (fromChat
+      ? `The AI had written the code IN THE CHAT but never pushed it, so Miraje committed those drafted blocks itself.\n`
+      : `Its pushes had NEVER reached GitHub, so Miraje committed the DRAFTED files itself.\n`) +
     `Repository: ${repo.fullName} — PR #${pr.number}: ${pr.html_url}\n` +
     `Branch: ${branch} → ${repo.defaultBranch}\n\n` +
-    `What was recovered:\n${pending.map((f) => `- ${f.path} (drafted in chat, committed as ${shas[pending.indexOf(f)] ?? "?"})`).join("\n")}\n` +
+    `What was recovered:\n${landed.map((f, i) => `- ${f.path} (${f.edits?.length ? "edits applied" : "drafted"}, committed as ${shas[i] ?? "?"})`).join("\n")}\n` +
+    (failed.length ? `Drafts that could NOT be applied (redo them with github_edit_file):\n${failed.map((f) => `- ${f.path}: ${f.error}`).join("\n")}\n` : "") +
     `${reads.length ? `Files already read earlier: ${[...new Set(reads)].join(", ")}\n` : ""}\n` +
     `The task is NOT complete — do not treat it as done. When continuing this work: verify the PR's current state first (github_verify_pr), then complete the remaining steps by committing to the same branch "${branch}" (the pull request updates automatically). Do not re-read the files listed above and do not create a new branch.`
   ).slice(0, 8000);

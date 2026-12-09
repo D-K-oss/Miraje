@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { getGithubAccount, listIssues, reapStaleIssueTasks, serializeIssueTask, GithubError } from "@/lib/miraje/github";
+import {
+  getGithubAccount,
+  listIssues,
+  maybeAutoSync,
+  reapStaleIssueTasks,
+  serializeIssueTask,
+  GithubError,
+} from "@/lib/miraje/github";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -12,7 +19,11 @@ export const maxDuration = 60;
  * opened. `?tasksOnly=1` skips the GitHub call (light polling while a task runs).
  */
 export async function GET(req: NextRequest) {
-  const repoId = new URL(req.url).searchParams.get("repoId") ?? "";
+  maybeAutoSync();
+  const q = new URL(req.url).searchParams;
+  const state = q.get("state");
+  const issueState = state === "closed" || state === "all" ? state : "open";
+  const repoId = q.get("repoId") ?? "";
   if (!repoId) return NextResponse.json({ error: "repoId is required" }, { status: 400 });
   const account = await getGithubAccount();
   if (!account) return NextResponse.json({ error: "No GitHub account connected" }, { status: 400 });
@@ -29,12 +40,12 @@ export async function GET(req: NextRequest) {
   const latest = new Map<number, (typeof taskRows)[number]>();
   for (const t of taskRows) if (!latest.has(t.number)) latest.set(t.number, t);
 
-  if (new URL(req.url).searchParams.get("tasksOnly") === "1") {
+  if (q.get("tasksOnly") === "1") {
     return NextResponse.json({ issues: null, tasks: [...latest.values()].map(serializeIssueTask) });
   }
 
   try {
-    const issues = await listIssues(repo.fullName, account.token, "open");
+    const issues = await listIssues(repo.fullName, account.token, issueState);
     return NextResponse.json({
       issues: issues.map((i) => ({
         number: i.number,
@@ -43,6 +54,7 @@ export async function GET(req: NextRequest) {
         author: i.user?.login ?? "",
         comments: i.comments ?? 0,
         labels: (i.labels ?? []).map((l) => l.name),
+        state: i.state,
       })),
       tasks: [...latest.values()].map(serializeIssueTask),
     });

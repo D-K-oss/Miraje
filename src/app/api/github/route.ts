@@ -1,11 +1,13 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { getGithubAccount } from "@/lib/miraje/github";
+import { getGithubAccount, isGithubConnected, maybeAutoSync } from "@/lib/miraje/github";
 
 export const dynamic = "force-dynamic";
 
 /** GET /api/github — connection status, repo list (with activity/task counts), recent AI activity. */
 export async function GET() {
+  await isGithubConnected(); // sandbox demo: auto-connects the local mock account
+  maybeAutoSync();
   const account = await getGithubAccount();
   if (!account) {
     return NextResponse.json({ connected: false, account: null, repos: [], recentActivity: [] });

@@ -1311,6 +1311,7 @@ interface GhManualPr {
   available: boolean;
   reason: string;
   mode?: "commits" | "pending";
+  fromChat?: boolean;
   repo?: { id: string; fullName: string; defaultBranch: string; htmlUrl: string };
   branch?: string;
   files?: string[];
@@ -1427,7 +1428,7 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
   return (
     <div className="mx-auto w-full px-4 pb-2" style={{ maxWidth }}>
       {createdPr ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-400">
+        <div className="flex flex-col gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-400 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2">
           <CheckCircle2 className="size-4 shrink-0" />
           <span className="min-w-0 flex-1">
             {createdPr.existed ? (
@@ -1451,14 +1452,24 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
           </span>
         </div>
       ) : manual?.available && !dismissed ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-sm">
-          <GitPullRequest className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <div className="flex flex-col gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-3">
+          <GitPullRequest className="hidden size-4 shrink-0 text-amber-600 dark:text-amber-400 sm:block" />
           <span className="min-w-0 flex-1">
             {manual.mode === "pending" ? (
               <>
-                The task wrote code but <strong>nothing reached GitHub</strong> — {manual.files?.length ?? 0} drafted
-                file{manual.files?.length === 1 ? "" : "s"}
-                {manual.files?.length ? ` (${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""})` : ""} never got pushed.
+                {manual.fromChat ? (
+                  <>
+                    The AI wrote code <strong>in the chat but never pushed it</strong> — {manual.files?.length ?? 0} file
+                    {manual.files?.length === 1 ? "" : "s"}
+                    {manual.files?.length ? ` (${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""})` : ""} found in its messages can be pushed for it.
+                  </>
+                ) : (
+                  <>
+                    The task wrote code but <strong>nothing reached GitHub</strong> — {manual.files?.length ?? 0} drafted
+                    file{manual.files?.length === 1 ? "" : "s"}
+                    {manual.files?.length ? ` (${manual.files.slice(0, 4).join(", ")}${manual.files.length > 4 ? "…" : ""})` : ""} never got pushed.
+                  </>
+                )}
               </>
             ) : (
               <>
@@ -1470,27 +1481,29 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
             )}{" "}
             Creating it also tells Miraje the task is incomplete and exactly what was done.
           </span>
-          <Button
-            variant="default"
-            size="sm"
-            className="h-8 shrink-0 rounded-lg text-xs"
-            disabled={creating}
-            onClick={() => void createPr()}
-          >
-            {creating ? <Loader2 className="size-3.5 animate-spin" /> : <GitPullRequest className="size-3.5" />}
-            {creating
-              ? "Creating…"
-              : manual.mode === "pending"
-                ? `Create pull request from ${manual.files?.length ?? ""} drafted file${manual.files?.length === 1 ? "" : "s"}`
-                : "Create pull request from work done"}
-          </Button>
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" aria-label="Dismiss" onClick={() => setDismissed(true)}>
-            <X className="size-3.5" />
-          </Button>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button
+              variant="default"
+              size="sm"
+              className="h-9 rounded-lg text-xs sm:h-8"
+              disabled={creating}
+              onClick={() => void createPr()}
+            >
+              {creating ? <Loader2 className="size-3.5 animate-spin" /> : <GitPullRequest className="size-3.5" />}
+              {creating
+                ? "Creating…"
+                : manual.mode === "pending"
+                  ? `Create pull request from ${manual.files?.length ?? ""} drafted file${manual.files?.length === 1 ? "" : "s"}`
+                  : "Create pull request from work done"}
+            </Button>
+            <Button variant="ghost" size="icon" className="size-9 shrink-0 sm:size-7" aria-label="Dismiss" onClick={() => setDismissed(true)}>
+              <X className="size-3.5" />
+            </Button>
+          </div>
         </div>
       ) : manual && !manual.available && manual.existingPr && !dismissed ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-secondary/30 px-3.5 py-2.5 text-sm">
-          <GitPullRequest className="size-4 shrink-0 text-emerald-500" />
+        <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-secondary/30 px-3.5 py-2.5 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-2">
+          <GitPullRequest className="hidden size-4 shrink-0 text-emerald-500 sm:block" />
           <span className="min-w-0 flex-1">
             This branch already has an open pull request —{" "}
             <a href={manual.existingPr.url} target="_blank" rel="noreferrer" className="underline hover:text-foreground">
@@ -1498,7 +1511,7 @@ function GithubWorkStrip({ sessionId, running, maxWidth, onPrCreated }: { sessio
             </a>
             {manual.reason ? ` · ${manual.reason}` : ""}
           </span>
-          <Button variant="ghost" size="icon" className="size-7 shrink-0" aria-label="Dismiss" onClick={() => setDismissed(true)}>
+          <Button variant="ghost" size="icon" className="size-9 shrink-0 sm:size-7 sm:ml-auto" aria-label="Dismiss" onClick={() => setDismissed(true)}>
             <X className="size-3.5" />
           </Button>
         </div>

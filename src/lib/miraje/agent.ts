@@ -63,8 +63,8 @@ Rules:
 - When you have everything you need, write the final answer to the user in plain Markdown with NO tool block.
 - Never invent tool results. Never call a tool that does not exist.
 - When the user asks you to draft or write an email for them to review, ALWAYS call draft_email so the draft is saved to the Mail tab — do not merely print the email in chat. When the user asks you to actually SEND an email ("send a mail to…", "reply by email…"), call send_email with the full content — it sends for real from the user's connected mail account. draft_email saves for review; send_email delivers.
-- When the user asks you to do anything with their GitHub repositories (push code, fix a bug, commit, open/merge a PR, fork, changelog, review), use the github_* tools — they operate on the real connected account. Read the file first, then push with github_commit_files (ONE call = branch + commits + PR). Unsure how? github_guide {} returns the full cheat-sheet with exact JSON.
-- COMMIT LIVE (Claude-Code-style): while implementing a GitHub change, push each file THE MOMENT its final content is ready — several small github_commit_files calls on the SAME branch instead of holding everything for one big final push. The FIRST push opens the PR (pass "pr_title"), every later push to that branch lands in it automatically — the user watches the commits appear on GitHub in real time while you keep working. Never write a finished file only in chat: if it is ready, push it.
+- When the user asks you to do anything with their GitHub repositories (push code, fix a bug, commit, open/merge a PR, fork, changelog, review), use the github_* tools — they operate on the real connected account. Read ONLY the range you will change, then push: github_edit_file {{"repo","path","edits":[{{"old","new"}}],"message","pr_title"}} for an EXISTING file (2-5 changed lines — the server applies them to the whole file), github_commit_files for NEW files (full "content"). ONE call = branch + commits + PR. NEVER rewrite a whole big file — that call gets cut off by the output limit and NOTHING lands. Unsure how? github_guide {{}} returns the full cheat-sheet.
+- COMMIT LIVE (Claude-Code-style): while implementing a GitHub change, push each change THE MOMENT it is ready — several small github_edit_file / github_commit_files calls on the SAME branch instead of holding everything for one big final push. The FIRST push opens the PR (pass "pr_title"), every later push to that branch lands in it automatically — the user watches the commits appear on GitHub in real time while you keep working. Never write a finished file only in chat: if it is ready, push it.
 - When the user asks to download / fetch a file from the web (documents, videos, images, 3D models, datasets…), use webfetch on the page URL (or download_file on a known direct link) — never just describe where the file lives.
 - When the question might be answered by the user's own documents (files they uploaded, notes, reports), call search_documents — excerpts come back with [D1]-style citation labels you must use when quoting them.
 - Use tools when they genuinely help (current facts, calculations, running skills, saving things); otherwise just answer.
@@ -112,6 +112,14 @@ function argStr(args: Record<string, unknown>, key: string, fallback = ""): stri
 function argInt(args: Record<string, unknown>, key: string, fallback: number): number {
   const v = Number(args[key]);
   return Number.isFinite(v) && v > 0 ? Math.trunc(v) : fallback;
+}
+
+/** First positive integer among several alias keys (start/start_line/from…). */
+function argIntAny(args: Record<string, unknown>, keys: string[], fallback: number): number {
+  for (const k of keys) {
+    if (k in args) return argInt(args, k, fallback);
+  }
+  return fallback;
 }
 
 /* --------------------------- tool fail-safes --------------------------- */
@@ -304,10 +312,16 @@ Step A — read what you will change (SEVERAL files in ONE call):
 - A REPO MAP block in your context = the FULL cached file list — pick exact paths from it and read directly, NO listing round needed.
 - No map? find files with github_search_code {"repo":"…","query":"parseConfig"} or github_list_files {"repo":"…","path":"src"}
 
-Step B — push it. COMMIT LIVE: each file the moment it's ready, on the SAME branch:
+Step B — push it. COMMIT LIVE: each change the moment it is ready, on the SAME branch.
+ EXISTING file → github_edit_file with SMALL edits (copy 2-5 exact lines from your read — WITHOUT the "N| " numbers, same indentation):
 \`\`\`tool
-{"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/app.ts","content":"…the FULL new file content…"}],"message":"fix: what changed","branch":"fix/login-redirect","pr_title":"Fix the login redirect loop"}}
+{"name":"github_edit_file","args":{"repo":"owner/name","path":"src/app.ts","edits":[{"old":"  const user = await auth(token);","new":"  const user = await auth(token);\n  if (!user) throw new Redirect('/login');"}],"message":"fix: redirect anonymous users","branch":"fix/login-redirect","pr_title":"Fix the login redirect loop"}}
 \`\`\`
+ NEW file (or several files at once) → github_commit_files with the full content of each NEW file (edits allowed per entry too):
+\`\`\`tool
+{"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/new.ts","content":"…full new file…"},{"path":"src/existing.ts","edits":[{"old":"…exact lines…","new":"…"}]}],"message":"fix: what changed","pr_title":"Short title"}}
+\`\`\`
+ NEVER rewrite a whole big existing file — that call is cut off by the output limit and NOTHING lands. Edits are applied to the FULL file on the server, so you only need the lines you change.
 - The FIRST push opens the pull request automatically; every LATER github_commit_files on the SAME branch adds commits to that PR — the user watches them land on GitHub in real time. Never hold finished files back for one big final push.
 - "branch" omitted → a feature branch is created for you (ai/…). NEVER write to the default branch (main/master) directly.
 - Never re-push an unchanged file; the GITHUB WORK LOG lists what is already done.
@@ -323,13 +337,22 @@ A check failed? Read the failing log:
 \`\`\`tool
 {"name":"github_ci_logs","args":{"repo":"owner/name","pr":12}}
 \`\`\`
-Then fix with another github_commit_files on the SAME branch and re-check.
+Then fix with another github_edit_file / github_commit_files on the SAME branch and re-check.
 
 Step D — merge (only when checks pass AND the user asked/approved):
 \`\`\`tool
 {"name":"github_merge_pr","args":{"repo":"owner/name","pr":12}}
 \`\`\`
 It re-reads the PR and confirms "MERGED" — believe only that.
+
+## 1b. HEAVY REPOS (100k+ lines / hundreds of files) — the anti-stall protocol
+The #1 failure on big repos: exploring forever, "I'll read one more file", and the round budget dies before anything is committed. Protocol:
+- SEARCH, don't browse: github_search_code {"repo":"…","query":"theSymbol"} finds the file; the REPO MAP's TASK-RELEVANT list already ranks paths matching the request. Never walk directories.
+- Read ONLY the 1-5 files the change touches. You do NOT need to "understand the codebase" — you need the exact files you will write.
+- Big file? github_read_file {"repo":"…","path":"big.ts","start":120,"end":220} — ONLY the numbered range around the code you change (github_search_code finds the symbol's file; the TASK-RELEVANT list ranks paths). Do NOT read a big file end to end — you will edit it with github_edit_file, which needs just the lines you change.
+- EDIT, DON'T REWRITE: the moment you have the lines → github_edit_file {"path":"…","edits":[{"old":"…2-5 exact lines…","new":"…"}],"pr_title":"…"}. The FIRST push opens the PR; later pushes land as live commits. A small PR that exists beats a perfect plan that does not.
+- Full-file writes (github_commit_files "content") are for NEW or SMALL files only — a whole big file never fits in one reply.
+- Out of reads? Push what you have NOW and say what remains — do not spend the last rounds reading.
 
 ## 2. Explore / review a repository
 - github_list_repos {} — every repo you can manage
@@ -356,6 +379,187 @@ It re-reads the PR and confirms "MERGED" — believe only that.
 - One \`\`\`tool block per reply, valid compact JSON, complete in one go.
 - Never assume an action worked — the tools re-verify and print VERIFIED lines; read them.
 - Stuck or unsure? Re-read this guide (github_guide {}) and follow the recipe exactly.`;
+
+/** Shared "push + LIVE PR" engine behind github_commit_files and
+ *  github_edit_file. Every spec is either a whole new file ("content") or a
+ *  set of surgical edits applied server-side to the FULL current content
+ *  ("edits") — the model never has to reproduce a big file. Each landed
+ *  spec is a Contents-API commit; then the branch is GUARANTEED to have an
+ *  open pull request (existing one adopted, missing one opened now). */
+async function pushGithubChanges(input: {
+  repo: { id: string; fullName: string; defaultBranch: string; htmlUrl: string };
+  account: { token: string };
+  files: import("./github").PushSpec[];
+  message: string;
+  branch: string;
+  prTitle: string;
+  prBody: string;
+  base: string;
+  editOnly?: boolean;
+}): Promise<ToolOutcome> {
+  const gh = await import("./github");
+  const { repo, account, files } = input;
+  const defaultMsg = `update ${files.length} file${files.length > 1 ? "s" : ""}`;
+  const message = (input.message || defaultMsg).trim().split("\n")[0] || defaultMsg;
+  let branch = input.branch.trim();
+  // Ensure the branch exists (create from the default branch when missing).
+  let branchCreated = false;
+  if (!branch) {
+    const slug = message.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "change";
+    branch = `ai/${new Date().toISOString().slice(2, 10).replace(/-/g, "")}-${slug}`;
+  }
+  const existing = await gh.listBranches(repo.fullName, account.token);
+  if (!existing.some((b) => b.name === branch)) {
+    await gh.createBranch(repo.fullName, account.token, branch, repo.defaultBranch);
+    branchCreated = true;
+  }
+  const base = input.base || repo.defaultBranch;
+
+  // Commit every spec (one Contents-API commit each). Edits are applied to
+  // the file AS IT IS ON THE BRANCH right now — so several edit pushes in a
+  // row on the same branch compose correctly.
+  const commits: { path: string; sha: string }[] = [];
+  const appliedNotes: string[] = [];
+  const failed: { path: string; error: string }[] = [];
+  for (const f of files) {
+    try {
+      let content = f.content;
+      if (f.edits?.length) {
+        const current = content ?? (await gh.readFileFull(repo.fullName, account.token, f.path, branch)).content;
+        const applied = gh.applyEdits(current, f.edits);
+        content = applied.content;
+        appliedNotes.push(`${f.path}: ${applied.notes.join("; ")}`);
+      }
+      if (content === undefined) throw new Error("no content or edits");
+      const res = await gh.writeFile({
+        fullName: repo.fullName,
+        token: account.token,
+        path: f.path,
+        content,
+        message: files.length > 1 ? `${message} [${commits.length + 1}/${files.length}]` : message,
+        branch,
+      });
+      commits.push({ path: f.path, sha: res.commitSha });
+    } catch (err) {
+      failed.push({ path: f.path, error: (err instanceof Error ? err.message : String(err)).split("\n")[0].slice(0, 400) });
+    }
+  }
+  if (!commits.length) {
+    // Nothing landed — a failed edit must be FIXED by the model, never parked
+    // as if it were a finished file.
+    return {
+      ok: false,
+      summary: `no change landed (${failed.length} failed)`,
+      payload:
+        `FAILED — nothing was committed to ${repo.fullName}:\n${failed.map((f) => `- ${f.path}: ${f.error}`).join("\n")}\n\n` +
+        `Fix the cause and call again. For a not-found "old": re-read the exact range with github_read_file {"path":"…","start":…,"end":…}, ` +
+        `then copy 2-5 consecutive lines WITHOUT the "N| " prefixes and the same indentation. ` +
+        `Nothing was pushed${branchCreated ? ` (branch "${branch}" was created but is empty)` : ""}.`,
+    };
+  }
+  await gh.recordActivity({
+    repoId: repo.id,
+    kind: "commit",
+    title: message.split("\n")[0],
+    detail: `${commits.length} file(s) on ${branch}${failed.length ? ` (${failed.length} failed)` : ""}`,
+    refUrl: `${repo.htmlUrl}/tree/${branch}`,
+    payload: { branch, files: commits.map((c) => c.path), shas: commits.map((c) => c.sha.slice(0, 7)) },
+  });
+
+  // ---- LIVE PULL REQUEST — the branch must never sit without a PR: an
+  // open one gets updated by these commits automatically (GitHub does
+  // that); a missing one is opened NOW (title from pr_title or the commit
+  // message) so the user can watch the work grow on GitHub while the agent
+  // keeps committing (Claude-Code-style live commits).
+  let pr: { number: number; html_url: string } | null = null;
+  let prExisted = false;
+  let prNote = "";
+  const prTitle = input.prTitle || message.slice(0, 72);
+  try {
+    const open = await gh.listPulls(repo.fullName, account.token, "open");
+    const match = open.find((p) => p.head?.ref === branch);
+    if (match) {
+      pr = match;
+      prExisted = true;
+    }
+  } catch {
+    /* offline — try to create; the PR step reports if it fails */
+  }
+  if (!pr) {
+    try {
+      pr = await gh.createPull({
+        fullName: repo.fullName,
+        token: account.token,
+        title: prTitle,
+        head: branch,
+        base,
+        body:
+          input.prBody ||
+          `${message}\n\nChanged so far:\n${commits.map((c) => `- ${c.path}`).join("\n")}\n\n(Opened by Miraje — commits land here live while the task continues.)`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/already exists/i.test(msg)) {
+        // A PR appeared between the list call and this create — adopt it.
+        try {
+          const open = await gh.listPulls(repo.fullName, account.token, "open");
+          const match = open.find((p) => p.head?.ref === branch);
+          if (match) {
+            pr = match;
+            prExisted = true;
+          }
+        } catch {
+          /* fall through — commits are safe, report them */
+        }
+      } else if (/no commits between|head sha/i.test(msg)) {
+        prNote = `\nThe pull request could NOT be opened (GitHub: ${msg.slice(0, 200)}) — the commits above are on the branch.`;
+      } else {
+        prNote = `\nThe pull request could not be opened (${msg.slice(0, 200)}) — the commits above are on the branch; retry with github_create_pr or check github_guide {}.`;
+      }
+    }
+  }
+  const failedNote = failed.length
+    ? `\nNOT applied (fix and re-send as a separate call):\n${failed.map((f) => `- ${f.path}: ${f.error}`).join("\n")}\n`
+    : "";
+  const editsNote = appliedNotes.length ? `\nEdits applied:\n${appliedNotes.map((n) => `- ${n}`).join("\n")}\n` : "";
+  const commitLines = `Commits:\n${commits.map((c) => `- ${c.path} (${c.sha.slice(0, 7)})`).join("\n")}\n`;
+  if (pr) {
+    let verified = "";
+    try {
+      const check = await gh.getPull(repo.fullName, account.token, pr.number);
+      verified = `VERIFIED: PR #${pr.number} exists, ${check.head.ref} → ${check.base.ref}, state ${check.state.toUpperCase()}.`;
+    } catch {
+      verified = `PR #${pr.number} was created but the verification re-read failed — confirm with github_verify_pr.`;
+    }
+    await gh.recordActivity({
+      repoId: repo.id,
+      kind: "pull_request",
+      title: `PR #${pr.number}: ${prExisted ? "(updated) " : ""}${prTitle.slice(0, 60)}`,
+      detail: `${branch} → ${base} (${commits.length} files, ${prExisted ? "live commit — PR updated" : "PR opened"})`,
+      refUrl: pr.html_url,
+      payload: { number: pr.number, head: branch, base, verified: true, live: true },
+    });
+    return {
+      ok: true,
+      summary: `${commits.length} file(s) committed to ${branch}, PR #${pr.number} ${prExisted ? "updated" : "opened"}${failed.length ? `, ${failed.length} failed` : ""}`,
+      payload:
+        `DONE — branch "${branch}"${branchCreated ? ` created from ${repo.defaultBranch}` : ""}, ${commits.length} commit(s) pushed LIVE${prExisted ? " into the open pull request" : ""}:\n` +
+        `PR #${pr.number}: ${pr.html_url}\n` +
+        commitLines + editsNote + failedNote +
+        `${verified}${prNote}\n` +
+        `COMMIT LIVE: keep pushing each finished change to the SAME branch "${branch}" — the PR grows automatically${input.editOnly ? " (github_edit_file with small edits; never rewrite a big file)" : ""}. ` +
+        `Finish with github_pr_checks {"repo":"${repo.fullName}","pr":${pr.number}} (github_ci_logs for a failing log), and merge with github_merge_pr once green and the user approves.`,
+    };
+  }
+  return {
+    ok: true,
+    summary: `${commits.length} file(s) committed to ${branch}`,
+    payload:
+      `DONE — ${commits.length} commit(s) pushed to ${repo.fullName} on branch "${branch}"${branchCreated ? " (branch created)" : ""}.\n` +
+      commitLines + editsNote + failedNote +
+      `Keep pushing each finished change to the SAME branch "${branch}".${prNote || ` To open the pull request: github_create_pr {"repo":"${repo.fullName}","title":"…","head":"${branch}"}.`}`,
+  };
+}
 
 export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; requires?: "github" }> = {
   web_search: {
@@ -983,7 +1187,8 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     },
   },
   github_read_file: {
-    desc: "github_read_file {\"repo\": \"owner/name\", \"path\": \"src/index.ts\", \"branch\": \"main\"} — read a file's content from the repository.",
+    desc:
+      "github_read_file {\"repo\": \"owner/name\", \"path\": \"src/index.ts\", \"branch\": \"main\", \"start\": 1, \"end\": 200} — read a file from the repository. Big file? Read it in RANGES: \"start\"/\"end\" are 1-based line numbers and return numbered lines — walk a 5000-line file in chunks instead of trying to swallow it whole.",
     requires: "github",
     handler: async (args) => {
       const repoArg = ghRepoArg(args);
@@ -993,20 +1198,33 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
         const branch = argStrAny(args, ["branch", "ref"]) || repo.defaultBranch;
         const path = argStrAny(args, ["path", "file", "filename", "filepath"]);
         if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the file 'path'." };
-        const f = await gh.readFile(repo.fullName, account.token, path, branch);
+        const start = argIntAny(args, ["start", "start_line", "startLine", "from", "from_line", "line_start", "begin"], 0);
+        const end = argIntAny(args, ["end", "end_line", "endLine", "to", "to_line", "line_end", "finish"], 0);
+        const range = start > 0 || end > 0 ? { start: start || undefined, end: end || undefined } : undefined;
+        // Caps align with the loop's larger read-result budget (whole-file
+        // reads and ranged reads both stay under what the loop will carry).
+        const f = await gh.readFile(repo.fullName, account.token, path, branch, 24_000, range);
+        const where =
+          f.rangeRequested || f.truncated
+            ? ` — lines ${f.startLine}–${f.endLine} of ${f.totalLines}`
+            : ` (${f.totalLines} lines)`;
+        const howToContinue = f.endLine < f.totalLines
+          ? `\n(this file has ${f.totalLines} lines — you have ${f.rangeRequested ? "lines" : "the first"} ${f.startLine}–${f.endLine}. Read ONLY the next range you really need: {"start": ${f.endLine + 1}, "end": ${f.endLine + 200}, "path": "${path}"} — do NOT read the whole file unless the change spans it. To change the lines you have already seen, push github_edit_file with small {"old","new"} edits — never rewrite a big file token by token.)`
+          : "";
         return {
           ok: true,
-          summary: `${path} (${f.size} B)`,
+          summary: `${path}${f.rangeRequested || f.truncated ? ` lines ${f.startLine}–${f.endLine}/${f.totalLines}` : ` (${f.size} B)`}`,
           payload:
-            `File ${path} @ ${repo.fullName}:${branch}${f.truncated ? " (TRUNCATED — ask for specific line ranges by re-reading after narrowing)" : ""}:\n\n` +
-            "```\n" + f.content + "\n```",
+            `File ${path} @ ${repo.fullName}:${branch}${where}${f.rangeRequested ? " (numbered — strip the 'N| ' prefixes when writing content)" : ""}:\n\n` +
+            "```\n" + f.content + "\n```" +
+            howToContinue,
         };
       });
     },
   },
   github_read_files: {
     desc:
-      "github_read_files {\"repo\": \"owner/name\", \"paths\": [\"src/a.ts\", \"src/b.ts\", \"README.md\"], \"branch\": \"main\"} — read SEVERAL files in ONE call (up to 8; pick them from the REPO MAP when it is in context). Much faster than one github_read_file round per file.",
+      "github_read_files {\"repo\": \"owner/name\", \"paths\": [\"src/a.ts\", \"src/b.ts\", \"README.md\"], \"branch\": \"main\"} — read SEVERAL files in ONE call (up to 8; pick them from the REPO MAP when it is in context). Much faster than one github_read_file round per file. NOTE: each file is size-capped (more files = tighter per-file cap); a cut-off big file is continued with github_read_file {\"start\":…,\"end\":…} ranges.",
     requires: "github",
     handler: async (args) => {
       const repoArg = ghRepoArg(args);
@@ -1030,18 +1248,26 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
               `{"name":"github_read_files","args":{"repo":"${repo.fullName}","paths":["src/app.ts","src/auth.ts"]}}`,
           };
         }
-        // Parallel reads — one tool round instead of N sequential ones.
+        // Parallel reads — one tool round instead of N sequential ones. The
+        // PER-FILE byte cap scales with the file count so the combined payload
+        // always fits what the agent loop carries back to the model: 8 big
+        // files would otherwise silently lose files 5-8 to the loop's payload
+        // slice (the model never knew they were missing — a heavy-repo trap).
+        // n×cap ≈ 21k for every n — always under the loop's 26k read cap.
+        const perFileCap = Math.min(24_000, Math.max(2_000, Math.floor(21_000 / paths.length)));
         const results = await Promise.allSettled(
-          paths.map((p) => gh.readFile(repo.fullName, account.token, p, branch, 100_000))
+          paths.map((p) => gh.readFile(repo.fullName, account.token, p, branch, perFileCap))
         );
         const parts: string[] = [];
         let okCount = 0;
         results.forEach((r, i) => {
           if (r.status === "fulfilled") {
             okCount++;
+            const cut = r.value.endLine < r.value.totalLines;
             parts.push(
-              `FILE ${paths[i]} @ ${repo.fullName}:${branch} (${r.value.size} B${r.value.truncated ? ", TRUNCATED" : ""}):\n\n` +
-              "```\n" + r.value.content + "\n```"
+              `FILE ${paths[i]} @ ${repo.fullName}:${branch} (${r.value.size} B, ${r.value.totalLines} lines${cut ? `, SHOWING 1–${r.value.endLine}` : ""}):\n\n` +
+              "```\n" + r.value.content + "\n```" +
+              (cut ? `\n(FILE ${paths[i]} has ${r.value.totalLines} lines — SHOWING 1–${r.value.endLine}. Do NOT read the rest unless the change spans it: push github_edit_file with small {"old","new"} edits copied from the lines you have — never rewrite a big file. Need other lines? github_read_file {"path": "${paths[i]}", "start": ${r.value.endLine + 1}, "end": ${r.value.endLine + 150}}.)` : "")
             );
           } else {
             const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
@@ -1104,7 +1330,7 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
     },
   },
   github_write_file: {
-    desc: "github_write_file {\"repo\": \"owner/name\", \"path\": \"src/x.ts\", \"content\": \"...\", \"message\": \"why\", \"branch\": \"feature/x\"} — create or update ONE file as a commit (this is how you write code). ALWAYS work on a feature branch, never the default branch.",
+    desc: "github_write_file {\"repo\": \"owner/name\", \"path\": \"src/x.ts\", \"content\": \"...\", \"message\": \"why\", \"branch\": \"feature/x\"} — create or update ONE file as a commit (full content for a NEW file; for an existing file prefer small \"edits\": [{\"old\":\"…\",\"new\":\"…\"}] — or github_edit_file). ALWAYS work on a feature branch, never the default branch.",
     requires: "github",
     handler: async (args) => {
       const repoArg = ghRepoArg(args);
@@ -1116,7 +1342,24 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
         const message = argStrAny(args, ["message", "commit_message", "commit", "msg"]) || `update ${path}`;
         const branch = argStrAny(args, ["branch", "ref", "head"]);
         if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the target 'path'." };
-        if (!content) return { ok: false, summary: "empty content", payload: "Error: provide the full file 'content'." };
+        // Surgical edits on an existing file are accepted here too (the
+        // heavy-repo workflow) — routed through the shared push engine.
+        const edits = gh.coerceEdits(args.edits, { old: args.old, new: args.new });
+        if (edits.length) {
+          if (args.branch === repo.defaultBranch) {
+            return { ok: false, summary: "refusing to write to the default branch", payload: `"branch" must be a feature branch, not ${repo.defaultBranch}. Omit "branch" — a feature branch is created for you automatically.` };
+          }
+          return pushGithubChanges({
+            repo, account, files: [{ path, edits }],
+            message: argStrAny(args, ["message", "commit_message", "commit", "msg"]),
+            branch: argStrAny(args, ["branch", "ref", "head"]),
+            prTitle: argStrAny(args, ["pr_title", "pull_request_title"]),
+            prBody: argStrAny(args, ["pr_body", "pull_request_body"]),
+            base: repo.defaultBranch,
+            editOnly: true,
+          });
+        }
+        if (!content) return { ok: false, summary: "empty content", payload: "Error: provide the full file 'content' (or small 'edits' for an existing file)." };
         if (!branch || branch === repo.defaultBranch) {
           return {
             ok: false,
@@ -1145,167 +1388,85 @@ export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; req
   },
   github_commit_files: {
     desc:
-      "github_commit_files {\"repo\":\"owner/name\",\"files\":[{\"path\":\"src/a.ts\",\"content\":\"full new content\"}],\"message\":\"fix: what changed\",\"branch\":\"fix/x\",\"pr_title\":\"Short PR title\",\"pr_body\":\"What and why\"} — the LIVE push: commits the files, then GUARANTEES the branch has an open pull request (creates it if needed — title from pr_title or the commit message; an existing PR for the branch is updated automatically, never duplicated). COMMIT LIVE: push each file the moment it's ready, on the SAME branch each time — the user watches the PR grow in real time. NEVER write to the default branch.",
+      "github_commit_files {\"repo\":\"owner/name\",\"files\":[{\"path\":\"src/a.ts\",\"content\":\"full new content\"},{\"path\":\"src/big.ts\",\"edits\":[{\"old\":\"a few exact lines\",\"new\":\"replacement\"}]}],\"message\":\"fix: what changed\",\"branch\":\"fix/x\",\"pr_title\":\"Short PR title\",\"pr_body\":\"What and why\"} — the LIVE push: commits every file (NEW files: full \"content\"; EXISTING files: small \"edits\" — never rewrite a big file), then GUARANTEES the branch has an open pull request (creates it if needed; an existing PR for the branch is updated automatically, never duplicated). COMMIT LIVE: push each change the moment it's ready, on the SAME branch each time — the user watches the PR grow in real time. NEVER write to the default branch.",
     requires: "github",
     handler: async (args) => {
       const repoArg = ghRepoArg(args);
+      if (!repoArg.ok) return repoArg.outcome!;
       const gh = await import("./github");
       return ghGuard(async () => {
         const { account, repo } = await gh.resolveRepo(repoArg.value);
-        // Collect files: [{path, content}] array, or a single path+content pair.
-        const files: { path: string; content: string }[] = [];
-        const arr = args.files ?? args.changes;
-        if (Array.isArray(arr)) {
-          for (const it of arr.slice(0, 16)) {
-            if (!it || typeof it !== "object") continue;
-            const p = argStrAny(it as Record<string, unknown>, ["path", "file", "filename"]);
-            const c = argStrAny(it as Record<string, unknown>, ["content", "text", "code", "body"]);
-            if (p && c) files.push({ path: p, content: c });
-          }
-        }
-        const singlePath = argStrAny(args, ["path", "file", "filename"]);
-        const singleContent = argStrAny(args, ["content", "text", "code"]);
-        if (!files.length && singlePath && singleContent) files.push({ path: singlePath, content: singleContent });
+        const files = gh.extractPushSpecs(args);
         if (!files.length) {
           return {
             ok: false,
             summary: "no files to commit",
             payload:
-              `Error: github_commit_files needs 'files' (array of {"path","content"}) — example:\n` +
-              `{"name":"github_commit_files","args":{"repo":"${repo.fullName}","files":[{"path":"src/app.ts","content":"…full new file…"}],"message":"fix: …","pr_title":"Fix …"}}`,
+              `Error: github_commit_files needs 'files' (array of {"path","content"} for new files or {"path","edits":[{"old","new"}]} for existing ones) — example:\n` +
+              `{"name":"github_commit_files","args":{"repo":"${repo.fullName}","files":[{"path":"src/new.ts","content":"…full file…"},{"path":"src/existing.ts","edits":[{"old":"…exact lines…","new":"…"}]}],"message":"fix: …","pr_title":"Fix …"}}`,
           };
         }
-        const message = argStrAny(args, ["message", "commit_message", "msg", "title"]) || `update ${files.length} file${files.length > 1 ? "s" : ""}`;
-        let branch = argStrAny(args, ["branch", "ref", "head"]);
-        if (branch === repo.defaultBranch) {
+        if (args.branch === repo.defaultBranch) {
           return {
             ok: false,
             summary: "refusing to write to the default branch",
             payload: `"branch" must be a feature branch, not ${repo.defaultBranch}. Omit "branch" entirely — a feature branch is created for you automatically.`,
           };
         }
-        // Ensure the branch exists (create from the default branch when missing).
-        let branchCreated = false;
-        if (!branch) {
-          const slug = message.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "change";
-          branch = `ai/${new Date().toISOString().slice(2, 10).replace(/-/g, "")}-${slug}`;
-        }
-        const existing = await gh.listBranches(repo.fullName, account.token);
-        if (!existing.some((b) => b.name === branch)) {
-          await gh.createBranch(repo.fullName, account.token, branch, repo.defaultBranch);
-          branchCreated = true;
-        }
-        // Commit every file (one Contents-API commit each).
-        const commits: { path: string; sha: string }[] = [];
-        for (let i = 0; i < files.length; i++) {
-          const f = files[i];
-          const res = await gh.writeFile({
-            fullName: repo.fullName,
-            token: account.token,
-            path: f.path,
-            content: f.content,
-            message: files.length > 1 ? `${message} [${i + 1}/${files.length}]` : message,
-            branch,
-          });
-          commits.push({ path: f.path, sha: res.commitSha });
-        }
-        await gh.recordActivity({
-          repoId: repo.id,
-          kind: "commit",
-          title: message.split("\n")[0],
-          detail: `${files.length} file(s) on ${branch}`,
-          refUrl: `${repo.htmlUrl}/tree/${branch}`,
-          payload: { branch, files: files.map((f) => f.path), shas: commits.map((c) => c.sha.slice(0, 7)) },
+        return pushGithubChanges({
+          repo,
+          account,
+          files,
+          message: argStrAny(args, ["message", "commit_message", "msg", "title"]),
+          branch: argStrAny(args, ["branch", "ref", "head"]),
+          prTitle: argStrAny(args, ["pr_title", "pr_name", "pull_request_title", "prname"]),
+          prBody: argStrAny(args, ["pr_body", "pull_request_body", "pr_description"]),
+          base: argStrAny(args, ["base", "target"]) || repo.defaultBranch,
         });
-        // ---- LIVE PULL REQUEST — the branch must never sit without a PR:
-        // an open one gets updated by these commits automatically (GitHub
-        // does that); a missing one is opened NOW (title from pr_title or
-        // the commit message) so the user can watch the work grow on GitHub
-        // while the agent keeps committing (Claude-Code-style live commits).
-        const prTitle = argStrAny(args, ["pr_title", "pr_name", "pull_request_title", "prname"]);
-        const prBody = argStrAny(args, ["pr_body", "pull_request_body", "pr_description"]);
-        const base = argStrAny(args, ["base", "target"]) || repo.defaultBranch;
-        let pr: { number: number; html_url: string } | null = null;
-        let prExisted = false; // an open PR already carried this branch
-        let prNote = "";
-        try {
-          const open = await gh.listPulls(repo.fullName, account.token, "open");
-          const match = open.find((p) => p.head?.ref === branch);
-          if (match) {
-            pr = match;
-            prExisted = true;
-          }
-        } catch {
-          /* offline — try to create; the PR step reports if it fails */
-        }
-        if (!pr) {
-          try {
-            pr = await gh.createPull({
-              fullName: repo.fullName,
-              token: account.token,
-              title: prTitle || message.split("\n")[0].slice(0, 72),
-              head: branch,
-              base,
-              body:
-                prBody ||
-                `${message}\n\nChanged so far:\n${files.map((f) => `- ${f.path}`).join("\n")}\n\n(Opened by Miraje — commits land here live while the task continues.)`,
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/already exists/i.test(msg)) {
-              // A PR appeared between the list call and this create — adopt it.
-              try {
-                const open = await gh.listPulls(repo.fullName, account.token, "open");
-                const match = open.find((p) => p.head?.ref === branch);
-                if (match) {
-                  pr = match;
-                  prExisted = true;
-                }
-              } catch {
-                /* fall through — commits are safe, report them */
-              }
-            } else if (/no commits between|head sha/i.test(msg)) {
-              prNote = `\nThe pull request could NOT be opened (GitHub: ${msg.slice(0, 200)}) — the commits above are on the branch.`;
-            } else {
-              prNote = `\nThe pull request could not be opened (${msg.slice(0, 200)}) — the commits above are on the branch; retry with github_create_pr or check github_guide {}.`;
-            }
-          }
-        }
-        if (pr) {
-          let verified = "";
-          try {
-            const check = await gh.getPull(repo.fullName, account.token, pr.number);
-            verified = `VERIFIED: PR #${pr.number} exists, ${check.head.ref} → ${check.base.ref}, state ${check.state.toUpperCase()}.`;
-          } catch {
-            verified = `PR #${pr.number} was created but the verification re-read failed — confirm with github_verify_pr.`;
-          }
-          await gh.recordActivity({
-            repoId: repo.id,
-            kind: "pull_request",
-            title: `PR #${pr.number}: ${prExisted ? "(updated) " : ""}${prTitle || message.split("\n")[0].slice(0, 60)}`,
-            detail: `${branch} → ${base} (${files.length} files, ${prExisted ? "live commit — PR updated" : "PR opened"})`,
-            refUrl: pr.html_url,
-            payload: { number: pr.number, head: branch, base, verified: true, live: true },
-          });
+      });
+    },
+  },
+  github_edit_file: {
+    desc:
+      "github_edit_file {\"repo\": \"owner/name\", \"path\": \"src/big.ts\", \"branch\": \"fix/x\", \"edits\": [{\"old\": \"exact text copied from the file (2-5 lines)\", \"new\": \"replacement\"}], \"message\": \"fix: …\", \"pr_title\": \"…\"} — surgical edit for EXISTING files (the tool for big files / heavy repos): the server applies the edits to the FULL file and commits, then opens/updates the PR. Also inserts: {\"after\": \"a line\", \"new\": \"…\"} or {\"before\": \"a line\", \"new\": \"…\"}, or append with {\"new\": \"…\"} alone. Never rewrite a whole big file — send only the lines that change.",
+    requires: "github",
+    handler: async (args) => {
+      const repoArg = ghRepoArg(args);
+      if (!repoArg.ok) return repoArg.outcome!;
+      const gh = await import("./github");
+      return ghGuard(async () => {
+        const { account, repo } = await gh.resolveRepo(repoArg.value);
+        const path = argStrAny(args, ["path", "file", "filename", "filepath"]);
+        if (!path) return { ok: false, summary: "missing path", payload: "Error: provide the 'path' of the EXISTING file to edit." };
+        const edits = gh.coerceEdits(args.edits, { old: args.old, new: args.new });
+        if (!edits.length) {
           return {
-            ok: true,
-            summary: `${files.length} file(s) committed to ${branch}, PR #${pr.number} ${prExisted ? "updated" : "opened"}`,
+            ok: false,
+            summary: "no edits",
             payload:
-              `DONE — branch "${branch}"${branchCreated ? ` created from ${repo.defaultBranch}` : ""}, ${files.length} commit(s) pushed LIVE${prExisted ? " into the open pull request" : ""}:\n` +
-              `PR #${pr.number}: ${pr.html_url}\n` +
-              `Commits:\n${commits.map((c) => `- ${c.path} (${c.sha.slice(0, 7)})`).join("\n")}\n` +
-              `${verified}${prNote}\n` +
-              `COMMIT LIVE: keep pushing each finished file to the SAME branch "${branch}" — the PR grows automatically. Finish with github_pr_checks {"repo":"${repo.fullName}","pr":${pr.number}} (github_ci_logs for a failing log), and merge with github_merge_pr once green and the user approves.`,
+              `Error: github_edit_file needs 'edits' — an array of {"old","new"} pairs copied from the file. Example:\n` +
+              `{"name":"github_edit_file","args":{"repo":"${repo.fullName}","path":"${path}","edits":[{"old":"  const session = await createSession(username, password);","new":"  if (tooManyAttempts(username)) throw new Error('Too many login attempts');\\n  const session = await createSession(username, password);"}],"message":"fix: rate-limit login","pr_title":"Rate-limit the login flow"}}\n` +
+              `(insertion: {"after": "an existing line", "new": "…"} / {"before": "…", "new": "…"} / append: {"new": "…"}).`,
           };
         }
-        return {
-          ok: true,
-          summary: `${files.length} file(s) committed to ${branch}`,
-          payload:
-            `DONE — ${files.length} commit(s) pushed to ${repo.fullName} on branch "${branch}"${branchCreated ? " (branch created)" : ""}.\n` +
-            `Commits:\n${commits.map((c) => `- ${c.path} (${c.sha.slice(0, 7)})`).join("\n")}\n` +
-            `Keep pushing each finished file to the SAME branch "${branch}".${prNote || ' To open the pull request: github_create_pr {"repo":"' + repo.fullName + '","title":"…","head":"' + branch + '"}.'}`,
-        };
+        if (args.branch === repo.defaultBranch) {
+          return {
+            ok: false,
+            summary: "refusing to write to the default branch",
+            payload: `"branch" must be a feature branch, not ${repo.defaultBranch}. Omit "branch" — a feature branch is created for you automatically.`,
+          };
+        }
+        return pushGithubChanges({
+          repo,
+          account,
+          files: [{ path, edits }],
+          message: argStrAny(args, ["message", "commit_message", "msg", "title"]),
+          branch: argStrAny(args, ["branch", "ref", "head"]),
+          prTitle: argStrAny(args, ["pr_title", "pr_name", "pull_request_title", "prname"]),
+          prBody: argStrAny(args, ["pr_body", "pull_request_body", "pr_description"]),
+          base: argStrAny(args, ["base", "target"]) || repo.defaultBranch,
+          editOnly: true,
+        });
       });
     },
   },
@@ -1969,6 +2130,16 @@ export function isKnownToolName(name: unknown): boolean {
   return false;
 }
 
+/** Resolve aliases/spelling to the canonical built-in tool name
+ *  ("github_read" → "github_read_file"). Unknown names normalize (spaces →
+ *  underscores) unchanged. Lets the agent loop budget per-canonical-tool
+ *  even when the model used an alias. */
+export function canonicalToolName(name: unknown): string {
+  const raw = typeof name === "string" ? name.trim().toLowerCase().replace(/[\s-]+/g, "_") : "";
+  if (!raw) return "";
+  return TOOL_ALIASES[raw] ?? raw;
+}
+
 /** Normalize the many shapes models use for the args payload: args, arguments,
  *  parameters, params, input — as an object OR a JSON-encoded string (OpenAI
  *  tool_calls style), plus the {"function": {"name","arguments"}} wrapper. */
@@ -2232,13 +2403,14 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
         "# GitHub — recipes (follow EXACTLY; \"repo\" is always \"owner/name\" from github_list_repos)",
         "",
         "## Push a change / fix a bug (THE standard flow — 2 calls)",
-        "1. Read the file(s) you will change — SEVERAL at once in ONE call:",
-        '   {"name":"github_read_files","args":{"repo":"owner/name","paths":["src/app.ts","src/lib/x.ts"]}}',
-        "   (a single file: github_read_file. When a REPO MAP block is in your context it IS the file listing — skip listing/searching and pick exact paths from it. Otherwise find files with github_search_code or github_list_files.)",
-        "2. Push it — ONE call creates the branch, commits every file AND opens the PR:",
-        '   {"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/app.ts","content":"…FULL new file content…"}],"message":"fix: what changed","pr_title":"Short title","pr_body":"What and why"}}',
-        '   Omit "branch" → auto-created; pass "branch":"fix/x" to push MORE commits to an existing branch — its open PR updates automatically (no new PR).',
-        "3. Verify + CI: github_verify_pr, github_pr_checks (pr is a plain number, e.g. 12). A check failing → github_ci_logs reads the failing log → fix with another github_commit_files on the SAME branch → re-check.",
+        "1. Read ONLY what you will change — the exact range of the file(s) (several at once):",
+        '   {"name":"github_read_files","args":{"repo":"owner/name","paths":["src/app.ts","src/lib/x.ts"]}}  ·  a big file: github_read_file {"repo":"owner/name","path":"big.ts","start":120,"end":220}',
+        "   (When a REPO MAP block is in your context it IS the file listing — skip listing/searching and pick exact paths from it. Otherwise find files with github_search_code or github_list_files.)",
+        "2. Push it — ONE call creates the branch, commits the change AND opens the PR. EXISTING file → github_edit_file with SMALL edits (2-5 lines copied from your read, no \"N| \" numbers):",
+        '   {"name":"github_edit_file","args":{"repo":"owner/name","path":"src/app.ts","edits":[{"old":"…exact lines from the file…","new":"…replacement…"}],"message":"fix: what changed","pr_title":"Short title","pr_body":"What and why"}}',
+        '   NEW file → github_commit_files with its full content: {"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/new.ts","content":"…FULL new file content…"}],"message":"add: …"}}',
+        '   NEVER rewrite a whole big existing file — that tool call is cut off by the output limit and NOTHING lands. Omit "branch" → auto-created; pass "branch":"fix/x" to push MORE changes to an existing branch — its open PR updates automatically (no new PR).',
+        "3. Verify + CI: github_verify_pr, github_pr_checks (pr is a plain number, e.g. 12). A check failing → github_ci_logs reads the failing log → fix with another github_edit_file / github_commit_files on the SAME branch → re-check.",
         "4. Merge only when checks pass AND the user approved: github_merge_pr.",
         "",
         "## Other operations",
@@ -2246,8 +2418,8 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
         "- Changelog: github_update_changelog. Fork: github_fork. Cleanup: github_delete_branch (never the default).",
         "",
         "## Rules",
-        "- SPEED: read several files in ONE github_read_files call; with a REPO MAP in context go straight to github_read_files on the exact paths — no listing round needed. A GITHUB WORK LOG block lists files already read/modified — never re-read them.",
-        "- READING BUDGET: a change task needs at most ~5 read calls (list/search/read). After that STOP reading and PUSH the change — github_commit_files with the FULL new file contents. Reading forever is NOT doing the task; the write IS.",
+        "- SPEED: read several files in ONE github_read_files call (only the ranges you need for big files); with a REPO MAP in context go straight to the exact paths — no listing round needed. A GITHUB WORK LOG block lists files already read/modified — never re-read them.",
+        "- READING BUDGET: a change task needs at most ~5 read calls (list/search/ranged read). After that STOP reading and PUSH the change — github_edit_file (existing files, small edits) or github_commit_files (new files). Reading forever is NOT doing the task; the write IS.",
         "- NEVER write to the default branch (main/master) — github_commit_files handles feature branches for you.",
         "- If you cannot find a file after 5 read/search calls, commit what makes sense on a fresh branch and iterate with follow-up commits on that branch.",
         "- PR numbers are plain numbers (\"pr\": 12, never \"#12\").",
@@ -2339,6 +2511,27 @@ const TOOL_ALIASES: Record<string, string> = {
   github_cheat_sheet: "github_guide",
   github_howto: "github_guide",
   github_how_to: "github_guide",
+  // Surgical edit tool (search/replace on an existing file — the heavy-repo write).
+  github_edit: "github_edit_file",
+  edit_file: "github_edit_file",
+  github_edit_files: "github_edit_file",
+  github_patch: "github_edit_file",
+  github_patch_file: "github_edit_file",
+  patch_file: "github_edit_file",
+  github_apply_patch: "github_edit_file",
+  apply_patch: "github_edit_file",
+  github_apply_edit: "github_edit_file",
+  apply_edit: "github_edit_file",
+  github_str_replace: "github_edit_file",
+  str_replace: "github_edit_file",
+  github_replace: "github_edit_file",
+  github_search_replace: "github_edit_file",
+  search_replace: "github_edit_file",
+  github_sed: "github_edit_file",
+  github_modify_file: "github_edit_file",
+  github_update_file: "github_edit_file",
+  github_diff_edit: "github_edit_file",
+  github_insert: "github_edit_file",
   github_branches: "github_list_branches",
   github_files: "github_list_files",
   github_ls: "github_list_files",

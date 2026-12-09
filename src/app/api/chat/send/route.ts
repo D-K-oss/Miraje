@@ -20,8 +20,8 @@ import {
 import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
-import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
-import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, recordPendingGithubFiles, githubWorkLogContext, repoMapContext } from "@/lib/miraje/github";
+import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, canonicalToolName, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
+import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, recordPendingGithubFiles, githubWorkLogContext, prepareRepoContext, salvageCutOffPush, parkChatDraftedFiles, normalizeRepoRef } from "@/lib/miraje/github";
 import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
 import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, registerRun, unregisterRun, RUN_WATCH_KEEPALIVE_MS, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
@@ -118,6 +118,7 @@ const ACTION_TASK_RE =
 const GH_WRITE_TOOLS = new Set([
   "github_commit_files",
   "github_write_file",
+  "github_edit_file",
   "github_create_pr",
   "github_create_branch",
   "github_merge_pr",
@@ -140,13 +141,14 @@ const GH_PR_PROOF_TOOLS = new Set([
 ]);
 /** github_* calls whose ARGS carry file contents — a FAILED call still
  *  leaves the drafted files recoverable for the manual-PR button. */
-const GH_FILE_WRITE_TOOLS = new Set(["github_commit_files", "github_write_file"]);
+const GH_FILE_WRITE_TOOLS = new Set(["github_commit_files", "github_write_file", "github_edit_file"]);
 
 /** github_* READ-ONLY calls — counted against the reading budget below. */
 const GH_READ_TOOLS = new Set([
   "github_list_repos",
   "github_list_files",
   "github_read_file",
+  "github_read_files",
   "github_search_code",
   "github_list_commits",
   "github_get_commit",
@@ -162,8 +164,38 @@ const GH_READ_TOOLS = new Set([
 ]);
 /** How many successful github reads a WRITE task may spend before the loop
  *  force-steers the model from reading to WRITING (the "reads forever, never
- *  commits" failure). Generous: a legit change needs ≤ 5 reads. */
+ *  commits" failure). Base value; heavy repos raise it at run time (a big
+ *  codebase legitimately needs more reads to LOCATE the code — the budget
+ *  must not fire while the model is still finding the file to change). */
 const GH_READ_BUDGET = 6;
+/** Heavy-repo read budget (map ≥ 250 files or truncated): enough to locate
+ *  and read the handful of files a real change touches in a 100k+ LOC repo. */
+const GH_READ_BUDGET_HEAVY = 14;
+/** The same budget in CHARACTERS of read results — the honest measure of
+ *  "enough context": ten 26k-char file reads blow a small context window
+ *  long before the call count runs out (heavy-repo reads are huge). */
+const GH_READ_CHARS_BUDGET = 70_000;
+const GH_READ_CHARS_BUDGET_HEAVY = 170_000;
+
+/** github_* results whose payloads deserve a LARGER slice of the context:
+ *  reading code is the whole point of the exploration phase — a 9k slice
+ *  meant the model could never see a full big file, so it could never write
+ *  the "full new content" a commit requires (the heavy-repo stall). */
+const GH_BIG_PAYLOAD_TOOLS = new Set([
+  "github_read_file",
+  "github_read_files",
+  "github_search_code",
+]);
+/** Loop payload cap: code-reading tools get 26k, everything else stays 9k. */
+const GH_PAYLOAD_CAP_BIG = 26_000;
+const GH_PAYLOAD_CAP_STD = 9_000;
+
+/** Extra tool rounds granted when a GitHub write/PR task exhausts its round
+ *  limit with the work NOT on GitHub yet (heavy repos legitimately need more
+ *  exploration than the effort setting assumes — without this the loop wraps
+ *  up mid-exploration with a "what remains" list instead of a PR). */
+const GH_ROUND_GRANT = 15;
+const GH_ROUND_GRANT_HEAVY = 25;
 
 /** Grace after the SSE client disappears before the run is aborted: brief
  *  network blips must not kill a task, but a run nobody is watching must not
@@ -814,6 +846,10 @@ ${capped}`
         // Only when the task smells like GitHub work.
         let ghLogContext = "";
         let ghMapContext = "";
+        // Heavy-repo detection (from the cached repo map): scales the loop's
+        // read budget, payload caps and round grants at run time.
+        let ghHeavy = false;
+        let ghMapFiles = 0;
         try {
           const githubish =
             isGithubWriteTask(finalUserContent) ||
@@ -822,7 +858,19 @@ ${capped}`
             continueTask;
           if (githubish) {
             ghLogContext = await githubWorkLogContext(sessionId);
-            ghMapContext = await repoMapContext(sessionId, finalUserContent);
+            // The map is built INLINE on the first task for a repo (one
+            // git-trees call) so THIS run gets the file list + heft — the
+            // first heavy-repo task is where the stall lived.
+            const ghPrep = await prepareRepoContext(sessionId, finalUserContent);
+            ghMapContext = ghPrep.mapContext;
+            ghHeavy = ghPrep.heft?.heavy ?? false;
+            ghMapFiles = ghPrep.heft?.files ?? 0;
+            if (ghPrep.heft) {
+              pushStatus({
+                phase: "thinking",
+                detail: `repo map ready — ${ghMapFiles} files${ghHeavy ? " (heavy-repo mode: bigger read/round budgets)" : ""}`,
+              });
+            }
           }
         } catch {
           /* the context is an accelerator, never a blocker */
@@ -870,10 +918,18 @@ ${capped}`
         // Deep Search earns a larger tool budget so the agent can actually
         // investigate instead of answering from the pre-search alone.
         const deepMinRounds = session.deepSearch ? 12 : 0;
-        const roundLimit = Math.min(
+        // FAIL-SAFE — round-limit extension for GitHub work: a heavy repo
+        // legitimately needs more exploration rounds than the effort setting
+        // assumes. When a GitHub write/PR task hits its limit with the work
+        // NOT on GitHub yet, the loop grants extra rounds (see the grant in
+        // the loop body) instead of wrapping up with "what remains" — the
+        // "it kept saying it would do it next, no PR ever appeared" failure.
+        let roundLimit = Math.min(
           effort.maxRounds === null ? HARD_ROUND_CAP : Math.max(effort.maxRounds, deepMinRounds),
           HARD_ROUND_CAP
         );
+        let roundExtensions = 0; // grants already spent
+        const maxRoundExtensions = ghHeavy ? 2 : 1;
         let roundsUsed = 0;
         let usedTools = 0;
         let stoppedByUser = false;
@@ -899,7 +955,27 @@ ${capped}`
         let verifyGates = 0; // verification corrections injected (shared cap)
         let ghFailures = 0; // failed github_* calls (error-aware nudges)
         let ghReadCalls = 0; // successful github READ calls (reading budget)
+        let ghReadChars = 0; // characters of read results (the honest context measure)
+        let ghBigReads = false; // a read came back CUT (big files → edit, don't rewrite)
         let ghReadNudges = 0; // "stop reading, WRITE" corrections injected
+        // Reading budget scales with repo size: a heavy repo needs more reads
+        // to LOCATE the code before the write phase can start.
+        const ghReadBudget = ghHeavy ? GH_READ_BUDGET_HEAVY : GH_READ_BUDGET;
+        const ghReadCharsBudget = ghHeavy ? GH_READ_CHARS_BUDGET_HEAVY : GH_READ_CHARS_BUDGET;
+        /** The write recipe the corrections hand the model: existing/big
+         *  files → surgical edits; otherwise the full-content push. */
+        const ghWriteRecipe = () =>
+          ghBigReads || ghHeavy
+            ? {
+                tool: "github_edit_file",
+                json: `{"name":"github_edit_file","args":{"repo":"${ghLastRepo || "owner/name"}","path":"<existing file>","edits":[{"old":"…2-5 exact lines copied from your read (no \"N| \" numbers)…","new":"…replacement…"}],"message":"fix: what changed","pr_title":"Short title","pr_body":"What and why"}}`,
+                why: "the files are big / were read in ranges — send only the lines that change, never a whole file",
+              }
+            : {
+                tool: "github_commit_files",
+                json: `{"name":"github_commit_files","args":{"repo":"${ghLastRepo || "owner/name"}","files":[{"path":"src/file.ts","content":"…full new file content…"}],"message":"fix: what changed","pr_title":"Short title","pr_body":"What and why"}}`,
+                why: "one call = branch + commits + verified PR",
+              };
         let ceilingAnnounced = false; // wall-clock budget exhausted (wrap-up)
         const ghRepoOf = (args: Record<string, unknown>): string => {
           const raw =
@@ -936,7 +1012,13 @@ ${capped}`
           ];
           for (const b of branches) if (b) ghBranchesWritten.add(b);
           if (outcome.ok) {
-            if (GH_READ_TOOLS.has(callNameNorm) || GH_READ_TOOLS.has(name)) ghReadCalls++;
+            if (GH_READ_TOOLS.has(callNameNorm) || GH_READ_TOOLS.has(name)) {
+              ghReadCalls++;
+              ghReadChars += outcome.payload.length;
+              // A ranged/cut read means big files: full-file rewrites would
+              // never fit the output limit — steer to surgical edits.
+              if (/SHOWING 1–\d+|lines \d+–\d+ of \d+|this file has \d+ lines/i.test(outcome.payload)) ghBigReads = true;
+            }
             if (GH_WRITE_TOOLS.has(callNameNorm) || GH_WRITE_TOOLS.has(name)) ghWriteOk = true;
             if (GH_PR_PROOF_TOOLS.has(callNameNorm) || GH_PR_PROOF_TOOLS.has(name)) ghPrProof = true;
           } else {
@@ -1117,6 +1199,10 @@ ${capped}`
 
         // Context-window fail-safes ------------------------------------------------
         let contextCompactions = 0;
+        // Long GitHub runs survive more compactions than the old fixed 4:
+        // heavy-repo exploration reads a lot, and dying at compaction #5 with
+        // a PR half-open was exactly the "stops for no reason" pattern.
+        const maxContextCompactions = ghWriteTask || ghPrTask ? 8 : 4;
         /** Drop the OLDEST in-loop tool exchanges (kept as a one-line digest)
          *  so the prompt fits small context windows. System blocks and the
          *  most recent exchanges are always kept. */
@@ -1377,7 +1463,7 @@ ${capped}`
           runSnap.updatedAt = Date.now();
           // FAIL-SAFE — proactive compaction: keep the prompt inside small
           // context windows before the provider rejects it with a 400.
-          if (llmChars() > 600_000 && contextCompactions < 4) {
+          if (llmChars() > 600_000 && contextCompactions < maxContextCompactions) {
             contextCompactions++;
             compactContext();
             pushStatus({ phase: "thinking", detail: "context window nearly full — compacting earlier steps" });
@@ -1426,7 +1512,7 @@ ${capped}`
             const errMsg = err instanceof Error ? err.message : String(err);
             // FAIL-SAFE — the prompt outgrew the context window: compact the
             // oldest tool exchanges and retry (never kill the task for size).
-            if (CONTEXT_LEN_RE.test(errMsg) && contextCompactions < 4) {
+            if (CONTEXT_LEN_RE.test(errMsg) && contextCompactions < maxContextCompactions) {
               contextCompactions++;
               compactContext();
               pushStatus({ phase: "thinking", detail: "context limit hit — compacting earlier steps" });
@@ -1470,6 +1556,47 @@ ${capped}`
 
           const { calls, clean, truncated } = extractToolCalls(reply);
 
+          // FAIL-SAFE — round-limit extension for unfinished GitHub work: a
+          // light repo finishes well inside the effort setting; a heavy repo
+          // spends it exploring. Instead of wrapping up with a "what remains"
+          // list (the "it kept saying it would do it next" failure), grant
+          // extra rounds ONCE the work is verified absent from GitHub — and
+          // tell the model to spend them finishing, not reading.
+          if (
+            calls.length &&
+            toolsEnabled &&
+            !ceilingAnnounced &&
+            roundsUsed >= roundLimit &&
+            roundExtensions < maxRoundExtensions &&
+            (ghWriteTask || ghPrTask) &&
+            (ghPrTask ? !ghPrProof : !ghWriteOk)
+          ) {
+            roundExtensions++;
+            const ghGrant = ghHeavy ? GH_ROUND_GRANT_HEAVY : GH_ROUND_GRANT;
+            roundLimit = Math.min(roundLimit + ghGrant, HARD_ROUND_CAP);
+            llmMessages.push({ role: "assistant", content: reply });
+            llmMessages.push({
+              role: "user",
+              content:
+                `[BUDGET EXTENSION — ${ghGrant} EXTRA ROUNDS GRANTED] The tool-round limit was reached, but the GitHub work is NOT finished ` +
+                `(${ghPrTask && !ghPrProof ? "the pull request does not exist on GitHub yet" : "no commit has landed on GitHub yet"}). ` +
+                `You have more rounds — spend them FINISHING, not exploring:
+` +
+                `- Read at most the 1-3 files still strictly needed (github_read_files; github_search_code finds a symbol; github_read_file with "start"/"end" walks a big file).
+` +
+                `- Then PUSH — existing/big files → small edits: \`\`\`tool\n${ghWriteRecipe().json}\n\`\`\`\n` +
+                `  (${ghWriteRecipe().why}). New files → github_commit_files with "content".` +
+                `  ONE call = feature branch + commits + the pull request (existing PR on the branch is updated, never duplicated).
+` +
+                `- Wrap up ONLY once the tool prints the VERIFIED lines — the work must be real on GitHub, not promised.`,
+            });
+            pushStatus({
+              phase: "thinking",
+              detail: `GitHub work unfinished — ${ghGrant} extra rounds granted${ghHeavy ? " (heavy repository)" : ""}`,
+            });
+            continue;
+          }
+
           // Round budget exhausted but the model still wants tools → force a
           // wrap-up answer instead of silently dropping the tool call.
           // (Also fires when the wall-clock ceiling was announced.)
@@ -1501,6 +1628,49 @@ ${capped}`
             // mid-JSON or malformed (stream died / token ceiling). Ask for a
             // clean re-emit instead of ending the task with a garbled half-call
             // (this is the classic "stuck at github_list_files" freeze).
+            // FAIL-SAFE — a github PUSH cut off by the output limit still
+            // carries COMPLETE file/edit entries before the cut. Land them
+            // instead of asking for a full re-emit that gets cut at the same
+            // place again (the heavy-repo "nothing at all": the model tried
+            // to write a big file, the call was truncated every time, so no
+            // branch, commit or PR ever happened).
+            if (truncated && toolsEnabled && roundsUsed < roundLimit && !stoppedByUser) {
+              const salv = salvageCutOffPush(reply);
+              if (salv && salv.complete.length) {
+                const n = salv.complete.length;
+                push("tool", { id: `salvage${roundsUsed}`, name: `${salv.name} (salvaged cut-off call)`, args: salv.args });
+                noteToolStart(`salvage${roundsUsed}`, `${salv.name} (salvaged cut-off call)`, salv.args);
+                let salvOutcome: ToolOutcome;
+                try {
+                  salvOutcome = await runToolCall({ name: salv.name, args: salv.args, raw: "" });
+                } catch (err) {
+                  salvOutcome = { ok: false, summary: "salvaged call crashed", payload: `Tool failed: ${err instanceof Error ? err.message : String(err)}` };
+                }
+                noteGithubCall(salv.name, salv.args, salvOutcome);
+                roundsUsed++;
+                usedTools = roundsUsed;
+                consecutiveFailures = salvOutcome.ok ? 0 : consecutiveFailures + 1;
+                try {
+                  logStep(`${salv.name} (salvaged cut-off call)`, salvOutcome.ok, salvOutcome.summary);
+                } catch {
+                  /* log is decoration */
+                }
+                noteToolEnd(`salvage${roundsUsed}`, salvOutcome.ok, salvOutcome.summary);
+                push("tool_result", { id: `salvage${roundsUsed}`, ok: salvOutcome.ok, summary: salvOutcome.summary, source: salv.name });
+                llmMessages.push({ role: "assistant", content: reply });
+                llmMessages.push({
+                  role: "user",
+                  content:
+                    `CUT-OFF CALL SALVAGED — your last tool call was truncated by the output limit mid-JSON, so Miraje executed the ${n} COMPLETE ` +
+                    `entr${n === 1 ? "y" : "ies"} it carried (ok=${salvOutcome.ok}).${salv.dropped ? ` The rest was lost (${salv.dropped}).` : ""}\n` +
+                    `TOOL RESULT for ${salv.name} (ok=${salvOutcome.ok}):\n${salvOutcome.payload.slice(0, 6000)}\n\n` +
+                    `Finish the REMAINING changes with a SEPARATE small call on the SAME branch — for existing files github_edit_file with a few {"old","new"} lines; ` +
+                    `never re-emit a whole big file (it gets cut again). Then verify (github_verify_pr) and write the final answer with the real PR number and link.`,
+                });
+                pushStatus({ phase: "thinking", detail: `cut-off call salvaged — ${n} complete change${n === 1 ? "" : "s"} pushed` });
+                continue;
+              }
+            }
             if (truncated && toolsEnabled && roundsUsed < roundLimit && truncRetries < 3) {
               truncRetries++;
               llmMessages.push({ role: "assistant", content: reply });
@@ -1726,8 +1896,8 @@ ${capped}`
                     ? `Your earlier github_* calls FAILED — read each error above and fix its cause before retrying (wrong repo name? missing branch? path not found?). ` +
                       `The ONE-CALL way that handles branch + commits + PR for you:\n` +
                       `\`\`\`tool\n{"name":"github_commit_files","args":{"repo":"owner/name","files":[{"path":"src/file.ts","content":"…full new content…"}],"message":"fix: …","pr_title":"…","pr_body":"…"}}\n\`\`\`\n`
-                    : `Start NOW with the first real step: \`\`\`tool\n{"name":"github_read_file","args":{"repo":"owner/name","path":"…"}}\n\`\`\`\n` +
-                      `then push with github_commit_files (ONE call = branch + commits + verified PR).\n`) +
+                    : `Start NOW with the first real step: \`\`\`tool\n{"name":"github_read_file","args":{"repo":"owner/name","path":"…","start":1,"end":150}}\n\`\`\`\n` +
+                      `then push with ${ghWriteRecipe().tool} (ONE call = branch + commits + verified PR; ${ghWriteRecipe().why}).\n`) +
                   `If a tool keeps failing after honestly fixing the cause, use github_guide {} for the exact recipe. Do NOT end this task with a plan — execute it.`,
               });
               pushReplace(""); // the tutorial text is noise — clear the bubble
@@ -1810,7 +1980,7 @@ ${capped}`
                     : `GitHub currently shows no open pull requests at all.\n`) +
                   `The task's PR was NOT created. Create it NOW — with the work already on a branch, ONE call opens it:\n` +
                   `\`\`\`tool\n{"name":"github_create_pr","args":{"repo":"${repoArg || "owner/name"}","title":"…","head":"<the branch you committed to>"}}\n\`\`\`\n` +
-                  `(If nothing was committed yet, push first: github_commit_files with "branch" + "pr_title" — the PR opens automatically.)\n` +
+                  `(If nothing was committed yet, push first — ${ghWriteRecipe().tool} (${ghWriteRecipe().why}); the PR opens automatically.)\n` +
                   `Then read the VERIFIED lines it prints and write the final answer with the real PR number and link. Do NOT claim a PR exists that GitHub does not show.`,
               });
               pushStatus({ phase: "thinking", detail: "no PR of this task on GitHub — forcing creation" });
@@ -1935,10 +2105,16 @@ ${capped}`
             source: call.name,
           });
 
+          // Code-reading tools carry a larger payload back to the model (see
+          // GH_BIG_PAYLOAD_TOOLS): being unable to see a full big file is what
+          // made heavy-repo commits impossible. Everything else stays 9k so
+          // noisy results don't bloat the context.
+          const ghCanon = canonicalToolName(call.name);
+          const payloadCap = GH_BIG_PAYLOAD_TOOLS.has(ghCanon) ? GH_PAYLOAD_CAP_BIG : GH_PAYLOAD_CAP_STD;
           llmMessages.push({
             role: "user",
             content:
-              `TOOL RESULT for ${call.name} (ok=${outcome.ok}):\n${outcome.payload.slice(0, 9000)}\n\n` +
+              `TOOL RESULT for ${call.name} (ok=${outcome.ok}):\n${outcome.payload.slice(0, payloadCap)}\n\n` +
               `Continue. If you now have everything needed, write your final answer in Markdown — no tool block unless another call is truly necessary. ` +
               `If the result is an error, fix the cause and retry rather than giving up (rounds used: ${roundsUsed}/${effort.value === "infinite" ? "∞" : roundLimit}).` +
               (consecutiveFailures >= 2 ? `\n\n${ghFailures >= 2 ? GH_STUCK_NUDGE : STUCK_NUDGE}` : "") +
@@ -1950,7 +2126,7 @@ ${capped}`
                   !toolsEnabled ||
                   !ghWriteTask ||
                   ghWriteOk ||
-                  ghReadCalls < GH_READ_BUDGET ||
+                  (ghReadCalls < ghReadBudget && ghReadChars < ghReadCharsBudget) ||
                   ghReadNudges >= 2 ||
                   ceilingAnnounced
                 ) {
@@ -1959,12 +2135,10 @@ ${capped}`
                 ghReadNudges++;
                 pushStatus({ phase: "thinking", detail: "reading budget spent — forcing the write phase" });
                 return (
-                  `\n\nCOURSE CORRECTION: you have made ${ghReadCalls} GitHub READ calls and ZERO writes — this task requires REAL changes (commit / PR), and reading more will not make them. ` +
-                  `STOP reading NOW. Your next call MUST be github_commit_files with the FULL new file contents:\n` +
-                  "```tool\n" +
-                  `{"name":"github_commit_files","args":{"repo":"${ghLastRepo || "owner/name"}","files":[{"path":"src/file.ts","content":"…full new content…"}],"message":"fix: what changed","pr_title":"Short title","pr_body":"What and why"}}` +
-                  "\n```\n" +
-                  `ONE call = branch + commits + verified PR. You already have enough context from the reads above — write the complete new version of the file(s) now.`
+                  `\n\nCOURSE CORRECTION: you have made ${ghReadCalls} GitHub READ calls (${Math.round(ghReadChars / 1000)}k chars) and ZERO writes — this task requires REAL changes (commit / PR), and reading more will not make them. ` +
+                  `STOP reading NOW. Your next call MUST be ${ghWriteRecipe().tool} (${ghWriteRecipe().why}):\n` +
+                  "```tool\n" + ghWriteRecipe().json + "\n```\n" +
+                  `ONE call = branch + commits + verified PR. You already have enough context from the reads above — send the change now (${ghBigReads ? "a few exact lines per edit, copied from the ranges you read" : "the complete new file"}).`
                 );
               })(),
           });
@@ -2072,6 +2246,19 @@ ${capped}`
         // "Assign to Miraje" bookkeeping: the issue's task row gets its final
         // status + the pull request the run opened (GitHub → Issues tab).
         void finishIssueTasksForSession(sessionId, stoppedByUser ? "stopped" : "done").catch(() => {});
+        // Recovery: a GitHub write task that ended with NOTHING on GitHub
+        // usually left its code in the chat ("here is the fixed file: …").
+        // Park those code blocks as drafts so the manual-PR card can land
+        // them instead of saying "no GitHub work".
+        if ((ghWriteTask || ghPrTask) && !ghWriteOk) {
+          let repoHint = "";
+          try {
+            repoHint = ghLastRepo ? normalizeRepoRef(ghLastRepo) : "";
+          } catch {
+            repoHint = "";
+          }
+          void parkChatDraftedFiles(sessionId, repoHint).catch(() => {});
+        }
       } catch (err) {
         // FAIL-SAFE — the run died (persistent provider failure, bug…):
         // persist its transcript as an interrupted task so the "Continue

@@ -6,6 +6,7 @@ import {
   listCommits,
   listPulls,
   checkRuns,
+  maybeAutoSync,
   GithubError,
 } from "@/lib/miraje/github";
 import { serializeActivity } from "../../route";
@@ -20,6 +21,7 @@ export const maxDuration = 60;
  */
 export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
+  maybeAutoSync();
   const account = await getGithubAccount();
   if (!account) return NextResponse.json({ error: "No GitHub account connected" }, { status: 400 });
 

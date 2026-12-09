@@ -304,8 +304,10 @@ model GithubPendingFile {
   sessionId String
   repo      String   @default("") // owner/name the write targeted
   path      String
-  content   String
+  content   String   @default("") // full drafted content (whole-file drafts)
+  edits     String   @default("") // JSON FileEdit[] — drafted search/replace edits (heavy-repo workflow)
   message   String   @default("") // intended commit message
+  source    String   @default("tool") // tool | chat (recovered from the AI's chat code blocks)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
