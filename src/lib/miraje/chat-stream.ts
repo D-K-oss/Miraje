@@ -63,6 +63,8 @@ export interface ChatLiveState {
    *  (the "what it did / what it'll do next" panel). Full-replace updates. */
   steps: TaskStep[];
   error: string | null;
+  /** live context bar: prompt tokens of the current round vs the model's window */
+  context: { usedTokens: number; limitTokens: number; source: string; learned: boolean } | null;
   startedAt: number;
   finishedAt: number | null;
   /** assistant message the run produced (also appended to `messages`). */
@@ -166,6 +168,7 @@ function emptyLive(sessionId: string, sessionTitle = "Chat"): ChatLiveState {
     activity: [],
     steps: [],
     error: null,
+    context: null,
     startedAt: Date.now(),
     finishedAt: null,
     doneMessage: null,
@@ -299,6 +302,18 @@ function applyStreamEvent(sessionId: string, block: string): void {
       phase: typeof obj.phase === "string" ? obj.phase : null,
       statusDetail: typeof obj.detail === "string" && obj.detail ? obj.detail : null,
     });
+  } else if (event === "context") {
+    const c = obj as { usedTokens?: unknown; limitTokens?: unknown; source?: unknown; learned?: unknown };
+    if (typeof c.usedTokens === "number") {
+      patchLive(sessionId, {
+        context: {
+          usedTokens: c.usedTokens,
+          limitTokens: typeof c.limitTokens === "number" ? c.limitTokens : 0,
+          source: typeof c.source === "string" ? c.source : "default",
+          learned: Boolean(c.learned),
+        },
+      });
+    }
   } else if (event === "title") {
     useChatStream.setState((s) => ({ sessionsVersion: s.sessionsVersion + 1 }));
   } else if (event === "thinking") {

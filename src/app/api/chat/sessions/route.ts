@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
+import { normalizeChatEffort } from "@/lib/miraje/agent-config";
 
 export const dynamic = "force-dynamic";
 
@@ -20,6 +21,7 @@ export async function POST(req: NextRequest) {
       systemPrompt: body.systemPrompt ?? "",
       model: body.model ?? "miraje-core",
       webSearch: Boolean(body.webSearch),
+      effort: normalizeChatEffort(body.effort),
       deepSearch: Boolean(body.deepSearch),
     },
   });

@@ -19,10 +19,38 @@ model ChatSession {
   model        String    @default("miraje-core")
   webSearch    Boolean   @default(false)
   deepSearch   Boolean   @default(false)
+  // Per-chat effort selector: "" | "default" | "none" | "medium" | "high"
+  // ("" / "default" = follow the global Task-effort setting).
+  effort       String    @default("default")
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
   messages     Message[]
   runs         AgentRun[]
+  tokenUsage   TokenUsage[]
+}
+
+// Token accounting per model call — what the session "context" panel and the
+// composer context bar show: prompt/completion/reasoning/cache tokens, the
+// measured prompt size, the context limit known at call time and the cost
+// when the provider publishes pricing.
+model TokenUsage {
+  id                String   @id @default(cuid())
+  sessionId         String   @default("")
+  session           ChatSession? @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  kind              String   @default("chat") // chat | title | assist | research | compare | learning
+  provider          String   @default("") // openai | local
+  model             String   @default("")
+  promptTokens      Int      @default(0)
+  completionTokens  Int      @default(0)
+  reasoningTokens  Int      @default(0)
+  cachedTokens      Int      @default(0) // cache read
+  cacheWriteTokens  Int      @default(0)
+  promptChars       Int      @default(0)
+  contextTokens     Int      @default(0) // context window known/assumed at call time (0 = unknown)
+  costUsd           Float    @default(0)
+  createdAt         DateTime @default(now())
+
+  @@index([sessionId, createdAt])
 }
 
 model Message {
@@ -204,6 +232,9 @@ model ProviderProfile {
   apiKey      String   @default("")
   model       String   @default("")
   maxTokens   Int      @default(1024)
+  // Manual context-window override in tokens (0 = auto-detect from the
+  // provider's model metadata / the model name / learned limits).
+  contextTokens Int    @default(0)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 }

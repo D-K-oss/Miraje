@@ -63,6 +63,9 @@ import {
   Search,
   Square,
   Telescope,
+  Zap,
+  Gauge,
+  Rocket,
   Terminal,
   Trash2,
   Wrench,
@@ -95,6 +98,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { AiSettingsPopover } from "./ai-settings-popover";
+import { ContextPill } from "@/components/miraje/context-panel";
 import { DownloadCards } from "@/components/miraje/download-cards";
 import { Button } from "@/components/ui/button";
 import {
@@ -1581,6 +1585,7 @@ export default function ChatView() {
   // composer/header controls (defaults for a new chat, synced to the active session)
   const [model, setModel] = useState("miraje-core");
   const [persona, setPersona] = useState("assistant");
+  const [effort, setEffort] = useState("default"); // per-chat effort selector
   const [personaOptions, setPersonaOptions] = useState<PersonaDef[]>(PERSONAS);
   const [customPrompt, setCustomPrompt] = useState("");
   const [webSearch, setWebSearch] = useState(false);
@@ -1699,6 +1704,7 @@ export default function ChatView() {
       }
       setModel(s.model);
       setPersona(s.persona);
+      setEffort(s.effort || "default");
       setCustomPrompt(s.systemPrompt);
       setWebSearch(s.webSearch);
       setDeepSearch(Boolean(s.deepSearch));
@@ -1852,7 +1858,7 @@ export default function ChatView() {
   );
 
   const patchActive = useCallback(
-    async (data: Partial<Pick<ChatSessionMeta, "model" | "persona" | "systemPrompt" | "webSearch" | "deepSearch">>) => {
+    async (data: Partial<Pick<ChatSessionMeta, "model" | "persona" | "systemPrompt" | "webSearch" | "deepSearch" | "effort">>) => {
       const id = activeIdRef.current;
       if (!id) return false;
       try {
@@ -1875,6 +1881,20 @@ export default function ChatView() {
   const changePersona = (v: string) => {
     setPersona(v);
     if (activeId) void patchActive({ persona: v });
+  };
+
+  const changeEffort = (v: string) => {
+    setEffort(v);
+    if (activeId) void patchActive({ effort: v });
+    toast.success(
+      v === "none"
+        ? "Effort: none — quick answers, at most 5 tool calls"
+        : v === "medium"
+          ? "Effort: medium — thorough, verifies its work"
+          : v === "high"
+            ? "Effort: high — maximum rigor, no round or time limit (Stop ends it)"
+            : "Effort: default — follows the Task effort setting"
+    );
   };
 
   const saveCustomPrompt = () => {
@@ -2502,7 +2522,7 @@ export default function ChatView() {
             <SelectTrigger
               size="sm"
               aria-label="Model"
-              className="h-8 w-[200px] rounded-lg border-border/70 text-xs"
+              className="h-8 w-[150px] rounded-lg border-border/70 text-xs xl:w-[176px]"
             >
               <SelectValue />
             </SelectTrigger>
@@ -2534,6 +2554,33 @@ export default function ChatView() {
                   {p.name}
                 </SelectItem>
               ))}
+            </SelectContent>
+          </Select>
+
+          <Select value={effort} onValueChange={changeEffort}>
+            <SelectTrigger
+              size="sm"
+              aria-label="Effort"
+              className={cn(
+                "h-8 w-[140px] rounded-lg border-border/70 text-xs xl:w-[160px]",
+                effort === "high" ? "text-primary" : effort === "none" ? "text-muted-foreground" : undefined
+              )}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="default" className="text-xs">
+                <span className="mr-1.5 text-muted-foreground/70">·</span>Default effort
+              </SelectItem>
+              <SelectItem value="none" className="text-xs">
+                <Zap className="mr-1.5 size-3.5" />None — quick
+              </SelectItem>
+              <SelectItem value="medium" className="text-xs">
+                <Gauge className="mr-1.5 size-3.5" />Medium — thorough
+              </SelectItem>
+              <SelectItem value="high" className="text-xs">
+                <Rocket className="mr-1.5 size-3.5" />High — unlimited
+              </SelectItem>
             </SelectContent>
           </Select>
 
@@ -2613,6 +2660,8 @@ export default function ChatView() {
             </TooltipTrigger>
             <TooltipContent>AI settings — effort, temperature, tokens, context</TooltipContent>
           </Tooltip>
+
+          <ContextPill sessionId={activeId} live={live?.context ?? null} running={streaming} />
 
           <Tooltip>
             <TooltipTrigger asChild>

@@ -5,7 +5,8 @@ import { db } from "@/lib/db";
  *
  * - Effort: how many tool rounds the chat agent may spend on one task.
  *   "infinite" means it keeps working until the task is genuinely complete
- *   or the user presses Stop (hard internal safety cap still applies).
+ *   or the user presses Stop — no round cap, no time ceiling; the only
+ *   guard is the client-gone watchdog (nobody watching → clean stop).
  * - Stop: a per-session flag the chat UI raises via POST /api/chat/stop;
  *   the send route checks it between tool rounds and while streaming.
  */
@@ -17,15 +18,90 @@ export type EffortValue = (typeof EFFORT_VALUES)[number];
 
 export const DEFAULT_EFFORT: EffortValue = "10";
 
-/** Absolute loop ceiling — protects even "infinite" mode from a true runaway. */
+/** Loop ceiling for FINITE effort levels. "infinite"/"high" effort have no
+ *  round cap at all — the loop runs until the task is done, the user presses
+ *  Stop, or the client-gone guard (the real zombie protection) ends it. */
 export const HARD_ROUND_CAP = 500;
 
-/** Absolute WALL-CLOCK ceiling for one agent run (45 min). Even "infinite"
- *  effort stops safely at this age: the loop forces a wrap-up answer so the
- *  run finishes cleanly (resumable via "Continue task") instead of piling up
- *  provider calls, browsers and memory inside a self-hosted container for
- *  hours — the "container freezes after a few iterations" bug. */
+/** WALL-CLOCK ceiling for one agent run under FINITE effort (45 min). The
+ *  client-gone guard (nobody watching → abort) is the real runaway
+ *  protection; this ceiling only ends an unattended finite run. */
 export const HARD_RUN_CEILING_MS = 45 * 60_000;
+
+/* ------------------------- per-chat effort selector ------------------------- */
+/* The composer's effort selector: default | none | medium | high. It layers
+ * on top of the global Task-effort setting (rounds) and never ADDS limits:
+ *   default → exactly the global setting (rounds, thinking, token floor),
+ *   none    → quick answers: ≤5 rounds, no deliberation nudges, small reads,
+ *   medium  → thorough: ≥25 rounds, deliberation on, 8k token floor,
+ *   high    → no limits: no round cap, no time ceiling, unlimited
+ *             compactions/extensions/rate-limit waits, 16k token floor.
+ * The global "infinite" effort behaves like "high" for every limit. */
+export const CHAT_EFFORTS = ["default", "none", "medium", "high"] as const;
+export type ChatEffort = (typeof CHAT_EFFORTS)[number];
+export function normalizeChatEffort(v: unknown): ChatEffort {
+  return typeof v === "string" && (CHAT_EFFORTS as readonly string[]).includes(v) ? (v as ChatEffort) : "default";
+}
+
+export interface EffortPlan {
+  chat: ChatEffort;
+  /** tool rounds allowed; null = no cap */
+  rounds: number | null;
+  /** no round/time/compaction/extension caps whatsoever */
+  unlimited: boolean;
+  /** output-token floor for agent rounds */
+  tokensFloor: number;
+  /** read-result scale (0.5 = small reads for "none") */
+  readScale: number;
+  /** extra system instruction shaping how hard the model works */
+  instruction: string;
+}
+
+/** Resolve the effective plan for a chat from its selector + the global setting. */
+export function effortPlan(chat: ChatEffort, globalEffort: AgentEffort, tokensFloor: number): EffortPlan {
+  const globalRounds = globalEffort.maxRounds; // null = infinite
+  switch (chat) {
+    case "none":
+      return {
+        chat,
+        rounds: Math.min(globalRounds ?? 5, 5) || 5,
+        unlimited: false,
+        tokensFloor: Math.min(tokensFloor, 4096),
+        readScale: 0.5,
+        instruction:
+          "EFFORT: none — be quick and direct. Keep reasoning to one or two sentences, use at most 5 tool calls, read only the minimum needed, and finish with a concise answer.",
+      };
+    case "medium":
+      return {
+        chat,
+        rounds: globalRounds === null ? null : Math.max(globalRounds, 25),
+        unlimited: globalRounds === null,
+        tokensFloor: Math.max(tokensFloor, 8192),
+        readScale: 1,
+        instruction:
+          "EFFORT: medium — work carefully: reason step by step, verify each result before relying on it, and re-check your work before finishing.",
+      };
+    case "high":
+      return {
+        chat,
+        rounds: null,
+        unlimited: true,
+        tokensFloor: Math.max(tokensFloor, 16384),
+        readScale: 1,
+        instruction:
+          "EFFORT: high — work with maximum rigor. Reason thoroughly, verify every action against reality (GitHub state, files, URLs), fix anything that is wrong, and never stop until the task is completely done — there is no round or time limit; only the user's Stop button ends the task.",
+      };
+    default:
+      return {
+        chat: "default",
+        rounds: globalRounds,
+        unlimited: globalRounds === null,
+        tokensFloor,
+        readScale: 1,
+        instruction: "",
+      };
+  }
+}
 
 export interface AgentEffort {
   value: EffortValue;
@@ -39,7 +115,7 @@ const LABELS: Record<EffortValue, string> = {
   "10": "Standard — up to 10 tool rounds",
   "25": "Thorough — up to 25 tool rounds",
   "60": "Relentless — up to 60 tool rounds",
-  infinite: "Infinite — works until the task is done or you press Stop (45-min safety cap)",
+  infinite: "Infinite — works until the task is done or you press Stop (no round or time limit)",
 };
 
 export function normalizeEffort(value: unknown): EffortValue {
@@ -173,7 +249,8 @@ export async function setAgentTemperature(value: unknown): Promise<string> {
 
 /** max_tokens floor applied to every agent-loop round (reasoning models burn
  *  the whole budget on thinking BEFORE the tool call — a small ceiling makes
- *  them plan forever and never act). 512–32768; default 8192. */
+ *  them plan forever and never act). 512–262144 — no artificial cap beyond
+ *  what providers accept (their own limit is the real ceiling); default 8192. */
 export const MAX_TOKENS_KEY = "agent.maxTokens";
 export const DEFAULT_MAX_TOKENS_FLOOR = 8192;
 
@@ -185,7 +262,7 @@ export async function getAgentMaxTokensFloor(): Promise<number> {
   try {
     const row = await db.setting.findUnique({ where: { key: MAX_TOKENS_KEY } });
     const n = Number(row?.value);
-    if (Number.isFinite(n)) value = Math.max(512, Math.min(32768, Math.round(n)));
+    if (Number.isFinite(n)) value = Math.max(512, Math.min(262_144, Math.round(n)));
   } catch {
     /* storage unavailable → default */
   }
@@ -195,8 +272,8 @@ export async function getAgentMaxTokensFloor(): Promise<number> {
 
 export async function setAgentMaxTokensFloor(value: unknown): Promise<number> {
   const n = Number(value);
-  if (!Number.isFinite(n) || n < 512 || n > 32768) {
-    throw new Error("Invalid max tokens. Use a number between 512 and 32768.");
+  if (!Number.isFinite(n) || n < 512 || n > 262_144) {
+    throw new Error("Invalid max tokens. Use a number between 512 and 262144.");
   }
   const v = Math.round(n);
   await db.setting.upsert({ where: { key: MAX_TOKENS_KEY }, update: { value: String(v) }, create: { key: MAX_TOKENS_KEY, value: String(v) } });

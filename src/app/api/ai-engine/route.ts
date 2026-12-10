@@ -12,6 +12,7 @@ import { getSearchConfig } from "@/lib/miraje/search";
 import { learningEnabled } from "@/lib/miraje/learning";
 import { getAgentEffort, setAgentEffort, getApiPacingMs, setApiPacing, getAgentTemperature, setAgentTemperature, getAgentMaxTokensFloor, setAgentMaxTokensFloor, getAgentMaxHistory, setAgentMaxHistory } from "@/lib/miraje/agent-config";
 import { db } from "@/lib/db";
+import { detectContext, learnedContextTokens, clearLearnedContext } from "@/lib/miraje/context";
 
 export const dynamic = "force-dynamic";
 
@@ -27,12 +28,14 @@ export async function GET() {
   }
   const lastLearning = (await db.setting.findUnique({ where: { key: "learning.lastAction" } }))?.value ?? "";
   const apiPacingMs = await getApiPacingMs();
-  const [providers, activeProviderId, agentTemp, agentMaxTokens, agentMaxHistory] = await Promise.all([
+  const [providers, activeProviderId, agentTemp, agentMaxTokens, agentMaxHistory, contextInfo, learnedTokens] = await Promise.all([
     listProviderProfiles(),
     activeProviderProfileId(),
     getAgentTemperature(),
     getAgentMaxTokensFloor(),
     getAgentMaxHistory(),
+    detectContext({ mode: provider.mode, baseUrl: provider.baseUrl, apiKey: provider.apiKey, model: provider.model, contextSize: provider.contextSize }).catch(() => null),
+    learnedContextTokens(provider.mode === "local" ? provider.localFile : provider.model).catch(() => 0),
   ]);
   return NextResponse.json({
     provider: {
@@ -42,8 +45,16 @@ export async function GET() {
       localFile: provider.localFile,
       contextSize: provider.contextSize,
       maxTokens: provider.maxTokens,
+      contextTokens: provider.contextTokens ?? 0,
       hasKey: Boolean(provider.apiKey),
       openaiModels,
+    },
+    context: {
+      tokens: contextInfo?.tokens ?? 0,
+      source: contextInfo?.source ?? "default",
+      note: contextInfo?.note ?? "",
+      learned: Boolean(contextInfo?.learned),
+      learnedTokens,
     },
     providers,
     activeProviderId,
@@ -77,6 +88,10 @@ export async function PUT(req: NextRequest) {
     if (typeof p.localFile === "string") patch.localFile = p.localFile;
     if (typeof p.contextSize === "number") patch.contextSize = p.contextSize;
     if (typeof p.maxTokens === "number") patch.maxTokens = p.maxTokens;
+    // Manual context-window override for the API model (0 = auto-detect).
+    if (typeof p.contextTokens === "number") patch.contextTokens = Math.max(0, Math.round(p.contextTokens));
+    // Forget a learned limit (e.g. the provider/model changed).
+    if (p.contextTokens !== undefined) await clearLearnedContext();
     // Only overwrite the key when a NEW value was actually typed — the empty
     // string the masked UI field sends must never wipe a saved key.
     if (typeof p.apiKey === "string" && p.apiKey !== "" && p.apiKey !== "••••••••") patch.apiKey = p.apiKey;

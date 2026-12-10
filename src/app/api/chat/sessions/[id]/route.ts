@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
+import { normalizeChatEffort } from "@/lib/miraje/agent-config";
 
 export const dynamic = "force-dynamic";
 
@@ -32,6 +33,8 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
   if (typeof body.pinned === "boolean") data.pinned = body.pinned;
   if (typeof body.webSearch === "boolean") data.webSearch = body.webSearch;
   if (typeof body.deepSearch === "boolean") data.deepSearch = body.deepSearch;
+  // Per-chat effort selector (default | none | medium | high).
+  if (typeof body.effort === "string") data.effort = normalizeChatEffort(body.effort);
   const session = await db.chatSession.update({ where: { id }, data });
   return NextResponse.json(session);
 }

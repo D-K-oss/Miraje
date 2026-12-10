@@ -614,6 +614,18 @@ export async function sessionRepo(sessionId: string, lastUserContent = ""): Prom
     const hit = all.find((r) => lower.includes(r.fullName.toLowerCase()));
     if (hit) repo = await db.githubRepo.findUnique({ where: { id: hit.id } });
   }
+  if (!repo) {
+    // The run already touched a repo through the work log (reads create no
+    // activity row) — the map must follow the repo the model is working on.
+    const last = await db.githubWorkLog.findFirst({ where: { sessionId, NOT: { repo: "" } }, orderBy: { createdAt: "desc" } });
+    if (last) {
+      try {
+        repo = await db.githubRepo.findFirst({ where: { fullName: normalizeRepoRef(last.repo) } });
+      } catch {
+        repo = null;
+      }
+    }
+  }
   if (!repo) return null;
   return { id: repo.id, mapUpdatedAt: repo.mapUpdatedAt, mapFiles: repo.mapFiles };
 }
@@ -990,6 +1002,167 @@ export function coerceEdits(input: unknown, single?: { old?: unknown; new?: unkn
     out.push({ old: single.old, new: single.new });
   }
   return out;
+}
+
+/* -------------- interrupted GitHub work: deterministic recovery ------------ */
+/* A run that dies (provider failures, rate limits, the time ceiling, a closed
+ * tab) must never leave the user guessing: (1) any branch that received
+ * commits but no pull request gets a WIP PR opened automatically — the "it
+ * stopped without a PR" case; (2) a [RUN INTERRUPTED] message lists every
+ * GitHub call of the run (what was read, what was written, which branch/PR)
+ * and the concrete next steps — the AI receives it as context on the next
+ * turn, the user sees exactly where to continue. No LLM involved. */
+
+/** Open a WIP pull request for every branch of this run that carries commits
+ *  but has no open PR. Returns how many were opened. */
+export async function autoOpenPrsForBranches(
+  sessionId: string,
+  branches: string[],
+  repoHint: string,
+  why: string
+): Promise<number> {
+  let repoName = "";
+  try {
+    repoName = normalizeRepoRef(repoHint || "");
+  } catch {
+    return 0;
+  }
+  const account = await getGithubAccount();
+  if (!account) return 0;
+  const repo = await db.githubRepo.findFirst({ where: { fullName: repoName } });
+  if (!repo) return 0;
+  let opened = 0;
+  for (const branch of [...new Set(branches.filter(Boolean))].slice(0, 3)) {
+    if (branch === repo.defaultBranch) continue;
+    try {
+      const open = await listPulls(repo.fullName, account.token, "open");
+      if (open.some((p) => p.head?.ref === branch)) continue;
+      const cmp = await compareRefs(repo.fullName, account.token, repo.defaultBranch, branch);
+      if (cmp.aheadBy <= 0) continue;
+      const first = cmp.commits[0]?.message ?? "work in progress";
+      const pr = await createPull({
+        fullName: repo.fullName,
+        token: account.token,
+        title: `WIP: ${first.slice(0, 72)}`,
+        head: branch,
+        base: repo.defaultBranch,
+        body:
+          `${why}\n\n**This PR is incomplete.**\n\nCommits on the branch:\n${cmp.commits.map((c) => `- ${c.message} (${c.sha.slice(0, 7)})`).join("\n")}\n`,
+      });
+      setGithubChatContext(sessionId);
+      await recordActivity({
+        repoId: repo.id,
+        kind: "pull_request",
+        title: `Auto-opened WIP PR #${pr.number}: ${first.slice(0, 60)}`,
+        detail: `${branch} → ${repo.defaultBranch} (${why})`,
+        refUrl: pr.html_url,
+        payload: { number: pr.number, head: branch, base: repo.defaultBranch, autoOpened: true },
+      });
+      await db.githubWorkLog.create({
+        data: { sessionId, repo: repo.fullName, kind: "pr", detail: `auto pr · #${pr.number} ${branch} → ${repo.defaultBranch} (${why})`, branch, ok: true },
+      }).catch(() => {});
+      await db.message.create({
+        data: {
+          sessionId,
+          role: "assistant",
+          model: "",
+          content:
+            `[GITHUB LOG] A WIP pull request #${pr.number} was opened AUTOMATICALLY because ${why}.\n` +
+            `Repository: ${repo.fullName} — PR #${pr.number}: ${pr.html_url}\n` +
+            `Branch: ${branch} → ${repo.defaultBranch}\n` +
+            `The task is NOT complete — do not treat it as done. When continuing: verify the PR first (github_verify_pr), then finish the remaining steps by committing to the same branch "${branch}" (the PR updates automatically). Do not create a new branch.`,
+        },
+      });
+      opened++;
+    } catch {
+      /* offline / branch gone — the manual-PR card still covers it */
+    }
+  }
+  return opened;
+}
+
+/** The [RUN INTERRUPTED] log: every GitHub call of the run + next steps. */
+export async function interruptionLog(sessionId: string, reason: string): Promise<string> {
+  const work = await githubWorkLog(sessionId, 120).catch(() => []);
+  const rows = await db.githubActivity.findMany({ where: { sessionId }, orderBy: { createdAt: "asc" } }).catch(() => []);
+  const branches = new Set<string>();
+  for (const r of rows) {
+    if (r.kind === "commit") {
+      const p = parsePayload<{ branch?: string }>(r.payload);
+      if (p.branch) branches.add(p.branch);
+    } else if (r.kind === "branch") {
+      const b = r.refUrl.match(/\/tree\/(.+)$/)?.[1];
+      if (b) branches.add(b);
+    }
+  }
+  const prRow = [...rows].reverse().find((r) => r.kind === "pull_request");
+  const writes = rows.filter((r) => r.kind === "commit" || r.kind === "branch" || r.kind === "pull_request");
+  const lines = work.slice(-40).map((e) => `- [${e.kind}]${e.ok ? "" : " FAILED"} ${e.repo || "?"} · ${e.detail}`);
+  const next: string[] = [];
+  if (!writes.length) {
+    next.push(
+      "Push the change NOW: github_edit_file with small {\"old\",\"new\"} edits (or github_commit_files for a new file) — the files listed as read are already known, do not re-read them."
+    );
+  } else if (!prRow) {
+    next.push(`Open the pull request for branch "${[...branches][0] ?? "<branch>"}" (github_create_pr) — or use the manual pull request button below.`);
+  } else {
+    next.push(
+      `Verify the PR first (github_verify_pr), then finish the remaining steps with github_edit_file on the same branch "${[...branches][0] ?? "<branch>"}" (the PR updates automatically). Do not create a new branch.`
+    );
+  }
+  if (!work.length) next.push("Nothing was read yet — start by reading the range of the file to change (github_read_file with start/end).");
+  const text =
+    `[RUN INTERRUPTED — ${reason.slice(0, 160)}]\n\n` +
+    `GitHub work log (oldest first):\n${lines.join("\n") || "(no GitHub tool calls were made yet)"}\n\n` +
+    `${branches.size ? `Branches touched: ${[...branches].join(", ")}\n` : ""}` +
+    `${prRow ? `Pull request: ${prRow.refUrl}\n` : ""}` +
+    `Next steps:\n${next.map((n) => `- ${n}`).join("\n")}\n\n` +
+    `(Continue the task in chat — the AI receives this log as context; "Continue task" resumes the interrupted transcript.)`;
+  await db.message.create({ data: { sessionId, role: "assistant", content: text.slice(0, 8000), model: "" } }).catch(() => {});
+  return text;
+}
+
+/** Everything a dead run leaves behind, handled deterministically: open the
+ *  missing PR for committed branches, then write the interruption log. */
+export async function recoverInterruptedGithubWork(
+  sessionId: string,
+  reason: string,
+  repoHint = ""
+): Promise<void> {
+  try {
+    const rows = await db.githubActivity.findMany({ where: { sessionId }, orderBy: { createdAt: "asc" } });
+    if (!rows.length) {
+      // No GitHub activity — drafted code may sit in the chat; park it so
+      // the manual-PR card appears, and still leave the log.
+      await parkChatDraftedFiles(sessionId, repoHint);
+      await interruptionLog(sessionId, reason);
+      return;
+    }
+    const branches: string[] = [];
+    for (const r of rows) {
+      if (r.kind === "commit") {
+        const p = parsePayload<{ branch?: string }>(r.payload);
+        if (p.branch) branches.push(p.branch);
+      } else if (r.kind === "branch") {
+        const b = r.refUrl.match(/\/tree\/(.+)$/)?.[1];
+        if (b) branches.push(b);
+      }
+    }
+    const hasPr = rows.some((r) => r.kind === "pull_request");
+    let repoName = repoHint;
+    if (!repoName) {
+      const lastRepo = await db.githubRepo.findUnique({ where: { id: rows[rows.length - 1].repoId } });
+      repoName = lastRepo?.fullName ?? "";
+    }
+    if (branches.length && !hasPr) {
+      await autoOpenPrsForBranches(sessionId, branches, repoName, "the run was interrupted before it could open the pull request");
+    }
+    // The log is written in EVERY case — with or without a PR: it is the
+    // user's record of what the run did and of the exact next step.
+    await interruptionLog(sessionId, reason);
+  } catch {
+    /* recovery is best-effort — never disturb the error path */
+  }
 }
 
 /** Get the sha a branch points at. */

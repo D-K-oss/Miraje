@@ -1,3 +1,4 @@
+import { normalizeUsage, type UsageBreakdown, recordUsage, detectContext, cachedPricing, CHARS_PER_TOKEN } from "./context";
 import fs from "node:fs";
 import { db } from "@/lib/db";
 import { messageHasImages, messageText, stripImages, type LlmMessage } from "./server";
@@ -17,6 +18,8 @@ export interface ProviderSettings {
   localFile: string; // gguf file name inside modelsDir
   contextSize: number;
   maxTokens: number;
+  /** manual context-window override for the API model (0 = auto-detect) */
+  contextTokens?: number;
 }
 
 const PKEYS = [
@@ -37,6 +40,7 @@ export const DEFAULT_PROVIDER: ProviderSettings = {
   localFile: "",
   contextSize: 4096,
   maxTokens: 1024,
+  contextTokens: 0,
 };
 
 export async function getProviderSettings(): Promise<ProviderSettings> {
@@ -52,8 +56,9 @@ export async function getProviderSettings(): Promise<ProviderSettings> {
       apiKey: map["provider.openai.key"] || "",
       model: map["provider.openai.model"] || "",
       localFile: map["provider.local.file"] || "",
-      contextSize: Math.max(512, Math.min(32768, Number(map["provider.local.contextSize"]) || 4096)),
-      maxTokens: Math.max(128, Math.min(8192, Number(map["provider.local.maxTokens"]) || 1024)),
+      contextTokens: Math.max(0, Math.round(Number(map["provider.openai.contextTokens"]) || 0)),
+      contextSize: Math.max(512, Math.min(4_194_304, Number(map["provider.local.contextSize"]) || 4096)),
+      maxTokens: Math.max(128, Math.min(262_144, Number(map["provider.local.maxTokens"]) || 1024)),
     };
   } catch {
     return { ...DEFAULT_PROVIDER };
@@ -71,6 +76,10 @@ export async function saveProviderSettings(patch: Partial<ProviderSettings>): Pr
   if (patch.localFile !== undefined) pairs.push(["provider.local.file", patch.localFile]);
   if (patch.contextSize !== undefined) pairs.push(["provider.local.contextSize", String(patch.contextSize)]);
   if (patch.maxTokens !== undefined) pairs.push(["provider.local.maxTokens", String(patch.maxTokens)]);
+  // Manual context-window override for the API model (0 = auto-detect).
+  if (patch.contextTokens !== undefined) {
+    await db.setting.upsert({ where: { key: "provider.openai.contextTokens" }, update: { value: String(Math.max(0, Math.round(patch.contextTokens))) }, create: { key: "provider.openai.contextTokens", value: String(Math.max(0, Math.round(patch.contextTokens))) } });
+  }
   for (const [key, value] of pairs) {
     await db.setting.upsert({ where: { key }, update: { value }, create: { key, value } });
   }
@@ -86,6 +95,8 @@ export interface ProviderProfileInfo {
   baseUrl: string;
   model: string;
   maxTokens: number;
+  /** manual context-window override in tokens (0 = auto-detect) */
+  contextTokens: number;
   hasKey: boolean;
   createdAt: string;
   updatedAt: string;
@@ -93,7 +104,7 @@ export interface ProviderProfileInfo {
 
 function profileToInfo(p: {
   id: string; name: string; baseUrl: string; model: string;
-  maxTokens: number; apiKey: string; createdAt: Date; updatedAt: Date;
+  maxTokens: number; contextTokens?: number; apiKey: string; createdAt: Date; updatedAt: Date;
 }): ProviderProfileInfo {
   return {
     id: p.id,
@@ -101,6 +112,7 @@ function profileToInfo(p: {
     baseUrl: p.baseUrl,
     model: p.model,
     maxTokens: p.maxTokens,
+    contextTokens: p.contextTokens ?? 0,
     hasKey: Boolean(p.apiKey),
     createdAt: p.createdAt.toISOString(),
     updatedAt: p.updatedAt.toISOString(),
@@ -150,6 +162,7 @@ export async function createProviderProfile(input: {
   apiKey?: string;
   model?: string;
   maxTokens?: number;
+  contextTokens?: number;
 }): Promise<ProviderProfileInfo> {
   const name = input.name.trim();
   if (!name) throw new Error("Give the engine a name");
@@ -161,7 +174,8 @@ export async function createProviderProfile(input: {
       baseUrl: input.baseUrl.trim(),
       apiKey: input.apiKey?.trim() ?? "",
       model: input.model?.trim() ?? "",
-      maxTokens: Math.max(128, Math.min(16384, Math.round(input.maxTokens ?? 1024))),
+      maxTokens: Math.max(128, Math.min(262_144, Math.round(input.maxTokens ?? 1024))),
+      contextTokens: Math.max(0, Math.round(input.contextTokens ?? 0)),
     },
   });
   return profileToInfo(created);
@@ -170,7 +184,7 @@ export async function createProviderProfile(input: {
 /** Update a saved engine. An empty/undefined apiKey keeps the stored one. */
 export async function updateProviderProfile(
   id: string,
-  input: { name?: string; baseUrl?: string; apiKey?: string; model?: string; maxTokens?: number }
+  input: { name?: string; baseUrl?: string; apiKey?: string; model?: string; maxTokens?: number; contextTokens?: number }
 ): Promise<ProviderProfileInfo> {
   const existing = await db.providerProfile.findUnique({ where: { id } });
   if (!existing) throw new Error("Engine not found");
@@ -186,7 +200,8 @@ export async function updateProviderProfile(
   }
   if (input.baseUrl !== undefined) data.baseUrl = input.baseUrl.trim();
   if (input.model !== undefined) data.model = input.model.trim();
-  if (input.maxTokens !== undefined) data.maxTokens = Math.max(128, Math.min(16384, Math.round(input.maxTokens)));
+  if (input.maxTokens !== undefined) data.maxTokens = Math.max(128, Math.min(262_144, Math.round(input.maxTokens)));
+  if (input.contextTokens !== undefined) data.contextTokens = Math.max(0, Math.round(input.contextTokens));
   if (input.apiKey !== undefined && input.apiKey !== "") data.apiKey = input.apiKey.trim();
   const updated = await db.providerProfile.update({ where: { id }, data });
   // Keep the active mirror in sync when the active engine is edited.
@@ -196,6 +211,7 @@ export async function updateProviderProfile(
     if (data.baseUrl !== undefined) patch.baseUrl = String(data.baseUrl);
     if (data.model !== undefined) patch.model = String(data.model);
     if (data.maxTokens !== undefined) patch.maxTokens = Number(data.maxTokens);
+    if (data.contextTokens !== undefined) patch.contextTokens = Number(data.contextTokens);
     if (data.apiKey !== undefined) patch.apiKey = String(data.apiKey);
     await saveProviderSettings(patch);
   }
@@ -223,6 +239,7 @@ export async function activateProviderProfile(id: string): Promise<ProviderProfi
     baseUrl: p.baseUrl,
     model: p.model,
     maxTokens: p.maxTokens,
+    contextTokens: p.contextTokens,
   });
   // The key is written directly (even empty) so switching from a keyed engine
   // to a keyless one truly clears the stored key.
@@ -288,6 +305,7 @@ interface OpenAIChoice {
 interface OpenAIResponse {
   choices?: OpenAIChoice[];
   error?: { message?: string } | string;
+  usage?: unknown;
 }
 
 /* ---- Rate-limit resilient request layer --------------------------- */
@@ -538,7 +556,7 @@ async function openaiFetch(
 export async function openaiComplete(
   messages: LlmMessage[],
   cfg: ProviderSettings,
-  opts: { maxTokens?: number; temperature?: number; timeoutMs?: number } = {}
+  opts: { maxTokens?: number; temperature?: number; timeoutMs?: number; usageKind?: string } = {}
 ): Promise<string> {
   if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
   try {
@@ -555,12 +573,24 @@ export async function openaiComplete(
 async function openaiCompleteInner(
   messages: LlmMessage[],
   cfg: ProviderSettings,
-  opts: { maxTokens?: number; temperature?: number; timeoutMs?: number } = {}
+  opts: { maxTokens?: number; temperature?: number; timeoutMs?: number; usageKind?: string } = {}
 ): Promise<string> {
   if (!cfg.baseUrl) throw new Error("No base URL configured for the OpenAI-compatible provider.");
 
-  let maxTokens = Math.min(opts.maxTokens ?? cfg.maxTokens, 8192);
+  // No artificial ceiling here — the provider itself is the limit (its 400
+  // degrade path falls back to the profile value when it objects).
+  let maxTokens = Math.min(opts.maxTokens ?? cfg.maxTokens, 262_144);
   let lastFinish = "";
+  const promptChars = JSON.stringify(messages).length;
+  const recordComplete = async (usage: unknown) => {
+    try {
+      const ctx = await detectContext({ mode: cfg.mode, baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, model: cfg.model, contextSize: cfg.contextSize }).catch(() => null);
+      const pricing = ctx ? await cachedPricing(cfg.baseUrl, cfg.model).catch(() => null) : null;
+      await recordUsage({ kind: opts.usageKind, provider: cfg.mode, model: cfg.model, promptChars, contextTokens: ctx?.tokens ?? 0, usage: normalizeUsage(usage), promptUsd: pricing?.promptUsd, completionUsd: pricing?.completionUsd, cachedUsd: pricing?.cachedUsd });
+    } catch {
+      /* accounting only */
+    }
+  };
   // Global temperature from AI settings applies only when the caller did not
   // pin one (title generation pins 0; user chat falls back to the setting).
   const agentTemp = opts.temperature === undefined ? await getAgentTemperature().catch(() => null) : opts.temperature;
@@ -601,17 +631,24 @@ async function openaiCompleteInner(
     const choice = data.choices?.[0];
     lastFinish = choice?.finish_reason ?? "";
     const content = choice?.message?.content ?? choice?.text ?? "";
-    if (content && content.trim()) return content;
+    if (content && content.trim()) {
+      await recordComplete(data.usage);
+      return content;
+    }
 
     // 1) Reasoning models (deepseek-r1 style) sometimes answer only in
     //    reasoning_content — that text is still the model's reply.
     const reasoning = choice?.message?.reasoning_content ?? "";
-    if (reasoning && reasoning.trim()) return reasoning.trim();
+    if (reasoning && reasoning.trim()) {
+      await recordComplete(data.usage);
+      return reasoning.trim();
+    }
 
     // 2) finish=length → the answer was cut off before any content; double
-    //    the budget and try again.
+    //    the budget and try again (up to the provider's own limit).
     if (lastFinish === "length" && attempt < 3) {
-      maxTokens = Math.min(maxTokens * 2, 8192);
+      await recordComplete(data.usage);
+      maxTokens = Math.min(maxTokens * 2, 262_144);
       continue;
     }
 
@@ -666,6 +703,9 @@ export interface StreamResult {
    *  fallback (the model produced NO visible content) — agent-loop code
    *  must not treat it as user-facing narration. */
   textIsReasoning?: boolean;
+  /** provider-reported token usage (stream_options.include_usage) — the
+   *  chat route records it and updates the context bar. */
+  usage?: UsageBreakdown;
 }
 
 /** Minimum max_tokens for agent-loop rounds. Reasoning models burn the
@@ -743,6 +783,9 @@ async function openaiStreamInner(
   if (waitMs > 0) await sleep(waitMs, signal);
 
   let attempt = 0;
+  // Ask for the usage block on the last stream chunk (OpenAI-compatible);
+  // endpoints that reject the field get one retry without it.
+  let includeUsage = true;
   for (;;) {
     attempt++;
     st.lastStartAt = Date.now();
@@ -778,6 +821,7 @@ async function openaiStreamInner(
           stream: true,
           max_tokens: maxTokens,
           ...(agentTemp !== null ? { temperature: agentTemp } : {}),
+          ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
         }),
         signal: wire.signal,
       });
@@ -811,6 +855,10 @@ async function openaiStreamInner(
         maxTokens = cfg.maxTokens;
         continue;
       }
+      if (res.status === 400 && includeUsage && /stream_options|include_usage|extra inputs|unknown (?:field|parameter)|unrecognized/i.test(bodyText)) {
+        includeUsage = false;
+        continue;
+      }
       const limited = res.status === 429 || RATE_LIMIT_RE.test(bodyText) || RATE_LIMIT_RE.test(res.statusText);
       if (limited) {
         const seconds = cooldownSeconds(res, bodyText);
@@ -838,6 +886,7 @@ async function openaiStreamInner(
     let reasoning = "";
     let errorMsg = "";
     let finishReason = "";
+    let usage: UsageBreakdown | undefined;
 
     /** FAIL-SAFE — stall watchdog: a read that never resolves (dead socket,
      *  provider froze mid-stream) breaks the wait after 90s of silence
@@ -882,6 +931,8 @@ async function openaiStreamInner(
           }
           const errText = typeof evt.error === "string" ? evt.error : evt.error?.message;
           if (errText) errorMsg = errText;
+          // The usage chunk arrives last (choices: [] + usage: {...}).
+          if (evt.usage && typeof evt.usage === "object") usage = normalizeUsage(evt.usage);
           const fr = evt.choices?.[0]?.finish_reason;
           if (fr) finishReason = fr;
           const delta = evt.choices?.[0]?.delta;
@@ -917,7 +968,7 @@ async function openaiStreamInner(
     }
     if (text.trim()) {
       decaySpacing(st);
-      return { text, reasoning, streamed: true, finishReason: finishReason || undefined, textIsReasoning };
+      return { text, reasoning, streamed: true, finishReason: finishReason || undefined, textIsReasoning, usage };
     }
 
     // Empty stream — same recovery ladder as openaiComplete.
@@ -1185,20 +1236,23 @@ export async function unloadLocalModel(): Promise<void> {
 
 export async function llmCompleteUnified(
   messages: LlmMessage[],
-  opts: { thinking?: boolean; temperature?: number; maxTokens?: number } = {}
+  opts: { thinking?: boolean; temperature?: number; maxTokens?: number; kind?: string } = {}
 ): Promise<string> {
   const cfg = await getProviderSettings();
   if (cfg.mode === "openai") {
     return openaiComplete(messages, cfg, {
       temperature: opts.temperature,
       maxTokens: opts.maxTokens,
+      usageKind: opts.kind,
     });
   }
   if (cfg.mode === "local") {
-    return localComplete(messages, {
+    const out = await localComplete(messages, {
       ...cfg,
       maxTokens: opts.maxTokens ? Math.min(opts.maxTokens, cfg.maxTokens) : cfg.maxTokens,
     });
+    void recordUsage({ kind: opts.kind, provider: "local", model: cfg.localFile, promptChars: JSON.stringify(messages).length, contextTokens: cfg.contextSize, usage: { completionTokens: Math.round(out.length / CHARS_PER_TOKEN) } }).catch(() => {});
+    return out;
   }
   // builtin (legacy, kept as a safety net) — z.ai engine with thinking fallback.
   // Multimodal content is flattened: the legacy engine is text-only.

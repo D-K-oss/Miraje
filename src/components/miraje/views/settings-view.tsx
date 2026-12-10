@@ -344,7 +344,7 @@ export function SettingsView() {
   const [activeProviderId, setActiveProviderId] = useState("");
   // engine editor (null = closed, "new" = creating, otherwise the engine being edited)
   const [editing, setEditing] = useState<ProviderEngineInfo | "new" | null>(null);
-  const [form, setForm] = useState({ name: "", baseUrl: "", apiKey: "", model: "" });
+  const [form, setForm] = useState({ name: "", baseUrl: "", apiKey: "", model: "", contextTokens: "" });
   const [formModels, setFormModels] = useState<string[]>([]);
   const [formTesting, setFormTesting] = useState(false);
   const [formSaving, setFormSaving] = useState(false);
@@ -820,14 +820,14 @@ export function SettingsView() {
 
   const openAddEngine = () => {
     setEditing("new");
-    setForm({ name: "", baseUrl: "", apiKey: "", model: "" });
+    setForm({ name: "", baseUrl: "", apiKey: "", model: "", contextTokens: "" });
     setFormModels([]);
     setFormTest(null);
   };
 
   const openEditEngine = (p: ProviderEngineInfo) => {
     setEditing(p);
-    setForm({ name: p.name, baseUrl: p.baseUrl, apiKey: "", model: p.model });
+    setForm({ name: p.name, baseUrl: p.baseUrl, apiKey: "", model: p.model, contextTokens: p.contextTokens ? String(p.contextTokens) : "" });
     // models of the ACTIVE engine come free with the engine fetch; otherwise
     // discover them on demand via Test.
     setFormModels(p.id === activeProviderId ? engine?.provider.openaiModels ?? [] : []);
@@ -881,6 +881,7 @@ export function SettingsView() {
           baseUrl: form.baseUrl,
           apiKey: form.apiKey || undefined,
           model: form.model || undefined,
+          contextTokens: form.contextTokens.trim() ? Number(form.contextTokens) : 0,
           // the FIRST engine saved becomes the active one automatically
           activate: activate || providers.length === 0,
         });
@@ -891,6 +892,7 @@ export function SettingsView() {
           baseUrl: form.baseUrl,
           apiKey: form.apiKey || undefined,
           model: form.model || undefined,
+          contextTokens: form.contextTokens.trim() ? Number(form.contextTokens) : 0,
           activate,
         });
         toast.success(`Engine “${form.name.trim()}” updated`);
@@ -1275,6 +1277,32 @@ export function SettingsView() {
                           </p>
                         )}
                       </div>
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="eng-context" className="text-xs text-muted-foreground">
+                        Context window (tokens) — leave empty to auto-detect
+                      </Label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input
+                          id="eng-context"
+                          type="number"
+                          inputMode="numeric"
+                          min={0}
+                          step={1024}
+                          placeholder="auto (128k, 200k, 1M…)"
+                          value={form.contextTokens}
+                          onChange={(e) => setForm({ ...form, contextTokens: e.target.value })}
+                          className="w-44 font-mono"
+                        />
+                        <span className="text-[11px] text-muted-foreground">
+                          Detected: {engine?.context?.tokens ? `${engine.context.tokens.toLocaleString("en-US")} tokens (${engine.context.source})` : "unknown"}
+                          {engine?.context?.learned ? " — learned from the provider's own limit error" : ""}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Miraje reads the window from the provider&apos;s model list when available, otherwise from the model name.
+                        Set it here when your endpoint does not publish it — the context bar and the agent&apos;s compaction budget use it.
+                      </p>
                     </div>
                     {formTest && (
                       <p className={cn("text-xs", formTest.ok ? "text-primary" : "text-destructive")}>

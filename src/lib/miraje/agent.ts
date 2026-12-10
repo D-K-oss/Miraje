@@ -561,6 +561,32 @@ async function pushGithubChanges(input: {
   };
 }
 
+export type ToolProfile = "default" | "github" | "download";
+
+/** The protocol text scoped to the task: a GitHub task does not need the
+ *  ~2.5k-char web-download tutorial (mail/download paragraphs), a download
+ *  task keeps everything. Smaller instructions = smaller prompt = fewer
+ *  rate-limit tokens per round on weak providers. */
+export function toolProtocolFor(profile: ToolProfile = "default"): string {
+  if (profile !== "github") return TOOL_PROTOCOL;
+  const start = TOOL_PROTOCOL.indexOf("# Web downloads");
+  const end = TOOL_PROTOCOL.indexOf("# When you get stuck");
+  const downloadsSection = start >= 0 && end > start ? TOOL_PROTOCOL.slice(start, end) : "";
+  return TOOL_PROTOCOL.replace(downloadsSection, "")
+    .replace(/^- When the user asks to download \/ fetch a file[^\n]*\n/m, "")
+    .replace(/^- When the user asks you to draft or write an email[^\n]*\n/m, "");
+}
+
+/** Tools listed in the prompt for a task profile (every tool stays callable —
+ *  an unlisted tool is simply not advertised). */
+const PROFILE_TOOLS: Record<ToolProfile, (name: string) => boolean> = {
+  default: () => true,
+  download: () => true,
+  github: (name) =>
+    name.startsWith("github_") ||
+    ["web_search", "read_page", "current_time", "create_task", "save_memory", "run_skill", "use_skill", "search_documents"].includes(name),
+};
+
 export const BUILTIN_TOOLS: Record<string, { desc: string; handler: Handler; requires?: "github" }> = {
   web_search: {
     desc: "web_search {query} — search the web (DuckDuckGo by default) and return top results with snippets.",
@@ -2374,7 +2400,7 @@ export function extractDraftedCalls(text: string): ToolCall[] {
 /* Prompt helpers                                                      */
 /* ------------------------------------------------------------------ */
 
-export async function buildToolsPrompt(enabled: boolean): Promise<string> {
+export async function buildToolsPrompt(enabled: boolean, profile: ToolProfile = "default"): Promise<string> {
   if (!enabled) {
     return "Tool use is disabled in this session. Answer directly from your knowledge.";
   }
@@ -2386,8 +2412,9 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
   } catch {
     /* github lib unavailable */
   }
+  const shown = PROFILE_TOOLS[profile] ?? PROFILE_TOOLS.default;
   const lines = Object.entries(BUILTIN_TOOLS)
-    .filter(([, t]) => !t.requires || (t.requires === "github" && githubConnected))
+    .filter(([name, t]) => shown(name) && (!t.requires || (t.requires === "github" && githubConnected)))
     .map(([, t]) => `- ${t.desc}`);
   let catalog = "";
   try {
@@ -2430,7 +2457,7 @@ export async function buildToolsPrompt(enabled: boolean): Promise<string> {
       ].join("\n")
     : "";
   return [
-    TOOL_PROTOCOL,
+    toolProtocolFor(profile),
     "Built-in tools:",
     ...lines,
     githubBlock,

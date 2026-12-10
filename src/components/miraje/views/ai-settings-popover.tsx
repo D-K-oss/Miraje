@@ -113,6 +113,7 @@ export function AiSettingsPopover() {
   const [saving, setSaving] = useState(false);
   const [agent, setAgent] = useState<AgentState>(DEFAULTS);
   const [engineLine, setEngineLine] = useState("");
+  const [contextLine, setContextLine] = useState("");
   const [pos, setPos] = useState<PanelPos>(() => {
     if (typeof window === "undefined") return { x: 0, y: 0, w: 360 };
     const saved = loadPos();
@@ -142,6 +143,11 @@ export function AiSettingsPopover() {
       savedRef.current = next;
       setAgent(next);
       setEngineLine(engineSummary(info));
+      setContextLine(
+        info.context?.tokens
+          ? `${info.context.tokens.toLocaleString("en-US")} tokens (${info.context.source}${info.context.learned ? ", learned from the provider's limit error" : ""})`
+          : ""
+      );
       setLoaded(true);
     } catch {
       toast.error("Could not load AI settings");
@@ -400,17 +406,17 @@ export function AiSettingsPopover() {
                     <span className="text-[11px] font-medium text-primary">{agent.maxTokens.toLocaleString()}</span>
                   </div>
                   <Slider
-                    value={[agent.maxTokens]}
-                    min={512}
-                    max={32768}
-                    step={512}
-                    onValueChange={([v]) => dragTemp({ maxTokens: v })}
-                    onValueCommit={(v) => save({ maxTokens: v[0] }, `Output tokens: ${v[0].toLocaleString()}`)}
+                    value={[Math.max(0, Math.min(100, Math.round(10 * Math.log2(Math.max(512, agent.maxTokens) / 512))))]}
+                    min={0}
+                    max={100}
+                    step={1}
+                    onValueChange={([v]) => dragTemp({ maxTokens: Math.max(512, Math.round((512 * 2 ** (v / 10)) / 256) * 256) })}
+                    onValueCommit={(v) => save({ maxTokens: Math.max(512, Math.round((512 * 2 ** (v[0] / 10)) / 256) * 256) }, `Output tokens: ${Math.max(512, Math.round((512 * 2 ** (v[0] / 10)) / 256) * 256).toLocaleString()}`)}
                     aria-label="Output tokens"
                     className="py-1"
                   />
                   <p className="text-[10px] text-muted-foreground">
-                    Per-reply token budget. Reasoning models need headroom (8k+) to fit thinking + tool calls.
+                    Per-reply token budget (512 – 262k, logarithmic — the provider&apos;s own limit is the ceiling). Reasoning models need headroom (8k+) to fit thinking + tool calls.
                   </p>
                 </div>
 
@@ -434,6 +440,11 @@ export function AiSettingsPopover() {
                   />
                   <p className="text-[10px] text-muted-foreground">
                     How many past messages are sent. 0 = the model profile&apos;s default. Bigger = coherent long tasks, more tokens.
+                    {contextLine ? (
+                      <>
+                        {" "}Model window: <span className="text-foreground/80">{contextLine}</span> — set it per engine in Settings → AI engine.
+                      </>
+                    ) : null}
                   </p>
                 </div>
               </div>

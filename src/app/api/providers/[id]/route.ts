@@ -22,6 +22,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       apiKey: typeof b.apiKey === "string" && b.apiKey !== "" ? b.apiKey : undefined,
       model: typeof b.model === "string" ? b.model : undefined,
       maxTokens: typeof b.maxTokens === "number" ? b.maxTokens : undefined,
+      contextTokens: typeof b.contextTokens === "number" ? b.contextTokens : undefined,
     });
     if (b.activate) await activateProviderProfile(id);
     return NextResponse.json({ provider: updated });

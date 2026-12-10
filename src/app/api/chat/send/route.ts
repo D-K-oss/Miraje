@@ -1,3 +1,4 @@
+import { learnContextFromError, detectContext, recordUsage, cachedPricing, setUsageContext, clearUsageContext, budgetCharsFor, CHARS_PER_TOKEN, type UsageBreakdown } from "@/lib/miraje/context";
 import { NextRequest } from "next/server";
 import fsp from "node:fs/promises";
 import { db } from "@/lib/db";
@@ -21,10 +22,10 @@ import { searchWeb } from "@/lib/miraje/search";
 import { retrieveDocs, formatDocContext } from "@/lib/miraje/retrieval";
 import { describeImage } from "@/lib/miraje/extract";
 import { buildToolsPrompt, extractToolCalls, extractDraftedCalls, isGithubWriteTask, isGithubPrTask, runToolCall, canonicalToolName, type ToolCall, type ToolOutcome } from "@/lib/miraje/agent";
-import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, recordPendingGithubFiles, githubWorkLogContext, prepareRepoContext, salvageCutOffPush, parkChatDraftedFiles, normalizeRepoRef } from "@/lib/miraje/github";
+import { setGithubChatContext, finishIssueTasksForSession, recordGithubWork, recordPendingGithubFiles, githubWorkLogContext, prepareRepoContext, salvageCutOffPush, parkChatDraftedFiles, normalizeRepoRef, autoOpenPrsForBranches, recoverInterruptedGithubWork } from "@/lib/miraje/github";
 import { setDownloadSessionContext } from "@/lib/miraje/download";
 import { learnFromExchange } from "@/lib/miraje/learning";
-import { getAgentEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, registerRun, unregisterRun, RUN_WATCH_KEEPALIVE_MS, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
+import { getAgentEffort, effortPlan, normalizeChatEffort, getApiPacingMs, getAgentMaxTokensFloor, getAgentMaxHistory, isChatStopRequested, clearChatStop, registerRun, unregisterRun, RUN_WATCH_KEEPALIVE_MS, HARD_ROUND_CAP, HARD_RUN_CEILING_MS } from "@/lib/miraje/agent-config";
 import { buildAutoSkillContext } from "@/lib/miraje/skills";
 import { KNOWN_FILE_EXT_RE } from "@/lib/miraje/download";
 import { buildActivityCards, extractLiveCodeDraft, liveCodeCard, WEB_PAGE_TOOLS } from "@/lib/miraje/activity";
@@ -54,6 +55,22 @@ const RATE_LIMIT_RE = /rate.?limit|too many requests|429\b|quota|overload|server
  * of dying (long tool-heavy tasks hit this on small-context models). */
 const CONTEXT_LEN_RE =
   /context length|context window|context_length|too many tokens|token limit|maximum.*tokens|tokens.*exceed|exceeds.*context|prompt is too long|input too long|reduce the (?:size|length)|maximum context|max_tokens must be/i;
+
+/* ADAPTIVE CONTEXT BUDGET — the loop keeps the prompt inside the model's
+ * real context window (resolved by lib/miraje/context: manual setting, local
+ * size, provider /models metadata, a limit learned from the provider's own
+ * error, model name, or a 128k default). No artificial cap: a 1M-token model
+ * gets a 1M-token budget; the compaction only protects models whose window
+ * is genuinely smaller than the conversation. */
+/** Read-result caps scale with the context budget (a 26k-char read is 7k
+ *  tokens — on a 32k model three of them fill the window). */
+function readCapsForBudget(budgetChars: number, scale = 1): { big: number; std: number } {
+  const k = Math.max(0.5, Math.min(1, scale));
+  return {
+    big: Math.floor(Math.max(6_000, Math.min(60_000, budgetChars / 8)) * k),
+    std: Math.floor(Math.max(3_000, Math.min(12_000, budgetChars / 30)) * k),
+  };
+}
 
 /** Retry transient provider failures so one blip doesn't kill the whole task.
  * FAIL-SAFE: when a round has already EMITTED text to the user's screen, a
@@ -447,6 +464,7 @@ export async function POST(req: NextRequest) {
 
       // GitHub activity rows link back to the chat that triggered them.
       setGithubChatContext(sessionId);
+      setUsageContext(sessionId, "chat");
       // Download progress cards tag with the session that started them.
       setDownloadSessionContext(sessionId);
 
@@ -598,7 +616,7 @@ export async function POST(req: NextRequest) {
                   },
                   { role: "user", content: finalUserContent.slice(0, 500) },
                 ],
-                { thinking: false, maxTokens: 30 }
+                { thinking: false, maxTokens: 30, kind: "title" }
               );
               const clean = title.replace(/^["'\s]+|["'\s.]+$/g, "").slice(0, 60);
               if (clean) {
@@ -876,9 +894,25 @@ ${capped}`
           /* the context is an accelerator, never a blocker */
         }
 
+        // Task-scoped prompt: a GitHub task gets the GitHub tool catalog without
+        // the download/mail tutorial (≈3.5k chars less per round); download
+        // tasks and everything else keep the full protocol.
+        const taskProfile: "default" | "github" | "download" = /\b(down(?:load|fetch)|grab|save|\.zip|\.stl|\.mp4|\.pdf|video|torrent|dataset)\b/i.test(finalUserContent || "")
+          ? "download"
+          : /\bgithub\b|pull request|\bpr\b|repositor|\bcommit|\bbranch|\bfork\b|merge|changelog/i.test(finalUserContent || "") ||
+              /[\w.-]+\/[\w.-]+/.test(finalUserContent || "")
+            ? "github"
+            : "default";
+        /* ------------------------- agent loop ------------------------- */
+        // Effort: the chat's own selector (default | none | medium | high)
+        // layered on the global Task-effort setting. "infinite"/"high" have
+        // NO round cap and NO time ceiling — the loop runs until the task is
+        // done, the user presses Stop, or the client-gone guard ends it.
+        const effort = await getAgentEffort();
+        const plan = effortPlan(normalizeChatEffort(session.effort), effort, await getAgentMaxTokensFloor().catch(() => 8192));
         const [system, toolsPrompt] = await Promise.all([
           buildSystemPrompt(session.persona, session.systemPrompt, true),
-          buildToolsPrompt(toolsEnabled),
+          buildToolsPrompt(toolsEnabled, taskProfile),
         ]);
         // AI-settings overrides: chat history depth (0 = profile default).
         const agentMaxHistory = await getAgentMaxHistory().catch(() => 0);
@@ -886,6 +920,7 @@ ${capped}`
 
         const llmMessages: LlmMessage[] = [
           { role: "system", content: system },
+          ...(plan.instruction ? [{ role: "system" as const, content: plan.instruction }] : []),
           ...(searchContext ? [{ role: "system" as const, content: searchContext }] : []),
           ...(docContext ? [{ role: "system" as const, content: docContext }] : []),
           ...(attachmentContext ? [{ role: "system" as const, content: attachmentContext }] : []),
@@ -911,11 +946,7 @@ ${capped}`
         ];
 
         /* ------------------------- agent loop ------------------------- */
-        // Effort setting: how many tool rounds the agent may spend on this
-        // task. "infinite" keeps going until the model is done or the user
-        // presses Stop (HARD_ROUND_CAP is the absolute safety ceiling).
-        const effort = await getAgentEffort();
-        // Deep Search earns a larger tool budget so the agent can actually
+                // Deep Search earns a larger tool budget so the agent can actually
         // investigate instead of answering from the pre-search alone.
         const deepMinRounds = session.deepSearch ? 12 : 0;
         // FAIL-SAFE — round-limit extension for GitHub work: a heavy repo
@@ -924,12 +955,10 @@ ${capped}`
         // NOT on GitHub yet, the loop grants extra rounds (see the grant in
         // the loop body) instead of wrapping up with "what remains" — the
         // "it kept saying it would do it next, no PR ever appeared" failure.
-        let roundLimit = Math.min(
-          effort.maxRounds === null ? HARD_ROUND_CAP : Math.max(effort.maxRounds, deepMinRounds),
-          HARD_ROUND_CAP
-        );
+        let roundLimit = plan.unlimited ? Number.POSITIVE_INFINITY : Math.min(Math.max(plan.rounds ?? 10, deepMinRounds), HARD_ROUND_CAP);
         let roundExtensions = 0; // grants already spent
-        const maxRoundExtensions = ghHeavy ? 2 : 1;
+        const maxRoundExtensions = plan.unlimited ? Number.POSITIVE_INFINITY : ghHeavy ? 2 : 1;
+        const MAX_VERIFY_GATES = plan.unlimited ? 4 : 2;
         let roundsUsed = 0;
         let usedTools = 0;
         let stoppedByUser = false;
@@ -977,6 +1006,10 @@ ${capped}`
                 why: "one call = branch + commits + verified PR",
               };
         let ceilingAnnounced = false; // wall-clock budget exhausted (wrap-up)
+        let ceilingWriteUsed = false; // the one push still allowed at the ceiling
+        // GitHub write tasks get a longer ceiling: rate-limit backoffs alone
+        // can eat an hour, and a task that is still working must not be cut.
+        const runCeilingMs = plan.unlimited ? Number.POSITIVE_INFINITY : ghWriteTask || ghPrTask ? 2 * 60 * 60_000 : HARD_RUN_CEILING_MS;
         const ghRepoOf = (args: Record<string, unknown>): string => {
           const raw =
             (typeof args.repo === "string" && args.repo) ||
@@ -1202,24 +1235,51 @@ ${capped}`
         // Long GitHub runs survive more compactions than the old fixed 4:
         // heavy-repo exploration reads a lot, and dying at compaction #5 with
         // a PR half-open was exactly the "stops for no reason" pattern.
-        const maxContextCompactions = ghWriteTask || ghPrTask ? 8 : 4;
-        /** Drop the OLDEST in-loop tool exchanges (kept as a one-line digest)
-         *  so the prompt fits small context windows. System blocks and the
-         *  most recent exchanges are always kept. */
-        const compactContext = () => {
+        const maxContextCompactions = plan.unlimited ? Number.POSITIVE_INFINITY : ghWriteTask || ghPrTask ? 12 : 6;
+        // The model's real context window (manual setting / local size /
+        // provider metadata / learned limit / model name / 128k default).
+        const contextInfo = await detectContext({ mode: providerCfg.mode, baseUrl: providerCfg.baseUrl, apiKey: providerCfg.apiKey, model: providerCfg.model, contextSize: providerCfg.contextSize }).catch(() => null);
+        /* ADAPTIVE CONTEXT BUDGET — the loop keeps the prompt inside a char
+         * budget so small-context providers never see a 600k-char prompt
+         * (heavy-repo reads are huge; the old 600k proactive threshold was
+         * reached only after the provider had already 400'd). The budget
+         * starts conservative for a 128k model and LEARNS the real limit from
+         * the provider's own "context length" error (most state the number). */
+        let contextBudgetChars = budgetCharsFor(contextInfo?.tokens || 131_072);
+        const contextLabel = () => (contextInfo ? `${contextInfo.tokens.toLocaleString("en-US")} tokens (${contextInfo.source})` : "unknown");
+        /** Drop the OLDEST in-loop tool exchanges (kept as a one-line digest
+         *  with the files they touched) so the prompt fits small context
+         *  windows. System blocks and the newest exchanges within ~45% of the
+         *  budget are always kept (at least 2, at most 14). */
+        const compactContext = (tight = false) => {
           const sysEnd = llmMessages.findIndex((m) => m.role !== "system");
           const tailStart = Math.max(baseLen, sysEnd < 0 ? 0 : sysEnd);
           const tailArr = llmMessages.slice(tailStart);
-          const KEEP_TAIL = 8;
-          if (tailArr.length > KEEP_TAIL) {
-            const dropped = tailArr.slice(0, tailArr.length - KEEP_TAIL);
-            const kept = tailArr.slice(-KEEP_TAIL);
+          const keepBytes = Math.floor(contextBudgetChars * (tight ? 0.3 : 0.45));
+          let keptBytes = 0;
+          let keepN = 0;
+          for (let i = tailArr.length - 1; i >= 0; i--) {
+            const c = typeof tailArr[i].content === "string" ? tailArr[i].content.length : 0;
+            if (keepN >= 2 && keptBytes + c > keepBytes) break;
+            if (keepN >= 14) break;
+            keptBytes += c;
+            keepN++;
+          }
+          if (tailArr.length > keepN) {
+            const dropped = tailArr.slice(0, tailArr.length - keepN);
+            const kept = tailArr.slice(-keepN);
             const digest = dropped
               .map((m) => {
                 const c = typeof m.content === "string" ? m.content : "";
                 if (m.role === "assistant") {
                   const tm = c.match(/"name"\s*:\s*"([\w.-]+)"/);
                   return tm ? `- called ${tm[1]}` : "- (assistant step)";
+                }
+                const tool = c.match(/^TOOL RESULT for ([\w-]+) \(ok=(\w+)\)/);
+                if (tool) {
+                  const files = [...c.matchAll(/^(?:FILE|File) ([^ @\n]+) @/gm)].map((x) => x[1]);
+                  const uniq = [...new Set(files)].slice(0, 6);
+                  return `- ${tool[2] === "true" ? "read" : "FAILED call"} ${tool[1]}${uniq.length ? ` → ${uniq.join(", ")} (content dropped — re-read a range if needed)` : ""}`;
                 }
                 const first = c.split("\n").find((l) => l.trim());
                 return `- ${(first ?? "").slice(0, 110)}`;
@@ -1235,11 +1295,28 @@ ${capped}`
               },
               ...kept
             );
-          } else if (baseLen - Math.max(sysEnd, 0) > 4) {
-            // Overflow comes from the chat history itself — keep the newest turns.
+          }
+          // A single huge tool result (a 20k-char file read) can exceed the
+          // whole keep budget by itself — truncate the kept results instead
+          // of leaving the prompt over the limit (compaction was a no-op
+          // whenever the tail held only 1-2 giant messages).
+          const perMsg = Math.max(2_000, Math.floor((keepBytes * 2) / Math.max(1, keepN)));
+          for (let i = tailStart; i < llmMessages.length; i++) {
+            const m = llmMessages[i];
+            const c = typeof m.content === "string" ? m.content : "";
+            if (c.length > perMsg && /^TOOL RESULT for /.test(c)) {
+              llmMessages[i] = {
+                role: "user",
+                content: c.slice(0, perMsg) + `\n[CONTENT TRUNCATED to ${Math.round(perMsg / 1000)}k chars by context compaction — re-read the exact range you need with github_read_file start/end before editing]`,
+              };
+            }
+          }
+          // Still over budget → the overflow comes from the chat history
+          // itself (long conversations): keep only the newest turns.
+          if (llmChars() > contextBudgetChars * 0.9 && baseLen - Math.max(sysEnd, 0) > 2) {
             const sysEndSafe = sysEnd < 0 ? 0 : sysEnd;
             const histLen = baseLen - sysEndSafe;
-            const keptHist = llmMessages.slice(sysEndSafe, baseLen).slice(-4);
+            const keptHist = llmMessages.slice(sysEndSafe, baseLen).slice(-2);
             llmMessages.splice(sysEndSafe, histLen, ...keptHist);
             baseLen = sysEndSafe + keptHist.length;
           }
@@ -1330,6 +1407,7 @@ ${capped}`
           textIsReasoning: boolean;
           stopped: boolean;
           finishReason?: string;
+          usage?: UsageBreakdown;
         }> => {
           const prefix = clientBubble; // narration from earlier rounds
           let roundText = "";
@@ -1395,6 +1473,7 @@ ${capped}`
               textIsReasoning: Boolean(res.textIsReasoning),
               stopped: false,
               finishReason: res.finishReason,
+              usage: res.usage,
             };
           } catch (err) {
             if (stopController.signal.aborted && isChatStopRequested(sessionId)) {
@@ -1402,6 +1481,83 @@ ${capped}`
               return { text: roundText, reasoning: "", textIsReasoning: false, stopped: true };
             }
             throw err;
+          }
+        };
+
+        /* LAST-CHANCE WRITE ROUND — the provider keeps failing and the task
+         * is about to die with NOTHING on GitHub. Before giving up, the loop
+         * compacts the context hard and gives the model ONE minimal round to
+         * push the change (the smaller prompt also survives token-based rate
+         * limits and timeouts the big prompt could not). Returns true when a
+         * write landed; the loop then continues normally. */
+        let lastChanceRounds = 0;
+        const lastChanceWriteRound = async (): Promise<boolean> => {
+          lastChanceRounds++;
+          try {
+            compactContext(true);
+            llmMessages.push({
+              role: "user",
+              content:
+                `[LAST CHANCE] The provider kept failing and this task is about to be interrupted with NOTHING on GitHub yet. The context above was compacted. ` +
+                `You have ONE reply: push your change to GitHub NOW as a single \`\`\`tool block — ${ghWriteRecipe().json} ` +
+                `(copy the "old" lines from the file content still visible above; a new file → github_commit_files with its full content). ` +
+                `No narration, no plan, no reasoning — ONLY the tool call. If you genuinely have no code ready, reply with exactly: NOT READY: <the single next step>.`,
+            });
+            pushStatus({ phase: "thinking", detail: "last-chance write round — pushing the change with a compact context" });
+            let text = "";
+            try {
+              const r = await streamRound();
+              if (r.stopped) return false;
+              text = r.text;
+            } catch {
+              // The compact prompt failed too — one retry after a short pause.
+              await abortableSleep(1500, sessionId);
+              const r = await streamRound();
+              if (r.stopped) return false;
+              text = r.text;
+            }
+            const parsed = extractToolCalls(text);
+            let name = parsed.calls[0]?.name ?? "";
+            let args: Record<string, unknown> | undefined = parsed.calls[0]?.args;
+            if (!name && parsed.truncated) {
+              const salv = salvageCutOffPush(text);
+              if (salv) {
+                name = salv.name;
+                args = salv.args;
+              }
+            }
+            llmMessages.push({ role: "assistant", content: text });
+            const canon = name ? canonicalToolName(name) : "";
+            if (!name || (!GH_WRITE_TOOLS.has(canon) && canon !== "github_create_branch")) return false;
+            const safeArgs = args ?? {};
+            push("tool", { id: `last${roundsUsed}`, name: `${name} (last-chance push)`, args: safeArgs });
+            noteToolStart(`last${roundsUsed}`, `${name} (last-chance push)`, safeArgs);
+            let outcome: ToolOutcome;
+            try {
+              outcome = await runToolCall({ name, args: safeArgs, raw: "" });
+            } catch (err) {
+              outcome = { ok: false, summary: "last-chance call crashed", payload: `Tool failed: ${err instanceof Error ? err.message : String(err)}` };
+            }
+            noteGithubCall(name, safeArgs, outcome);
+            roundsUsed++;
+            usedTools = roundsUsed;
+            consecutiveFailures = outcome.ok ? 0 : consecutiveFailures + 1;
+            try {
+              logStep(`${name} (last-chance push)`, outcome.ok, outcome.summary);
+            } catch {
+              /* log is decoration */
+            }
+            noteToolEnd(`last${roundsUsed}`, outcome.ok, outcome.summary);
+            push("tool_result", { id: `last${roundsUsed}`, ok: outcome.ok, summary: outcome.summary, source: name });
+            llmMessages.push({
+              role: "user",
+              content:
+                `TOOL RESULT for ${name} (ok=${outcome.ok}):\n${outcome.payload.slice(0, 7000)}\n\n` +
+                `Continue the task: if this landed, verify it (github_verify_pr / github_list_prs) and finish; if it failed, read the error and fix its cause once.`,
+            });
+            return Boolean(outcome.ok);
+          } catch {
+            return false;
           }
         };
 
@@ -1414,7 +1570,7 @@ ${capped}`
         const pacingMs = await getApiPacingMs().catch(() => 0);
         // Output-token floor for agent rounds (AI settings; reasoning models
         // need headroom for thinking + the tool call in one reply).
-        const tokensFloor = await getAgentMaxTokensFloor().catch(() => 8192);
+        const tokensFloor = plan.tokensFloor;
 
         for (;;) {
           if (isChatStopRequested(sessionId)) {
@@ -1445,13 +1601,18 @@ ${capped}`
           // run for hours inside a self-hosted container. At the ceiling the
           // model gets ONE wrap-up instruction; a tool call after it hits the
           // round-limit path below and forces the final answer.
-          if (!ceilingAnnounced && Date.now() - runStartedAt > HARD_RUN_CEILING_MS) {
+          // GitHub write tasks get a longer ceiling (rate-limit backoffs alone
+          // can eat an hour) and may still spend ONE tool call on the push.
+          if (!ceilingAnnounced && Date.now() - runStartedAt > runCeilingMs) {
             ceilingAnnounced = true;
+            const pushPending = (ghWriteTask || ghPrTask) && !ghWriteOk;
             llmMessages.push({
               role: "user",
               content:
-                `[TIME BUDGET] This run has reached its maximum wall-clock time (45 min). ` +
-                `Stop calling tools NOW and write your final answer: report exactly what was COMPLETED (with concrete links/IDs — PR #, commit SHA) and clearly list what remains unfinished. No tool block.`,
+                `[TIME BUDGET] This run has reached its maximum wall-clock time (${Math.round(runCeilingMs / 60_000)} min). ` +
+                (pushPending
+                  ? `The change is NOT on GitHub yet. Your NEXT reply must be the push itself — ONE \`\`\`tool block: ${ghWriteRecipe().json} — nothing else. After it lands, write the final report.`
+                  : `Stop calling tools NOW and write your final answer: report exactly what was COMPLETED (with concrete links/IDs — PR #, commit SHA) and clearly list what remains unfinished. No tool block.`),
             });
             pushStatus({ phase: "thinking", detail: "run time budget reached — wrapping up" });
           }
@@ -1463,10 +1624,10 @@ ${capped}`
           runSnap.updatedAt = Date.now();
           // FAIL-SAFE — proactive compaction: keep the prompt inside small
           // context windows before the provider rejects it with a 400.
-          if (llmChars() > 600_000 && contextCompactions < maxContextCompactions) {
+          if (llmChars() > contextBudgetChars && contextCompactions < maxContextCompactions) {
             contextCompactions++;
             compactContext();
-            pushStatus({ phase: "thinking", detail: "context window nearly full — compacting earlier steps" });
+            pushStatus({ phase: "thinking", detail: `context window nearly full — compacting earlier steps (${Math.round(llmChars() / 1000)}k chars)` });
           }
           if (pacingMs > 0 && roundsUsed + truncRetries + lengthContinues > 0) {
             // The provider layer enforces the pause; this tells the user why
@@ -1497,12 +1658,39 @@ ${capped}`
           let finishReason: string | undefined;
           let roundReasoning = "";
           let roundTextIsReasoning = false;
+          // Live context bar: how much of the model's window this prompt uses.
+          push("context", {
+            usedTokens: Math.round(llmChars() / CHARS_PER_TOKEN),
+            limitTokens: contextInfo?.tokens ?? 0,
+            source: contextInfo?.source ?? "default",
+            learned: Boolean(contextInfo?.learned),
+          });
+          const promptCharsThisRound = llmChars();
           try {
             const round = await streamRound();
             reply = round.text;
             finishReason = round.finishReason;
             roundReasoning = round.reasoning;
             roundTextIsReasoning = round.textIsReasoning;
+            // Token accounting for the session panel + the context bar at rest.
+            if (round.usage?.promptTokens || promptCharsThisRound) {
+              void cachedPricing(providerCfg.baseUrl, providerCfg.model)
+                .then((pricing) =>
+                  recordUsage({
+                    sessionId,
+                    kind: "chat",
+                    provider: providerCfg.mode,
+                    model: providerCfg.mode === "local" ? providerCfg.localFile : providerCfg.model,
+                    promptChars: promptCharsThisRound,
+                    contextTokens: contextInfo?.tokens ?? 0,
+                    usage: round.usage,
+                    promptUsd: pricing?.promptUsd,
+                    completionUsd: pricing?.completionUsd,
+                    cachedUsd: pricing?.cachedUsd,
+                  })
+                )
+                .catch(() => {});
+            }
             if (round.stopped) {
               stoppedByUser = true;
               finalAnswer = round.text;
@@ -1514,21 +1702,41 @@ ${capped}`
             // oldest tool exchanges and retry (never kill the task for size).
             if (CONTEXT_LEN_RE.test(errMsg) && contextCompactions < maxContextCompactions) {
               contextCompactions++;
-              compactContext();
-              pushStatus({ phase: "thinking", detail: "context limit hit — compacting earlier steps" });
+              // LEARN the provider's real context limit from its own error.
+              contextBudgetChars = await learnContextFromError(errMsg, contextBudgetChars, providerCfg.mode === "local" ? providerCfg.localFile : providerCfg.model);
+              if (contextInfo) {
+                contextInfo.tokens = Math.round(contextBudgetChars / (CHARS_PER_TOKEN * 0.72));
+                contextInfo.source = "learned";
+                contextInfo.learned = true;
+              }
+              compactContext(true);
+              pushStatus({ phase: "thinking", detail: `context limit hit — budget ${Math.round(contextBudgetChars / 1000)}k chars — compacting earlier steps` });
               continue;
             }
             providerFailures++;
             // FAIL-SAFE — rate limit / overload: auto-resume with a growing
-            // backoff (30s → 60s → 120s → 240s). The task stays alive — the
+            // backoff (30s → 60s → … → 10 min). The task stays alive — the
             // wait is invisible to the model (nothing is pushed), so it
-            // continues exactly where it was when the limit struck.
-            if (RATE_LIMIT_RE.test(errMsg) && rateLimitWaits < 4) {
+            // continues exactly where it was when the limit struck. GitHub
+            // write tasks endure far more waits (a PR must not die because a
+            // free endpoint was busy for ten minutes).
+            const maxRateWaits = plan.unlimited ? Number.POSITIVE_INFINITY : ghWriteTask || ghPrTask ? 10 : 4;
+            if (RATE_LIMIT_RE.test(errMsg) && rateLimitWaits < maxRateWaits) {
               rateLimitWaits++;
-              const waitMs = Math.min(240_000, 30_000 * 2 ** (rateLimitWaits - 1));
+              // Honor a provider-stated cooldown ("enforces ~2s between
+              // requests") — never wait a minute when the limit says seconds.
+              const stated = errMsg.match(/enforces ~(\d+)s/)?.[1];
+              const baseWait = Math.min(600_000, Math.max(5_000, stated ? Number(stated) * 1000 : ghWriteTask || ghPrTask ? 30_000 : 30_000));
+              const waitMs = Math.min(600_000, baseWait * 2 ** (rateLimitWaits - 1));
+              // Token-per-minute limits: a smaller prompt fits the limit —
+              // compact once when the prompt is large and the limit persists.
+              if (rateLimitWaits >= 2 && llmChars() > contextBudgetChars * 0.5 && contextCompactions < maxContextCompactions) {
+                contextCompactions++;
+                compactContext();
+              }
               pushStatus({
                 phase: "thinking",
-                detail: `rate-limited — auto-resuming in ${Math.round(waitMs / 1000)}s (attempt ${rateLimitWaits}/4)`,
+                detail: `rate-limited — auto-resuming in ${Math.round(waitMs / 1000)}s (attempt ${rateLimitWaits}/${maxRateWaits})`,
               });
               await abortableSleep(waitMs, sessionId);
               if (isChatStopRequested(sessionId)) {
@@ -1537,7 +1745,23 @@ ${capped}`
               }
               continue;
             }
-            if (providerFailures <= 4) {
+            // LAST CHANCE — the task is about to die with nothing on GitHub:
+            // one compact-context round that only asks for the push.
+            if (
+              (ghWriteTask || ghPrTask) &&
+              !ghPrProof &&
+              toolsEnabled &&
+              lastChanceRounds < (plan.unlimited ? 4 : 2) &&
+              !isChatStopRequested(sessionId) &&
+              providerFailures >= 3
+            ) {
+              const landed = await lastChanceWriteRound();
+              if (landed) {
+                providerFailures = 0;
+                continue;
+              }
+            }
+            if (providerFailures <= (plan.unlimited ? 12 : 4)) {
               // Keep the task alive — the note tells the model to CONTINUE,
               // never to wrap up early (a wrap-up hint made weak models
               // abandon half-done GitHub work in the past).
@@ -1573,7 +1797,7 @@ ${capped}`
           ) {
             roundExtensions++;
             const ghGrant = ghHeavy ? GH_ROUND_GRANT_HEAVY : GH_ROUND_GRANT;
-            roundLimit = Math.min(roundLimit + ghGrant, HARD_ROUND_CAP);
+            roundLimit = plan.unlimited ? roundLimit : Math.min(roundLimit + ghGrant, HARD_ROUND_CAP);
             llmMessages.push({ role: "assistant", content: reply });
             llmMessages.push({
               role: "user",
@@ -1600,7 +1824,12 @@ ${capped}`
           // Round budget exhausted but the model still wants tools → force a
           // wrap-up answer instead of silently dropping the tool call.
           // (Also fires when the wall-clock ceiling was announced.)
-          if (calls.length && toolsEnabled && (roundsUsed >= roundLimit || ceilingAnnounced)) {
+          // At the time ceiling a GitHub write task that has not landed its
+          // change may still spend ONE tool call — the push itself.
+          const ceilingWriteCall =
+            ceilingAnnounced && !ceilingWriteUsed && (ghWriteTask || ghPrTask) && !ghWriteOk && GH_WRITE_TOOLS.has(canonicalToolName(calls[0].name));
+          if (ceilingWriteCall) ceilingWriteUsed = true;
+          if (calls.length && toolsEnabled && !ceilingWriteCall && (roundsUsed >= roundLimit || ceilingAnnounced)) {
             llmMessages.push({ role: "assistant", content: reply });
             llmMessages.push({
               role: "user",
@@ -1881,7 +2110,7 @@ ${capped}`
               toolsEnabled &&
               roundsUsed < roundLimit &&
               !stoppedByUser &&
-              verifyGates < 2 &&
+              verifyGates < MAX_VERIFY_GATES &&
               ghWriteTask &&
               !ghWriteOk
             ) {
@@ -1908,7 +2137,7 @@ ${capped}`
               toolsEnabled &&
               roundsUsed < roundLimit &&
               !stoppedByUser &&
-              verifyGates < 2 &&
+              verifyGates < MAX_VERIFY_GATES &&
               ghPrTask &&
               !ghPrProof &&
               (ghToolTouched || ghWriteTask)
@@ -2035,6 +2264,24 @@ ${capped}`
           // ---- GitHub side effects: work log, pending-file recovery, branch
           // tracking and gate bookkeeping (shared with the drafted-step path).
           noteGithubCall(call.name, call.args ?? {}, outcome);
+          // Repo map on the FIRST github call of a run whose repo was unknown
+          // when the run started ("fix my repo" without a name): the map +
+          // heavy-repo budgets join the context now, for THIS run.
+          if (!ghMapContext && (ghWriteTask || ghPrTask || ghPrProof) && /^github_/i.test(call.name) && ghLastRepo) {
+            try {
+              const prep = await prepareRepoContext(sessionId, finalUserContent || "");
+              if (prep.mapContext) {
+                ghMapContext = prep.mapContext;
+                ghHeavy = prep.heft?.heavy ?? false;
+                ghMapFiles = prep.heft?.files ?? 0;
+                llmMessages.splice(baseLen, 0, { role: "system", content: prep.mapContext });
+                baseLen++;
+                pushStatus({ phase: "thinking", detail: `repo map ready — ${ghMapFiles} files${ghHeavy ? " (heavy-repo mode)" : ""}` });
+              }
+            } catch {
+              /* the map is an accelerator, never a blocker */
+            }
+          }
           // ---- live activity cards: pages read (with a screenshot), code
           // written, GitHub operations — the visible "what it's doing" trail.
           try {
@@ -2110,13 +2357,15 @@ ${capped}`
           // made heavy-repo commits impossible. Everything else stays 9k so
           // noisy results don't bloat the context.
           const ghCanon = canonicalToolName(call.name);
-          const payloadCap = GH_BIG_PAYLOAD_TOOLS.has(ghCanon) ? GH_PAYLOAD_CAP_BIG : GH_PAYLOAD_CAP_STD;
+          const caps = readCapsForBudget(contextBudgetChars, plan.readScale);
+          const payloadCap = GH_BIG_PAYLOAD_TOOLS.has(ghCanon) ? caps.big : caps.std;
+          const capNotice = outcome.payload.length > payloadCap ? `\n[RESULT TRUNCATED to ${Math.round(payloadCap / 1000)}k chars — ask for a narrower range (github_read_file start/end) or fewer files]` : "";
           llmMessages.push({
             role: "user",
             content:
-              `TOOL RESULT for ${call.name} (ok=${outcome.ok}):\n${outcome.payload.slice(0, payloadCap)}\n\n` +
+              `TOOL RESULT for ${call.name} (ok=${outcome.ok}):\n${outcome.payload.slice(0, payloadCap)}${capNotice}\n\n` +
               `Continue. If you now have everything needed, write your final answer in Markdown — no tool block unless another call is truly necessary. ` +
-              `If the result is an error, fix the cause and retry rather than giving up (rounds used: ${roundsUsed}/${effort.value === "infinite" ? "∞" : roundLimit}).` +
+              `If the result is an error, fix the cause and retry rather than giving up (rounds used: ${roundsUsed}/${plan.unlimited ? "∞" : roundLimit}).` +
               (consecutiveFailures >= 2 ? `\n\n${ghFailures >= 2 ? GH_STUCK_NUDGE : STUCK_NUDGE}` : "") +
               // READING BUDGET — the "reads forever, never commits" course
               // correction: a GitHub WRITE task that spent its read budget with
@@ -2154,6 +2403,15 @@ ${capped}`
         // (and skip the learning pass — the exchange never completed).
         if (clientAbandoned) {
           finishRun("stopped", "client disconnected");
+          if ((ghWriteTask || ghPrTask) && ghWriteOk && !ghPrProof) {
+            let repoHint = "";
+            try {
+              repoHint = ghLastRepo ? normalizeRepoRef(ghLastRepo) : "";
+            } catch {
+              repoHint = "";
+            }
+            void autoOpenPrsForBranches(sessionId, [...ghBranchesWritten], repoHint, "the browser tab was closed before the pull request existed").catch(() => {});
+          }
           clearChatStop(sessionId);
           try {
             controller.close();
@@ -2259,6 +2517,18 @@ ${capped}`
           }
           void parkChatDraftedFiles(sessionId, repoHint).catch(() => {});
         }
+        // Commits landed but the run ended before a pull request existed
+        // (write_file / create_branch flows, a wrap-up, a ceiling) — the PR
+        // must not be missing: open it now, deterministically.
+        if ((ghWriteTask || ghPrTask) && ghWriteOk && !ghPrProof && ghBranchesWritten.size) {
+          let repoHint = "";
+          try {
+            repoHint = ghLastRepo ? normalizeRepoRef(ghLastRepo) : "";
+          } catch {
+            repoHint = "";
+          }
+          void autoOpenPrsForBranches(sessionId, [...ghBranchesWritten], repoHint, "the task ended before it opened the pull request").catch(() => {});
+        }
       } catch (err) {
         // FAIL-SAFE — the run died (persistent provider failure, bug…):
         // persist its transcript as an interrupted task so the "Continue
@@ -2269,10 +2539,24 @@ ${capped}`
         } catch {
           /* best-effort */
         }
+        // GitHub work must not vanish with the run: open the missing PR for
+        // committed branches and leave a [RUN INTERRUPTED] log (what was
+        // done + the next steps) — deterministic, no LLM needed.
+        try {
+          const lastUser = await db.message.findFirst({ where: { sessionId, role: "user" }, orderBy: { createdAt: "desc" } });
+          const taskText = lastUser?.content ?? "";
+          if (isGithubWriteTask(taskText) || isGithubPrTask(taskText)) {
+            const recovered = await recoverInterruptedGithubWork(sessionId, errMsg);
+            void recovered;
+          }
+        } catch {
+          /* recovery is best-effort */
+        }
         void finishIssueTasksForSession(sessionId, "failed", errMsg).catch(() => {});
         push("error", { message: errMsg });
       } finally {
         clearChatStop(sessionId);
+        clearUsageContext();
         // Release the server-side run slot — a leaked slot would 409 every
         // future send on this session until a container restart (the "chat
         // won't send anymore" failure mode).

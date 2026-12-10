@@ -185,6 +185,8 @@ export interface ProviderEngineInfo {
   baseUrl: string;
   model: string;
   maxTokens: number;
+  /** manual context-window override in tokens (0 = auto-detect) */
+  contextTokens: number;
   hasKey: boolean;
   createdAt: string;
   updatedAt: string;
@@ -198,9 +200,13 @@ export interface AiEngineInfo {
     localFile: string;
     contextSize: number;
     maxTokens: number;
+    /** manual context-window override for the API model (0 = auto) */
+    contextTokens: number;
     hasKey: boolean;
     openaiModels: string[];
   };
+  /** the detected context window of the active model */
+  context: { tokens: number; source: string; note: string; learned: boolean; learnedTokens: number };
   /** saved engines (multiple providers the user can switch between) */
   providers?: ProviderEngineInfo[];
   activeProviderId?: string;
@@ -238,6 +244,8 @@ export interface ChatSessionMeta {
   model: string;
   webSearch: boolean;
   deepSearch: boolean;
+  /** per-chat effort selector: default | none | medium | high */
+  effort: string;
   createdAt: string;
   updatedAt: string;
 }

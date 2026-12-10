@@ -42,6 +42,7 @@ export async function POST(req: NextRequest) {
       apiKey: typeof b.apiKey === "string" && b.apiKey !== "" ? b.apiKey : undefined,
       model: typeof b.model === "string" ? b.model : undefined,
       maxTokens: typeof b.maxTokens === "number" ? b.maxTokens : undefined,
+      contextTokens: typeof b.contextTokens === "number" ? b.contextTokens : undefined,
     });
     if (b.activate) await activateProviderProfile(created.id);
     return NextResponse.json({ provider: created });
