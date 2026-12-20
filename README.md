@@ -8,8 +8,12 @@
   <strong>A self-hosted, agentic AI workspace.</strong> Skills, local models, any OpenAI-compatible API, web search and passive learning — minimal, elegant, yours.
 </p>
 
----
 
+---
+[![License: MIT](https://img.shields.io/badge/License-MIT-d4a574?style=flat-square)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.12+-1a1a1f?style=flat-square&logo=python&logoColor=white)](https://www.python.org)
+[![Docker](https://img.shields.io/badge/Docker-Ready-1a1a1f?style=flat-square&logo=docker&logoColor=white)](https://www.docker.com)
+[![Privacy](https://img.shields.io/badge/Telemetry-Never-d4a574?style=flat-square)](#-privacy-first)
 ## Quick Start
 
 ```bash
