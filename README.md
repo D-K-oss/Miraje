@@ -1,7 +1,7 @@
 # Miraje
 
 <p align="center">
-  <img src="public/miraje-logo.png" alt="Miraje" width="96">
+  <img width="160" height="160" alt="Screenshot 2026-06-21 at 01-47-38 Miraje — mini" src="https://github.com/user-attachments/assets/5e6568c9-cf9d-4f90-99e8-270afdeb2751" />
 </p>
 
 <p align="center">
