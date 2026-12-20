@@ -1,0 +1,9 @@
+{
+  "last_report_path": "C:\\Users\\pierg\\AppData\\Local\\hermes\\logs\\curator\\20260623-175751",
+  "last_run_at": "2026-06-23T17:57:51.198195+00:00",
+  "last_run_duration_seconds": 86.367555,
+  "last_run_summary": "auto: no changes; llm: API call failed after 3 retries: Connection error.",
+  "last_run_summary_shown_at": null,
+  "paused": false,
+  "run_count": 1
+}
